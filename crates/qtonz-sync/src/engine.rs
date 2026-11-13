@@ -2,6 +2,9 @@
 
 use crate::apply::{apply_pending, note_lamport};
 use crate::error::SyncError;
+use crate::group::PermissionHistory;
+use qtonz_proto::events::{GroupCreated, GroupPermissions, MemberChange};
+use qtonz_store::repo::groups;
 use qtonz_identity::device_key::verify_signature;
 use qtonz_identity::DeviceKey;
 use qtonz_proto::consts::MAX_EVENTS_PER_FRAME;
@@ -111,6 +114,7 @@ impl SyncEngine {
                     return Err(SyncError::NotMember);
                 }
                 let now = now_ms();
+                let before = conversations::member_devices(tx, &conv)?;
                 let mut e = Event {
                     id: EventId::new(),
                     conversation_id: conv,
@@ -146,12 +150,32 @@ impl SyncEngine {
                         "refers to something that does not exist here".into()
                     }));
                 }
-                let targets: Vec<DeviceId> = conversations::member_devices(tx, &conv)?
-                    .into_iter()
-                    .filter(|d| *d != ours)
-                    .collect();
+                // A membership change must also reach those it removes, so the
+                // recipients are the members before and after it.
+                let mut targets: Vec<DeviceId> = before;
+                for d in conversations::member_devices(tx, &conv)? {
+                    if !targets.contains(&d) {
+                        targets.push(d);
+                    }
+                }
+                targets.retain(|d| *d != ours);
                 for t in &targets {
                     sync_queue::enqueue(tx, &e.id, t, now)?;
+                }
+                // Someone who joins needs the group itself, not only the event that
+                // added them: queue everything they are allowed to see.
+                if kind == EventKind::MemberAdded {
+                    if let Ok(b) = qtonz_proto::cbor::decode::<MemberChange>(&e.body) {
+                        let view = Visibility::load(tx, &conv, b.employee_id.as_str())?;
+                        let devices = devices_of(tx, b.employee_id.as_str())?;
+                        for old in ev::all_control_first(tx, &conv)? {
+                            if view.allows(tx, &old)? {
+                                for d in devices.iter().filter(|d| **d != ours) {
+                                    sync_queue::enqueue(tx, &old.id, d, now)?;
+                                }
+                            }
+                        }
+                    }
                 }
                 if kind == EventKind::MessageCreated {
                     messages::set_send_state(
@@ -163,6 +187,74 @@ impl SyncEngine {
                             "pending"
                         },
                     )?;
+                }
+                Ok(Authored { event: e, targets })
+            })();
+            r.map_err(Into::into)
+        })?;
+        Ok(out)
+    }
+
+    /// Create a group with this employee as its first administrator. The group's id
+    /// is the id of its creating event, so nobody else can create "the same" group.
+    pub fn create_group(
+        &self,
+        name: &str,
+        description: &str,
+        members: &[EmployeeId],
+        permissions: GroupPermissions,
+    ) -> Result<Authored, SyncError> {
+        let me = self.require_me()?;
+        let ours = self.key.device_id();
+        let key = self.key.clone();
+        let mut all: Vec<EmployeeId> = vec![me.clone()];
+        for m in members {
+            if !all.contains(m) {
+                all.push(m.clone());
+            }
+        }
+        let body = qtonz_proto::cbor::encode(&GroupCreated {
+            name: name.trim().to_string(),
+            description: description.trim().to_string(),
+            image: None,
+            members: all,
+            admins: vec![me.clone()],
+            permissions,
+        })?;
+        let out = self.store.with_tx(move |tx| {
+            let r: Result<Authored, SyncError> = (|| {
+                let now = now_ms();
+                let conv = ConversationId::new();
+                groups::create_shell(tx, &conv, now)?;
+                let mut e = Event {
+                    id: EventId(conv.0),
+                    conversation_id: conv,
+                    author_device: ours,
+                    author_employee: me.clone(),
+                    seq: ev::take_next_seq(tx, &conv)?,
+                    lamport: 1,
+                    created_ms: now as u64,
+                    kind: EventKind::GroupCreated,
+                    body,
+                    signature: vec![],
+                };
+                e.signature = key.sign(&e.signing_bytes()?).to_vec();
+                if ev::insert(tx, &e, now, None)? != InsertOutcome::Inserted {
+                    return Err(SyncError::Invalid("could not store the group".into()));
+                }
+                note_lamport(tx, &e, now)?;
+                apply_pending(tx, &conv, Some(me.as_str()), now)?;
+                if !conversations::is_member(tx, &conv, me.as_str())? {
+                    return Err(SyncError::Invalid(
+                        "the group name, description or member list is not valid".into(),
+                    ));
+                }
+                let targets: Vec<DeviceId> = conversations::member_devices(tx, &conv)?
+                    .into_iter()
+                    .filter(|d| *d != ours)
+                    .collect();
+                for t in &targets {
+                    sync_queue::enqueue(tx, &e.id, t, now)?;
                 }
                 Ok(Authored { event: e, targets })
             })();
@@ -194,6 +286,7 @@ impl SyncEngine {
                 };
                 let mut touched: BTreeSet<ConversationId> = BTreeSet::new();
                 let mut inserted: Vec<EventId> = Vec::new();
+                let bootstrapped = bootstrap_groups(tx, events, &from_emp, me.as_ref(), now)?;
                 for e in events {
                     if let Err(why) = validate(tx, e, &from_emp, me.as_ref()) {
                         debug!(event = %e.id, from = %from.short(), "event not accepted: {why}");
@@ -220,6 +313,12 @@ impl SyncEngine {
                             warn!(event = %e.id, author = %e.author_device.short(), seq = e.seq, "sequence conflict: forked history from this author");
                             out.rejected.push((e.id, "sequence number already used by a different event".into()));
                         }
+                    }
+                }
+                // A group whose creating event did not pass validation leaves nothing behind.
+                for conv in &bootstrapped {
+                    if !touched.contains(conv) {
+                        tx.execute("DELETE FROM conversations WHERE conversation_id = ?1", params![conv])?;
                     }
                 }
                 for conv in &touched {
@@ -343,6 +442,8 @@ impl SyncEngine {
                             }
                         }
                     }
+                    // In a group the peer gets only what its employee may see.
+                    let view = Visibility::load(tx, &conv, &from_emp)?;
                     for f in ev::frontier(tx, &conv)? {
                         let max = their_max(&f.author_device);
                         let missing = their_missing(&f.author_device);
@@ -350,15 +451,26 @@ impl SyncEngine {
                         for e in ev::after(tx, &conv, &f.author_device, max)? {
                             // Above their contiguous prefix they hold everything that
                             // is not inside one of their reported gaps, up to `beyond`.
-                            if e.seq > beyond
-                                || missing.iter().any(|(a, b)| e.seq >= *a && e.seq <= *b)
+                            if (e.seq > beyond
+                                || missing.iter().any(|(a, b)| e.seq >= *a && e.seq <= *b))
+                                && view.allows(tx, &e)?
                             {
                                 to_send.push(e);
                             }
                         }
                     }
                 }
-                to_send.sort_by_key(|e| (e.conversation_id, e.lamport, e.created_ms, e.id));
+                // Group control events first, so the receiver knows the group and its
+                // members before it sees what was said in it.
+                to_send.sort_by_key(|e| {
+                    (
+                        e.conversation_id,
+                        !is_control(e.kind),
+                        e.lamport,
+                        e.created_ms,
+                        e.id,
+                    )
+                });
                 Ok(batches(to_send))
             })();
             r.map_err(Into::into)
@@ -493,8 +605,119 @@ fn shared_conversations(
     if me.map(|m| m.as_str() == peer_emp).unwrap_or(false) {
         Ok(conversations::all_ids(conn)?)
     } else {
-        Ok(conversations::with_member(conn, peer_emp)?)
+        // "Ever", not "currently": someone removed from a group must still learn
+        // that they were removed. What they receive is limited by `Visibility`.
+        Ok(groups::with_member_ever(conn, peer_emp)?)
     }
+}
+
+pub fn is_control(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::GroupCreated
+            | EventKind::GroupUpdated
+            | EventKind::MemberAdded
+            | EventKind::MemberRemoved
+            | EventKind::AdminGranted
+            | EventKind::AdminRevoked
+    )
+}
+
+/// Which events of a conversation an employee's devices may receive.
+///
+/// * Direct conversation: everything.
+/// * Group, control events: all of them while a member; up to and including their own
+///   removal afterwards (a replay needs the full control history).
+/// * Group, content events: those from the periods in which they were a member. If the
+///   group shares history with people who join, also everything before they joined.
+///   Never anything after they left.
+struct Visibility {
+    group: bool,
+    /// (first joined, left for good); `None`: never a member.
+    bounds: Option<(u64, Option<u64>)>,
+    share_history: bool,
+    employee: String,
+}
+
+impl Visibility {
+    fn load(conn: &Connection, conv: &ConversationId, employee: &str) -> Result<Self, SyncError> {
+        let group = groups::kind(conn, conv)?.as_deref() == Some("group");
+        Ok(Self {
+            group,
+            bounds: if group {
+                groups::member_bounds(conn, conv, employee)?
+            } else {
+                None
+            },
+            share_history: group
+                && PermissionHistory::parse(&groups::permissions_json(conn, conv)?)
+                    .current()
+                    .share_history_on_join,
+            employee: employee.to_string(),
+        })
+    }
+
+    fn allows(&self, conn: &Connection, e: &Event) -> Result<bool, SyncError> {
+        if !self.group {
+            return Ok(true);
+        }
+        let Some((_, left)) = self.bounds else {
+            return Ok(false);
+        };
+        if is_control(e.kind) {
+            return Ok(left.map_or(true, |l| e.lamport <= l));
+        }
+        if left.is_some_and(|l| e.lamport >= l) {
+            return Ok(false);
+        }
+        if self.share_history {
+            return Ok(true);
+        }
+        Ok(groups::role_at(conn, &e.conversation_id, &self.employee, e.lamport)?.is_some())
+    }
+}
+
+/// A batch may introduce a group this device has never heard of. It is accepted when
+/// the batch carries the group's creating event and there is a reason to believe this
+/// employee belongs in it: they are named as a member, the batch adds them, or the
+/// sender is one of the founding members (or another device of this employee).
+/// Returns the conversations created here.
+fn bootstrap_groups(
+    conn: &Connection,
+    events: &[Event],
+    from_emp: &str,
+    me: Option<&EmployeeId>,
+    now: i64,
+) -> Result<Vec<ConversationId>, SyncError> {
+    let mut created = Vec::new();
+    let Some(me) = me else {
+        return Ok(created);
+    };
+    for e in events.iter().filter(|e| e.kind == EventKind::GroupCreated) {
+        let conv = e.conversation_id;
+        if e.id.as_uuid() != conv.as_uuid() || groups::kind(conn, &conv)?.is_some() {
+            continue;
+        }
+        let Ok(body) = qtonz_proto::cbor::decode::<GroupCreated>(&e.body) else {
+            continue;
+        };
+        let named = body.members.contains(me) || body.admins.contains(me);
+        let vouched = from_emp == me.as_str()
+            || body.members.iter().any(|m| m.as_str() == from_emp)
+            || body.admins.iter().any(|m| m.as_str() == from_emp);
+        let added = events.iter().any(|x| {
+            x.conversation_id == conv
+                && x.kind == EventKind::MemberAdded
+                && qtonz_proto::cbor::decode::<MemberChange>(&x.body)
+                    .map(|b| &b.employee_id == me)
+                    .unwrap_or(false)
+        });
+        if named || vouched || added {
+            groups::create_shell(conn, &conv, now)?;
+            created.push(conv);
+        }
+    }
+    Ok(created)
 }
 
 /// The acceptance rules of `docs/02` §4.1. `Err` carries the reason; such events are
@@ -531,6 +754,16 @@ fn validate(
         return Err("bad signature".into());
     }
     let author = e.author_employee.as_str();
+    // In a group, whether the author was a member at that point is decided when the
+    // event is applied, against the replayed membership history: the events that
+    // make someone a member may still be on their way.
+    if groups::kind(conn, &e.conversation_id)
+        .map_err(|x| x.to_string())?
+        .as_deref()
+        == Some("group")
+    {
+        return Ok(());
+    }
     if !conversations::exists(conn, &e.conversation_id).map_err(|x| x.to_string())? {
         // An unknown conversation is acceptable only if it is a DM we are a party to.
         let Some(me) = me else {
@@ -1228,6 +1461,316 @@ mod tests {
                         })
                         .unwrap();
                 assert_eq!(unapplied, 0, "seed {seed}");
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------- groups */
+
+    use qtonz_proto::events::{AdminChange, GroupUpdated};
+
+    fn member_change(n: &Node, conv: ConversationId, kind: EventKind, target: &str) -> Result<Authored, SyncError> {
+        let b = MemberChange {
+            employee_id: EmployeeId::new(target),
+            by: n.emp.clone(),
+        };
+        n.engine.author(conv, kind, cbor::encode(&b).unwrap())
+    }
+    fn admin_change(n: &Node, conv: ConversationId, kind: EventKind, target: &str) -> Result<Authored, SyncError> {
+        let b = AdminChange {
+            employee_id: EmployeeId::new(target),
+        };
+        n.engine.author(conv, kind, cbor::encode(&b).unwrap())
+    }
+    fn say(n: &Node, conv: ConversationId, text: &str) -> Result<Authored, SyncError> {
+        n.engine.author(conv, EventKind::MessageCreated, msg(text))
+    }
+    fn members(n: &Node, conv: &ConversationId) -> Vec<(String, String)> {
+        n.store
+            .with_conn(|c| groups::current_members(c, conv))
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.employee_id, m.role))
+            .collect()
+    }
+    fn texts(n: &Node, conv: &ConversationId) -> Vec<String> {
+        view(n, conv)
+            .into_iter()
+            .map(|m| m.1.unwrap_or_default())
+            .collect()
+    }
+    fn group(n: &Node, members: &[&Node], share_history: bool) -> ConversationId {
+        let ids: Vec<EmployeeId> = members.iter().map(|m| m.emp.clone()).collect();
+        n.engine
+            .create_group(
+                "Design",
+                "",
+                &ids,
+                GroupPermissions {
+                    share_history_on_join: share_history,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .event
+            .conversation_id
+    }
+
+    #[test]
+    fn group_delivery_roles_and_history_on_join() {
+        let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
+        let (a, b, c, d) = (&n[0], &n[1], &n[2], &n[3]);
+        let conv = group(a, &[b, c], false);
+        flush(a, b, true);
+        flush(a, c, true);
+        let want = vec![
+            ("QT-A".to_string(), "admin".to_string()),
+            ("QT-B".to_string(), "member".to_string()),
+            ("QT-C".to_string(), "member".to_string()),
+        ];
+        assert_eq!(members(a, &conv), want);
+        assert_eq!(members(b, &conv), want);
+        assert_eq!(members(c, &conv), want);
+        let title: Option<String> = b
+            .store
+            .with_conn(|c| Ok(conversations::list(c)?[0].title.clone()))
+            .unwrap();
+        assert_eq!(title.as_deref(), Some("Design"));
+
+        // A message goes to every member device and is delivered when all have it.
+        let m = say(b, conv, "hello team").unwrap();
+        assert_eq!(m.targets.len(), 2);
+        flush(b, a, true);
+        let state = |n: &Node| n.store.with_conn(|c| messages::list(c, &conv, None, 10)).unwrap()[0].send_state.clone();
+        assert_eq!(state(b), "delivered_some");
+        flush(b, c, true);
+        assert_eq!(state(b), "delivered_all");
+        assert_eq!(texts(a, &conv), texts(c, &conv));
+
+        // Members cannot change the group; refused events are not stored.
+        let before = log(c, &conv).len();
+        assert!(member_change(c, conv, EventKind::MemberAdded, "QT-D").is_err());
+        assert!(member_change(c, conv, EventKind::MemberRemoved, "QT-B").is_err());
+        assert!(admin_change(c, conv, EventKind::AdminGranted, "QT-C").is_err());
+        assert_eq!(log(c, &conv).len(), before);
+        // An outsider cannot post at all.
+        assert!(say(d, conv, "let me in")
+            .unwrap_err()
+            .to_string()
+            .contains("unknown conversation"));
+
+        // D is added: it receives the group and its members, but not what was said
+        // before it joined, because this group does not share history.
+        member_change(a, conv, EventKind::MemberAdded, "QT-D").unwrap();
+        flush(a, d, true);
+        assert_eq!(members(d, &conv).len(), 4);
+        assert!(texts(d, &conv).is_empty());
+        flush(a, b, true);
+        flush(a, c, true);
+        say(c, conv, "welcome D").unwrap();
+        for x in [a, b, d] {
+            flush(c, x, true);
+        }
+        assert_eq!(texts(d, &conv), vec!["welcome D"]);
+        assert_eq!(texts(a, &conv), vec!["hello team", "welcome D"]);
+        // Connecting to another member does not leak the earlier message either.
+        connect(d, b);
+        assert_eq!(texts(d, &conv), vec!["welcome D"]);
+
+        // An administrator may delete a member's message; a member may not delete
+        // someone else's.
+        let hello = m.event.id;
+        assert!(d.engine.author(conv, EventKind::MessageDeleted, cbor::encode(&MessageDeleted { message_id: hello }).unwrap()).is_err());
+        a.engine
+            .author(conv, EventKind::MessageDeleted, cbor::encode(&MessageDeleted { message_id: hello }).unwrap())
+            .unwrap();
+        flush(a, b, true);
+        assert!(view(b, &conv)[0].2, "deleted for everyone");
+
+        // B is removed: it learns of it, keeps what it had, and can no longer post.
+        member_change(a, conv, EventKind::MemberRemoved, "QT-B").unwrap();
+        flush(a, b, true);
+        assert_eq!(members(b, &conv).len(), 3);
+        assert!(say(b, conv, "still here?")
+            .unwrap_err()
+            .to_string()
+            .contains("not a member"));
+        flush(a, c, true);
+        flush(a, d, true);
+        say(a, conv, "after B left").unwrap();
+        connect(a, b);
+        connect(c, b);
+        assert!(!texts(b, &conv).contains(&"after B left".to_string()), "nothing after removal reaches B");
+    }
+
+    #[test]
+    fn group_shares_history_when_allowed_and_relays_through_members() {
+        let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
+        let (a, b, c, d) = (&n[0], &n[1], &n[2], &n[3]);
+        let conv = group(a, &[b, c], true);
+        flush(a, b, true);
+        say(a, conv, "one").unwrap();
+        say(b, conv, "two").unwrap();
+        flush(a, b, true);
+        flush(b, a, true);
+        // C was offline the whole time and now meets only B: it gets A's events from B.
+        connect(c, b);
+        assert_eq!(texts(c, &conv), vec!["one", "two"]);
+        assert_eq!(log(c, &conv), log(b, &conv));
+        // D is added by A and meets only C: C passes on the group, the membership
+        // change and, since this group shares history, the earlier messages.
+        member_change(a, conv, EventKind::MemberAdded, "QT-D").unwrap();
+        connect(a, c);
+        connect(c, d);
+        assert_eq!(members(d, &conv).len(), 4);
+        assert_eq!(texts(d, &conv), vec!["one", "two"]);
+        // Rename by the admin reaches D through C as well.
+        a.engine
+            .author(
+                conv,
+                EventKind::GroupUpdated,
+                cbor::encode(&GroupUpdated {
+                    name: Some("Design Team".into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        connect(a, c);
+        connect(c, d);
+        let title: Option<String> = d
+            .store
+            .with_conn(|c| Ok(conversations::list(c)?[0].title.clone()))
+            .unwrap();
+        assert_eq!(title.as_deref(), Some("Design Team"));
+    }
+
+    #[test]
+    fn late_removal_rebuilds_the_view_the_same_on_every_device() {
+        let n = network(&["QT-A", "QT-B", "QT-C"]);
+        let (a, b, c) = (&n[0], &n[1], &n[2]);
+        let conv = group(a, &[b, c], true);
+        connect(a, b);
+        connect(a, c);
+        say(b, conv, "before").unwrap();
+        connect(b, a);
+        connect(b, c);
+        // Partition: A removes B; B, unaware, keeps posting and C sees it first.
+        member_change(a, conv, EventKind::MemberRemoved, "QT-B").unwrap();
+        let star = say(b, conv, "concurrent with my removal").unwrap().event.id;
+        say(b, conv, "and one more").unwrap();
+        connect(b, c);
+        assert_eq!(texts(c, &conv).len(), 3, "C has no reason to doubt B yet");
+        c.store.with_conn(|x| messages::set_starred(x, &star, true)).unwrap();
+        // C's own message, and a star on a message that stays, survive the rebuild.
+        let keep = say(c, conv, "from C").unwrap().event.id;
+        c.store.with_conn(|x| messages::set_starred(x, &keep, true)).unwrap();
+
+        // The removal arrives: B's messages at or after it no longer count.
+        connect(a, c);
+        assert_eq!(texts(c, &conv), vec!["before", "from C"]);
+        assert_eq!(texts(a, &conv), vec!["before", "from C"]);
+        assert_eq!(members(c, &conv).len(), 2);
+        assert!(c.store.with_conn(|x| messages::get(x, &keep)).unwrap().unwrap().is_starred);
+        // B's events are still in the log (the sequence stays contiguous), rejected.
+        let rejected: i64 = c
+            .store
+            .with_conn(|x| Ok(x.query_row("SELECT COUNT(*) FROM events WHERE applied = 2", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(rejected, 2);
+        // B learns it was removed and ends with the same view of what counted.
+        connect(a, b);
+        assert_eq!(texts(b, &conv), vec!["before"]);
+        assert!(say(b, conv, "hello?")
+            .unwrap_err()
+            .to_string()
+            .contains("not a member"));
+    }
+
+    /// Four employees, random messages, renames, additions, removals and role changes
+    /// with links going up and down. Afterwards every current member has the same
+    /// members, roles, name, log and messages.
+    #[test]
+    fn random_group_changes_converge() {
+        for seed in [3u64, 11, 29] {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
+            let conv = group(&n[0], &[&n[1], &n[2]], true);
+            let names = ["QT-A", "QT-B", "QT-C", "QT-D"];
+            let pairs: Vec<(usize, usize)> = (0..4).flat_map(|i| ((i + 1)..4).map(move |j| (i, j))).collect();
+            let mut up = vec![true; pairs.len()];
+            for step in 0..400 {
+                if rng.gen_ratio(1, 10) {
+                    let i = rng.gen_range(0..pairs.len());
+                    up[i] = !up[i];
+                    if up[i] {
+                        connect(&n[pairs[i].0], &n[pairs[i].1]);
+                    }
+                }
+                let node = &n[rng.gen_range(0..4)];
+                let target = names[rng.gen_range(0..4)];
+                let roll = rng.gen_range(0..100);
+                // Whatever the device believes it may do; refusals are part of the test.
+                let _ = if roll < 60 {
+                    say(node, conv, &format!("s{seed}-{step}"))
+                } else if roll < 70 {
+                    member_change(node, conv, EventKind::MemberAdded, target)
+                } else if roll < 78 {
+                    member_change(node, conv, EventKind::MemberRemoved, target)
+                } else if roll < 86 {
+                    admin_change(node, conv, EventKind::AdminGranted, target)
+                } else if roll < 92 {
+                    admin_change(node, conv, EventKind::AdminRevoked, target)
+                } else {
+                    node.engine.author(
+                        conv,
+                        EventKind::GroupUpdated,
+                        cbor::encode(&GroupUpdated {
+                            name: Some(format!("Name {step}")),
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    )
+                };
+                for (i, (x, y)) in pairs.iter().enumerate() {
+                    if up[i] {
+                        flush(&n[*x], &n[*y], !rng.gen_ratio(1, 6));
+                        flush(&n[*y], &n[*x], !rng.gen_ratio(1, 6));
+                    }
+                }
+            }
+            for _ in 0..4 {
+                for (x, y) in &pairs {
+                    connect(&n[*x], &n[*y]);
+                }
+            }
+            // Devices that hold the group and are current members by their own state.
+            let inside: Vec<&Node> = n
+                .iter()
+                .filter(|x| members(x, &conv).iter().any(|(e, _)| e == x.emp.as_str()))
+                .collect();
+            assert!(!inside.is_empty(), "seed {seed}: nobody left in the group");
+            let first = inside[0];
+            let title = |x: &Node| -> Option<String> {
+                x.store
+                    .with_conn(|c| Ok(groups::meta(c, &conv)?.map(|m| m.name)))
+                    .unwrap()
+            };
+            for x in &inside {
+                assert_eq!(members(x, &conv), members(first, &conv), "seed {seed}: members differ on {}", x.emp);
+                assert_eq!(title(x), title(first), "seed {seed}: name differs");
+                assert_eq!(log(x, &conv), log(first, &conv), "seed {seed}: logs differ on {}", x.emp);
+                assert_eq!(view(x, &conv), view(first, &conv), "seed {seed}: views differ on {}", x.emp);
+            }
+            assert!(
+                members(first, &conv).iter().any(|(_, r)| r == "admin"),
+                "seed {seed}: a group with members always has an administrator"
+            );
+            // Nobody who is outside by the members' state believes to be inside.
+            for x in &n {
+                let believes = members(x, &conv).iter().any(|(e, _)| e == x.emp.as_str());
+                let is = members(first, &conv).iter().any(|(e, _)| e == x.emp.as_str());
+                assert_eq!(believes, is, "seed {seed}: {} disagrees about its own membership", x.emp);
             }
         }
     }

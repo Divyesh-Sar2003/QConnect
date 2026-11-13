@@ -6,6 +6,7 @@ pub mod conversations;
 pub mod devices;
 pub mod directory;
 pub mod events;
+pub mod groups;
 pub mod identity;
 pub mod messages;
 pub mod peers;

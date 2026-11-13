@@ -30,7 +30,8 @@ pub fn take_due(
     let ids: Vec<EventId> = {
         let mut st = conn.prepare(
             "SELECT q.event_id FROM sync_queue q JOIN events e ON e.id = q.event_id
-             WHERE q.target_device = ?1 AND q.next_attempt_ms <= ?2 ORDER BY e.lamport, e.created_ms, e.id LIMIT ?3",
+             WHERE q.target_device = ?1 AND q.next_attempt_ms <= ?2
+             ORDER BY e.conversation_id, (e.kind BETWEEN 10 AND 15) DESC, e.lamport, e.created_ms, e.id LIMIT ?3",
         )?;
         let rows = st.query_map(params![target, now_ms, limit], |r| r.get(0))?;
         rows.collect::<Result<_, _>>()?

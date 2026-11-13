@@ -19,6 +19,7 @@
 pub mod apply;
 pub mod engine;
 pub mod error;
+pub mod group;
 
 pub use engine::{Authored, ReceiveOutcome, SyncEngine};
 pub use error::SyncError;

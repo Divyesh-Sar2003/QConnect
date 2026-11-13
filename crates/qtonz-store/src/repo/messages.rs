@@ -208,7 +208,10 @@ pub fn record_receipt(
     now_ms: i64,
 ) -> Result<(), StoreError> {
     conn.execute(
-        "INSERT OR IGNORE INTO message_receipts (message_id, device_id, employee_id, delivered_ms) VALUES (?1, ?2, ?3, ?4)",
+        // The message may not exist in the view: an event of ours that the group's
+        // membership rules rejected is still acknowledged by the devices that store it.
+        "INSERT OR IGNORE INTO message_receipts (message_id, device_id, employee_id, delivered_ms)
+         SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM messages WHERE message_id = ?1)",
         params![id, device, employee, now_ms],
     )?;
     Ok(())
@@ -259,13 +262,91 @@ pub struct MessageRow {
     /// message was deleted or has not arrived yet).
     pub reply_sender: Option<String>,
     pub reply_text: Option<String>,
+    /// Employees mentioned in the text.
+    pub mentions: Vec<String>,
+}
+
+/// What a device knows about its own copy of the messages, beyond the event log:
+/// stars, delivery state and receipts. Kept across a rebuild of a conversation view.
+#[derive(Debug, Default)]
+pub struct LocalState {
+    rows: Vec<(EventId, i64, String, i64)>,
+    receipts: Vec<(EventId, DeviceId, String, Option<i64>)>,
+}
+
+/// Remove everything materialized from a conversation's content events (messages,
+/// reactions, read markers) and return the local state to put back afterwards.
+/// The event log itself is not touched.
+pub fn wipe_view(conn: &Connection, conv: &ConversationId) -> Result<LocalState, StoreError> {
+    let mut local = LocalState::default();
+    {
+        let mut st = conn.prepare(
+            "SELECT message_id, is_starred, send_state, received_ms FROM messages WHERE conversation_id = ?1",
+        )?;
+        let rows = st.query_map(params![conv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        local.rows = rows.collect::<Result<_, _>>()?;
+        let mut st = conn.prepare(
+            "SELECT r.message_id, r.device_id, r.employee_id, r.delivered_ms FROM message_receipts r
+             JOIN messages m ON m.message_id = r.message_id WHERE m.conversation_id = ?1",
+        )?;
+        let rows = st.query_map(params![conv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        local.receipts = rows.collect::<Result<_, _>>()?;
+    }
+    conn.execute(
+        "DELETE FROM reactions WHERE message_id IN (SELECT message_id FROM messages WHERE conversation_id = ?1)",
+        params![conv],
+    )?;
+    conn.execute(
+        "DELETE FROM message_receipts WHERE message_id IN (SELECT message_id FROM messages WHERE conversation_id = ?1)",
+        params![conv],
+    )?;
+    conn.execute("DELETE FROM messages WHERE conversation_id = ?1", params![conv])?;
+    conn.execute("DELETE FROM read_markers WHERE conversation_id = ?1", params![conv])?;
+    Ok(local)
+}
+
+/// Put stars, delivery state and receipts back on the messages that exist again.
+pub fn restore_local(conn: &Connection, local: &LocalState) -> Result<(), StoreError> {
+    let mut st = conn.prepare(
+        "UPDATE messages SET is_starred = ?2, send_state = ?3, received_ms = ?4 WHERE message_id = ?1",
+    )?;
+    for (id, starred, state, received) in &local.rows {
+        st.execute(params![id, starred, state, received])?;
+    }
+    let mut st = conn.prepare(
+        "INSERT OR IGNORE INTO message_receipts (message_id, device_id, employee_id, delivered_ms)
+         SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM messages WHERE message_id = ?1)",
+    )?;
+    for (id, device, employee, delivered) in &local.receipts {
+        st.execute(params![id, device, employee, delivered])?;
+    }
+    Ok(())
+}
+
+/// Lowest read marker among the *current* other members: everything up to this
+/// Lamport value has been read by all of them (0 if someone has read nothing).
+pub fn read_by_all_others(
+    conn: &Connection,
+    conv: &ConversationId,
+    me: &str,
+) -> Result<u64, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT MIN(COALESCE(r.up_to_lamport, 0)) FROM conversation_members m
+             LEFT JOIN read_markers r ON r.conversation_id = m.conversation_id AND r.employee_id = m.employee_id
+             WHERE m.conversation_id = ?1 AND m.left_lamport IS NULL AND m.employee_id != ?2",
+            params![conv, me],
+            |r| r.get::<_, Option<i64>>(0),
+        )?
+        .unwrap_or(0) as u64)
 }
 
 const ROW_COLUMNS: &str = "m.message_id, m.conversation_id, m.sender_employee, m.sender_device, m.lamport, m.created_ms, m.text, m.reply_to,
         m.edited_ms, m.deleted_ms, m.is_starred, m.send_state,
         (SELECT COUNT(*) FROM message_receipts r WHERE r.message_id = m.message_id),
         (SELECT p.sender_employee FROM messages p WHERE p.message_id = m.reply_to),
-        (SELECT p.text FROM messages p WHERE p.message_id = m.reply_to)";
+        (SELECT p.text FROM messages p WHERE p.message_id = m.reply_to),
+        m.mentions";
 
 fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
@@ -285,6 +366,10 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         reactions: vec![],
         reply_sender: r.get(13)?,
         reply_text: r.get(14)?,
+        mentions: r
+            .get::<_, Option<String>>(15)?
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -431,7 +516,7 @@ pub fn search(
     );
     let mut st = conn.prepare_cached(&sql)?;
     let pairs: Vec<(MessageRow, String)> = st
-        .query_map(params![q, conv, limit], |r| Ok((map_row(r)?, r.get(15)?)))?
+        .query_map(params![q, conv, limit], |r| Ok((map_row(r)?, r.get(16)?)))?
         .collect::<Result<_, _>>()?;
     let (mut rows, snippets): (Vec<MessageRow>, Vec<String>) = pairs.into_iter().unzip();
     load_reactions(conn, &mut rows)?;

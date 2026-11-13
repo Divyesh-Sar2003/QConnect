@@ -222,6 +222,66 @@ pub fn all(conn: &Connection, conv: &ConversationId) -> Result<Vec<Event>, Store
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Kinds 10–15: the events that define a group and its membership.
+pub const CONTROL_KINDS: &str = "kind BETWEEN 10 AND 15";
+
+/// Every group-control event of a conversation in canonical order, with its
+/// current `applied` state.
+pub fn control(conn: &Connection, conv: &ConversationId) -> Result<Vec<(Event, i64)>, StoreError> {
+    let mut st = conn.prepare(&format!(
+        "SELECT {COLS}, applied FROM events WHERE conversation_id = ?1 AND {CONTROL_KINDS} ORDER BY lamport, created_ms, id"
+    ))?;
+    let rows = st.query_map(params![conv], |r| Ok((row_to_event(r)?, r.get::<_, i64>(10)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Unapplied events that are not group-control events, in display order.
+pub fn unapplied_content(
+    conn: &Connection,
+    conv: &ConversationId,
+) -> Result<Vec<Event>, StoreError> {
+    let mut st = conn.prepare(&format!(
+        "SELECT {COLS} FROM events WHERE conversation_id = ?1 AND applied = 0 AND NOT ({CONTROL_KINDS}) ORDER BY lamport, created_ms, id"
+    ))?;
+    let rows = st.query_map(params![conv], row_to_event)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Is there any stored content event at or after `lamport`? (Decides whether a
+/// membership change can affect events already processed.)
+pub fn has_content_from(
+    conn: &Connection,
+    conv: &ConversationId,
+    lamport: u64,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT 1 FROM events WHERE conversation_id = ?1 AND lamport >= ?2 AND NOT ({CONTROL_KINDS}) LIMIT 1"),
+            params![conv, lamport as i64],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Mark every content event of the conversation as unapplied (before a rebuild).
+pub fn reset_content(conn: &Connection, conv: &ConversationId) -> Result<usize, StoreError> {
+    Ok(conn.execute(
+        &format!("UPDATE events SET applied = 0 WHERE conversation_id = ?1 AND NOT ({CONTROL_KINDS})"),
+        params![conv],
+    )?)
+}
+
+/// Every event of a conversation, group-control events first, then display order.
+/// This is the order in which a device that has nothing yet should receive them.
+pub fn all_control_first(conn: &Connection, conv: &ConversationId) -> Result<Vec<Event>, StoreError> {
+    let mut st = conn.prepare(&format!(
+        "SELECT {COLS} FROM events WHERE conversation_id = ?1 ORDER BY ({CONTROL_KINDS}) DESC, lamport, created_ms, id"
+    ))?;
+    let rows = st.query_map(params![conv], row_to_event)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 pub fn count(conn: &Connection) -> Result<u64, StoreError> {
     Ok(conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))? as u64)
 }
