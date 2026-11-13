@@ -1,0 +1,29 @@
+[package]
+name = "qtonz-net"
+description = "Networking engine: interface detection, UDP discovery, TLS peer transport, diagnostics."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+qtonz-proto = { path = "../qtonz-proto" }
+qtonz-identity = { path = "../qtonz-identity" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+socket2 = { workspace = true }
+netdev = { workspace = true }
+ipnet = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+ts-rs = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls-pki-types = "1"
+
+[dev-dependencies]
+serde_json = { workspace = true }

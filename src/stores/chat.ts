@@ -1,0 +1,198 @@
+import { create } from "zustand";
+import { api, errorMessage } from "../lib/ipc";
+import type { ConnectedPeer, ConversationView, MessageRow, OwnPresence, PresenceName, PresenceShown } from "../lib/types";
+
+/** Messages fetched per page. */
+export const PAGE = 80;
+/** A typing signal is shown for this long unless refreshed or stopped. */
+const TYPING_TTL_MS = 6000;
+
+interface ChatState {
+  conversations: ConversationView[];
+  loaded: boolean;
+  /** Loaded window per conversation, oldest first. */
+  messages: Record<string, MessageRow[]>;
+  hasMore: Record<string, boolean>;
+  activeId: string | null;
+  /** Message to scroll to and highlight once it is on screen. */
+  focusMessageId: string | null;
+  /** conversation → employee → expiry time (ms). */
+  typing: Record<string, Record<string, number>>;
+  starred: MessageRow[];
+  presence: OwnPresence | null;
+  error: string | null;
+
+  load: () => Promise<void>;
+  open: (conversationId: string, focusMessageId?: string | null) => Promise<void>;
+  openDm: (employeeId: string) => Promise<void>;
+  close: () => void;
+  refresh: (conversationId: string) => Promise<void>;
+  loadOlder: (conversationId: string) => Promise<void>;
+  loadStarred: () => Promise<void>;
+  clearFocus: () => void;
+  setError: (e: string | null) => void;
+  setPresence: (p: PresenceName) => Promise<void>;
+
+  onMessagesChanged: (conversationId: string) => void;
+  onTyping: (conversationId: string, employeeId: string, typing: boolean) => void;
+  pruneTyping: () => void;
+  onPresence: (p: OwnPresence) => void;
+}
+
+export const useChatStore = create<ChatState>((set, get) => ({
+  conversations: [],
+  loaded: false,
+  messages: {},
+  hasMore: {},
+  activeId: null,
+  focusMessageId: null,
+  typing: {},
+  starred: [],
+  presence: null,
+  error: null,
+
+  load: async () => {
+    try {
+      const [conversations, presence] = await Promise.all([api.conversations.list(), api.presence.get()]);
+      set({ conversations, presence, loaded: true });
+    } catch (e) {
+      set({ error: errorMessage(e), loaded: true });
+    }
+  },
+
+  open: async (conversationId, focusMessageId = null) => {
+    set({ activeId: conversationId, focusMessageId });
+    if (!get().messages[conversationId]) await get().refresh(conversationId);
+  },
+
+  openDm: async (employeeId) => {
+    try {
+      const id = await api.conversations.openDm(employeeId);
+      set({ conversations: await api.conversations.list() });
+      await get().open(id);
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+  },
+
+  close: () => set({ activeId: null, focusMessageId: null }),
+
+  refresh: async (conversationId) => {
+    try {
+      // Keep the window the user has scrolled back to, plus room for new arrivals.
+      const have = get().messages[conversationId]?.length ?? 0;
+      const limit = Math.min(500, Math.max(PAGE, have + 20));
+      const rows = await api.messages.list(conversationId, null, limit);
+      set((s) => ({
+        messages: { ...s.messages, [conversationId]: rows },
+        hasMore: { ...s.hasMore, [conversationId]: rows.length >= limit },
+      }));
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+  },
+
+  loadOlder: async (conversationId) => {
+    const current = get().messages[conversationId] ?? [];
+    if (!current.length || !get().hasMore[conversationId]) return;
+    try {
+      const older = await api.messages.list(conversationId, current[0].lamport, PAGE);
+      set((s) => {
+        const now = s.messages[conversationId] ?? [];
+        const known = new Set(now.map((m) => m.message_id));
+        return {
+          messages: { ...s.messages, [conversationId]: [...older.filter((m) => !known.has(m.message_id)), ...now] },
+          hasMore: { ...s.hasMore, [conversationId]: older.length >= PAGE },
+        };
+      });
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+  },
+
+  loadStarred: async () => {
+    try {
+      set({ starred: await api.messages.starred() });
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+  },
+
+  clearFocus: () => set({ focusMessageId: null }),
+  setError: (error) => set({ error }),
+
+  setPresence: async (p) => {
+    try {
+      set({ presence: await api.presence.set(p) });
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+  },
+
+  onMessagesChanged: (conversationId) => {
+    void api.conversations
+      .list()
+      .then((conversations) => set({ conversations }))
+      .catch((e) => set({ error: errorMessage(e) }));
+    const { messages, refresh, loadStarred } = get();
+    if (conversationId === "") {
+      // Everything changed (restore): reload whatever is on screen.
+      for (const id of Object.keys(messages)) void refresh(id);
+    } else if (messages[conversationId]) {
+      void refresh(conversationId);
+    }
+    void loadStarred();
+    // A message that arrived ends that sender's typing indicator.
+    if (conversationId) set((s) => ({ typing: { ...s.typing, [conversationId]: {} } }));
+  },
+
+  onTyping: (conversationId, employeeId, typing) =>
+    set((s) => {
+      const conv = { ...(s.typing[conversationId] ?? {}) };
+      if (typing) conv[employeeId] = Date.now() + TYPING_TTL_MS;
+      else delete conv[employeeId];
+      return { typing: { ...s.typing, [conversationId]: conv } };
+    }),
+
+  pruneTyping: () =>
+    set((s) => {
+      const now = Date.now();
+      let changed = false;
+      const next: ChatState["typing"] = {};
+      for (const [conv, people] of Object.entries(s.typing)) {
+        const kept = Object.fromEntries(Object.entries(people).filter(([, until]) => until > now));
+        if (Object.keys(kept).length !== Object.keys(people).length) changed = true;
+        next[conv] = kept;
+      }
+      return changed ? { typing: next } : s;
+    }),
+
+  onPresence: (presence) => set({ presence }),
+}));
+
+/** Sum of unread messages in conversations that are not muted. */
+export function totalUnread(conversations: ConversationView[]): number {
+  return conversations.reduce((n, c) => n + (c.is_muted ? 0 : c.unread_count), 0);
+}
+
+/**
+ * Presence of an employee from their connected devices: online if any device is
+ * online, otherwise busy, do-not-disturb, away; offline when none is connected.
+ */
+export function employeePresence(peers: ConnectedPeer[], employeeId: string | null): PresenceShown {
+  if (!employeeId) return "offline";
+  const mine = peers.filter((p) => p.info.employee_id === employeeId).map((p) => p.info.presence);
+  if (!mine.length) return "offline";
+  if (mine.includes(0)) return "online";
+  if (mine.includes(2)) return "busy";
+  if (mine.includes(3)) return "dnd";
+  return "away";
+}
+
+export const PRESENCE_LABEL: Record<PresenceShown, string> = {
+  online: "Online",
+  away: "Away",
+  busy: "Busy",
+  dnd: "Do not disturb",
+  offline: "Offline",
+};

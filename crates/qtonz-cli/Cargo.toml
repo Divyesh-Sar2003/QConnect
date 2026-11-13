@@ -1,0 +1,24 @@
+[package]
+name = "qtonz-cli"
+description = "Headless QTONZ CONNECT peer and diagnostics tool (same stack as the desktop app, no window)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "qtonz-cli"
+path = "src/main.rs"
+
+[dependencies]
+qtonz-core = { path = "../qtonz-core" }
+qtonz-net = { path = "../qtonz-net" }
+qtonz-identity = { path = "../qtonz-identity" }
+tokio = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+comfy-table = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }

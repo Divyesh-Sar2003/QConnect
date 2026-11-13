@@ -1,0 +1,238 @@
+import { clsx } from "clsx";
+import { memo, useState } from "react";
+import { Check, CheckCheck, Clock, CornerUpLeft, Pencil, SmilePlus, Star, Trash2 } from "lucide-react";
+import { formatTime } from "../../lib/format";
+import type { MessageRow } from "../../lib/types";
+import { EmojiPicker, QUICK_REACTIONS } from "./EmojiPicker";
+
+export interface BubbleActions {
+  onReply: (m: MessageRow) => void;
+  onEdit: (m: MessageRow) => void;
+  onDelete: (m: MessageRow) => void;
+  onReact: (m: MessageRow, emoji: string, remove: boolean) => void;
+  onStar: (m: MessageRow) => void;
+  onJump: (messageId: string) => void;
+}
+
+/** Delivery state of one of our own messages. */
+function Receipt({ m, readByOthers }: { m: MessageRow; readByOthers: number }) {
+  if (m.lamport <= readByOthers) {
+    return (
+      <span title="Read" className="text-brand-300">
+        <CheckCheck size={14} />
+      </span>
+    );
+  }
+  switch (m.send_state) {
+    case "delivered_all":
+      return (
+        <span title={`Delivered to ${m.delivered_devices} device${m.delivered_devices === 1 ? "" : "s"}`}>
+          <CheckCheck size={14} />
+        </span>
+      );
+    case "delivered_some":
+      return (
+        <span title={`Delivered to ${m.delivered_devices} device(s); still waiting for the others`}>
+          <Check size={14} />
+        </span>
+      );
+    case "pending":
+      return (
+        <span title="Waiting on this device until the recipient is reachable">
+          <Clock size={13} />
+        </span>
+      );
+    default:
+      return (
+        <span title="Stored. The recipient has no enrolled device yet.">
+          <Check size={14} className="opacity-50" />
+        </span>
+      );
+  }
+}
+
+function groupReactions(m: MessageRow): { emoji: string; who: string[] }[] {
+  const out: { emoji: string; who: string[] }[] = [];
+  for (const r of m.reactions) {
+    const g = out.find((x) => x.emoji === r.emoji);
+    if (g) g.who.push(r.employee_id);
+    else out.push({ emoji: r.emoji, who: [r.employee_id] });
+  }
+  return out;
+}
+
+export const MessageBubble = memo(function MessageBubble({
+  m,
+  mine,
+  me,
+  compact,
+  highlight,
+  readByOthers,
+  nameOf,
+  actions,
+}: {
+  m: MessageRow;
+  mine: boolean;
+  me: string;
+  /** Follows a message of the same sender closely: tighter spacing. */
+  compact: boolean;
+  highlight: boolean;
+  readByOthers: number;
+  nameOf: (employeeId: string) => string;
+  actions: BubbleActions;
+}) {
+  const [picker, setPicker] = useState(false);
+  const deleted = m.deleted_ms != null;
+  const reactions = groupReactions(m);
+
+  return (
+    <div
+      data-mid={m.message_id}
+      className={clsx("group flex px-5", mine ? "justify-end" : "justify-start", compact ? "mt-0.5" : "mt-3")}
+    >
+      <div className={clsx("relative max-w-[72%] min-w-0 flex flex-col", mine ? "items-end" : "items-start")}>
+        {/* Hover actions */}
+        {!deleted && (
+          <div
+            className={clsx(
+              "absolute -top-7 z-10 hidden group-hover:flex items-center gap-0.5 rounded-lg bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] px-1 py-0.5",
+              mine ? "right-2" : "left-2",
+              picker && "!flex",
+            )}
+          >
+            {QUICK_REACTIONS.slice(0, 4).map((e) => (
+              <button
+                key={e}
+                type="button"
+                title={`React ${e}`}
+                onClick={() =>
+                  actions.onReact(
+                    m,
+                    e,
+                    m.reactions.some((r) => r.emoji === e && r.employee_id === me),
+                  )
+                }
+                className="h-7 w-7 rounded-md text-[15px] grid place-items-center hover:bg-[var(--surface-2)]"
+              >
+                {e}
+              </button>
+            ))}
+            <IconButton title="More reactions" onClick={() => setPicker((p) => !p)}>
+              <SmilePlus size={15} />
+            </IconButton>
+            <IconButton title="Reply" onClick={() => actions.onReply(m)}>
+              <CornerUpLeft size={15} />
+            </IconButton>
+            <IconButton title={m.is_starred ? "Remove star" : "Star (only on this device)"} onClick={() => actions.onStar(m)}>
+              <Star size={15} className={m.is_starred ? "fill-warning text-warning" : undefined} />
+            </IconButton>
+            {mine && (
+              <>
+                <IconButton title="Edit" onClick={() => actions.onEdit(m)}>
+                  <Pencil size={14} />
+                </IconButton>
+                <IconButton title="Delete for everyone" onClick={() => actions.onDelete(m)}>
+                  <Trash2 size={14} className="text-danger" />
+                </IconButton>
+              </>
+            )}
+            {picker && (
+              <div className={clsx("absolute top-9 z-20", mine ? "right-0" : "left-0")}>
+                <EmojiPicker
+                  onClose={() => setPicker(false)}
+                  onPick={(e) => {
+                    setPicker(false);
+                    actions.onReact(
+                      m,
+                      e,
+                      m.reactions.some((r) => r.emoji === e && r.employee_id === me),
+                    );
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        <div
+          className={clsx(
+            "rounded-2xl px-3.5 py-2 text-[14px] leading-[1.45] transition-shadow",
+            mine ? "bg-brand-500 text-white rounded-br-md" : "glass-2 rounded-bl-md",
+            highlight && "ring-2 ring-warning",
+            deleted && "opacity-70",
+          )}
+        >
+          {m.reply_to && !deleted && (
+            <button
+              type="button"
+              onClick={() => m.reply_to && actions.onJump(m.reply_to)}
+              className={clsx(
+                "block w-full text-left mb-1.5 pl-2 pr-2 py-1 rounded-md border-l-2 text-[12.5px]",
+                mine ? "border-white/70 bg-white/15" : "border-brand-400 bg-[var(--surface-2)]",
+              )}
+            >
+              <span className="block font-medium">{m.reply_sender ? nameOf(m.reply_sender) : "Message"}</span>
+              <span className={clsx("block truncate", mine ? "text-white/80" : "text-muted")}>
+                {m.reply_text ?? (m.reply_sender ? "This message was deleted" : "Not available on this device")}
+              </span>
+            </button>
+          )}
+          {deleted ? (
+            <span className="italic">This message was deleted</span>
+          ) : (
+            <span className="selectable whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{m.text}</span>
+          )}
+          <span
+            className={clsx(
+              "float-right ml-3 mt-1.5 flex items-center gap-1 text-[10.5px] leading-none select-none",
+              mine ? "text-white/75" : "text-faint",
+            )}
+          >
+            {m.is_starred && <Star size={10} className="fill-current" />}
+            {m.edited_ms != null && !deleted && <span title={new Date(m.edited_ms).toLocaleString()}>edited</span>}
+            <span title={new Date(m.created_ms).toLocaleString()}>{formatTime(m.created_ms)}</span>
+            {mine && !deleted && <Receipt m={m} readByOthers={readByOthers} />}
+          </span>
+        </div>
+
+        {reactions.length > 0 && (
+          <div className={clsx("flex flex-wrap gap-1 mt-1", mine && "justify-end")}>
+            {reactions.map((r) => {
+              const iReacted = r.who.includes(me);
+              return (
+                <button
+                  key={r.emoji}
+                  type="button"
+                  title={r.who.map(nameOf).join(", ")}
+                  onClick={() => actions.onReact(m, r.emoji, iReacted)}
+                  className={clsx(
+                    "h-6 px-1.5 rounded-full border text-[12.5px] flex items-center gap-1",
+                    iReacted
+                      ? "bg-brand-500/15 border-brand-500/40 text-brand-500"
+                      : "bg-[var(--surface-2)] border-[var(--border)] text-muted",
+                  )}
+                >
+                  <span>{r.emoji}</span>
+                  <span className="text-[11.5px] font-medium">{r.who.length}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+function IconButton({ title, onClick, children }: { title: string; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      className="h-7 w-7 rounded-md grid place-items-center text-muted hover:text-[var(--text)] hover:bg-[var(--surface-2)]"
+    >
+      {children}
+    </button>
+  );
+}

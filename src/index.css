@@ -1,0 +1,160 @@
+@import "tailwindcss";
+
+/* Dark mode is driven by data-theme on <html>, or by the OS when unset. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+  --font-sans:
+    "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI Variable", "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+
+  --color-brand-50: #eef4ff;
+  --color-brand-100: #d9e6ff;
+  --color-brand-200: #bcd2ff;
+  --color-brand-300: #8eb4ff;
+  --color-brand-400: #598bff;
+  --color-brand-500: #3366ff;
+  --color-brand-600: #1f4bf0;
+  --color-brand-700: #1a3bd1;
+  --color-brand-800: #1b33a8;
+  --color-brand-900: #1b2f84;
+
+  --color-success: #22c55e;
+  --color-warning: #f59e0b;
+  --color-danger: #ef4444;
+
+  --radius-tile: 14px;
+  --radius-pill: 999px;
+}
+
+/* Semantic tokens (light) */
+:root {
+  color-scheme: light;
+  --bg: #eef1f6;
+  --bg-accent-1: rgba(51, 102, 255, 0.14);
+  --bg-accent-2: rgba(168, 85, 247, 0.12);
+  --surface: rgba(255, 255, 255, 0.72);
+  --surface-solid: #ffffff;
+  --surface-2: rgba(255, 255, 255, 0.55);
+  --border: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.14);
+  --text: #0f172a;
+  --text-muted: #64748b;
+  --text-faint: #94a3b8;
+  --shadow: 0 10px 30px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b1020;
+  --bg-accent-1: rgba(51, 102, 255, 0.22);
+  --bg-accent-2: rgba(168, 85, 247, 0.16);
+  --surface: rgba(20, 27, 48, 0.62);
+  --surface-solid: #141b30;
+  --surface-2: rgba(30, 38, 66, 0.55);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text: #e5e9f2;
+  --text-muted: #9aa5bd;
+  --text-faint: #6b7590;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0b1020;
+    --bg-accent-1: rgba(51, 102, 255, 0.22);
+    --bg-accent-2: rgba(168, 85, 247, 0.16);
+    --surface: rgba(20, 27, 48, 0.62);
+    --surface-solid: #141b30;
+    --surface-2: rgba(30, 38, 66, 0.55);
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #e5e9f2;
+    --text-muted: #9aa5bd;
+    --text-faint: #6b7590;
+    --shadow: 0 10px 30px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.3);
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  color: var(--text);
+  background:
+    radial-gradient(1200px 600px at -10% -10%, var(--bg-accent-1), transparent 60%),
+    radial-gradient(900px 500px at 110% 110%, var(--bg-accent-2), transparent 60%),
+    var(--bg);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  overflow: hidden;
+}
+
+/* Allow selecting text where it matters. */
+.selectable,
+input,
+textarea,
+code,
+pre {
+  user-select: text;
+}
+
+@utility glass {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(22px) saturate(1.35);
+  -webkit-backdrop-filter: blur(22px) saturate(1.35);
+}
+
+@utility glass-2 {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(16px) saturate(1.2);
+  -webkit-backdrop-filter: blur(16px) saturate(1.2);
+}
+
+@utility text-muted {
+  color: var(--text-muted);
+}
+@utility text-faint {
+  color: var(--text-faint);
+}
+@utility border-base {
+  border-color: var(--border);
+}
+@utility bg-surface {
+  background: var(--surface-solid);
+}
+
+/* Thin, unobtrusive scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Focus ring */
+:focus-visible {
+  outline: 2px solid var(--color-brand-400);
+  outline-offset: 2px;
+  border-radius: 8px;
+}

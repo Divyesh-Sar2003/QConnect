@@ -1,0 +1,1398 @@
+//! `qtonz-cli` — the QTONZ CONNECT peer stack without a window.
+//!
+//! Phase 2: `ifaces`, `config`, `status`, `info`, `firewall`.
+//! Phase 3: `run`, `discover`, `devices`, `stats`, `diag loopback|broadcast`.
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, Table};
+use qtonz_core::api::devices::DiscoveredDevice;
+use qtonz_core::{AppConfig, AppCore, AppPaths, CoreEvent};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "qtonz-cli",
+    version,
+    about = "QTONZ CONNECT headless peer & diagnostics"
+)]
+struct Cli {
+    /// Data directory (defaults to the per-OS application data folder).
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+    /// Log filter (e.g. `info`, `qtonz_net=debug`). Logs also go to <data-dir>/logs.
+    #[arg(long, global = true, default_value = "warn")]
+    log: String,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List network interfaces with IP, mask, broadcast, gateway and eligibility.
+    Ifaces {
+        #[arg(long)]
+        json: bool,
+        /// Keep running and print changes as they happen (10 s poll).
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Show, validate or reset the local configuration.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// Network status summary (what the status bar shows).
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Application / platform information.
+    Info,
+    /// Firewall / OS permission guidance for the configured ports.
+    Firewall,
+    /// Run the headless peer (discovery engine) until Ctrl+C, printing events.
+    Run {
+        /// Stop automatically after this many seconds.
+        #[arg(long)]
+        seconds: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run discovery for a while, then print the devices found.
+    Discover {
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the cached device list without running discovery.
+    Devices {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discovery packet counters.
+    Stats,
+    /// Network diagnostics.
+    Diag {
+        #[command(subcommand)]
+        cmd: DiagCmd,
+    },
+    /// Test the connection to a peer (DNS → TCP → QCP HELLO → UDP probe).
+    Peer {
+        #[command(subcommand)]
+        cmd: PeerCmd,
+    },
+    /// Recent connection log (inbound and outbound attempts).
+    Connections {
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Organization: create, export the signing key, show status.
+    Org {
+        #[command(subcommand)]
+        cmd: OrgCmd,
+    },
+    /// Join an organization through an administrator device.
+    Enroll {
+        /// Administrator host or IP (optional: discovered devices are tried otherwise).
+        admin_host: Option<String>,
+        #[arg(long)]
+        admin_port: Option<u16>,
+        #[arg(long)]
+        employee: String,
+        #[arg(long)]
+        name: String,
+        /// Pre-authorization token from IT (skips the SAS step).
+        #[arg(long)]
+        token: Option<String>,
+        /// Give up after this many seconds (default: wait for the administrator).
+        #[arg(long, default_value_t = 660)]
+        timeout: u64,
+    },
+    /// Administrator operations (device must hold the organization key).
+    Admin {
+        #[command(subcommand)]
+        cmd: AdminCmd,
+    },
+    /// Keep the authenticated peer stack running and print connected peers.
+    Peers {
+        #[arg(long, default_value_t = 20)]
+        seconds: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Security / administrative audit log.
+    Audit {
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Send a direct message to an employee. If none of their devices is reachable
+    /// the message stays queued on this device and is delivered when one connects.
+    Send {
+        /// Employee id of the recipient (e.g. QT-0002).
+        employee: String,
+        text: String,
+        /// Seconds to wait for a delivery receipt before exiting.
+        #[arg(long, default_value_t = 10)]
+        wait: u64,
+    },
+    /// Run the peer and print messages as they are stored (history first).
+    Tail {
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
+    /// Without an id: list conversations. With an id: print its event log in
+    /// canonical order (identical on every device that is in sync).
+    Dump {
+        conversation_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Local database backups.
+    Backup {
+        #[command(subcommand)]
+        cmd: BackupCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Write a backup now (the newest 7 are kept).
+    Now,
+    List,
+    /// Replace the database with a backup of this device (a safety copy is made first).
+    Restore {
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum OrgCmd {
+    /// Create a new organization on this device (first administrator).
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        employee: String,
+        #[arg(long)]
+        display_name: String,
+        #[arg(long, default_value = "IT")]
+        department: String,
+        #[arg(long, default_value = "Administrator")]
+        designation: String,
+        /// Passphrase for the exported key file (min 8 chars).
+        #[arg(long)]
+        passphrase: String,
+    },
+    /// Export the organization key to a .qtk file.
+    Export {
+        #[arg(long)]
+        passphrase: String,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Identity / membership status of this device.
+    Status,
+    /// Leave the organization and forget all trust (destructive).
+    Reset {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AdminCmd {
+    /// Waiting enrollment requests (keeps running `--seconds` so requests can arrive).
+    Pending {
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+    },
+    /// Approve a pending request (run `admin serve` in another terminal to keep the
+    /// session open, or approve from the desktop app).
+    Approve {
+        request_id: String,
+        #[arg(long, default_value = "")]
+        department: String,
+        #[arg(long, default_value = "")]
+        designation: String,
+        #[arg(long)]
+        admin: bool,
+    },
+    Reject {
+        request_id: String,
+        #[arg(long, default_value = "rejected by administrator")]
+        reason: String,
+    },
+    /// Run as an administrator: accept enrollment requests and approve them
+    /// interactively from the terminal (shows the SAS code to compare).
+    Serve {
+        #[arg(long, default_value_t = 600)]
+        seconds: u64,
+        /// Approve every request automatically after printing its SAS (lab use only).
+        #[arg(long)]
+        auto_approve: bool,
+        #[arg(long, default_value = "")]
+        department: String,
+        #[arg(long, default_value = "")]
+        designation: String,
+    },
+    /// Authorized devices and their state.
+    Devices {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a device's authorization.
+    Revoke {
+        device_id: String,
+        #[arg(long, default_value = "revoked by administrator")]
+        reason: String,
+    },
+    /// Create a pre-authorization token for an employee.
+    Preauth {
+        #[arg(long)]
+        employee: String,
+        #[arg(long)]
+        display_name: String,
+        #[arg(long, default_value = "")]
+        department: String,
+        #[arg(long, default_value = "")]
+        designation: String,
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
+    /// Which device acknowledged which document version.
+    Propagation,
+}
+
+#[derive(Subcommand)]
+enum PeerCmd {
+    Test {
+        host: String,
+        #[arg(long, default_value_t = 37021)]
+        msg_port: u16,
+        /// Peer's UDP discovery port if it differs from ours.
+        #[arg(long)]
+        discovery_port: Option<u16>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    Show,
+    Path,
+    Validate,
+    Reset,
+    /// Change the three ports.
+    SetPorts {
+        #[arg(long)]
+        discovery: Option<u16>,
+        #[arg(long)]
+        messaging: Option<u16>,
+        #[arg(long)]
+        file: Option<u16>,
+    },
+    /// Add a manual peer (host or IP; optional discovery port if the peer uses another).
+    AddPeer {
+        host: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        discovery_port: Option<u16>,
+    },
+    /// Enable or disable UDP broadcast discovery.
+    Broadcast {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DiagCmd {
+    /// Send a probe to our own address and confirm the listener receives it.
+    Loopback,
+    /// Probe every broadcast target and count replies per target.
+    Broadcast,
+    /// Check that our TCP/UDP listeners are bound and reachable locally.
+    Ports,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let paths = match &cli.data_dir {
+        Some(d) => AppPaths::from_data_dir(d.clone()),
+        None => AppPaths::default_dirs()?,
+    };
+    paths.ensure()?;
+    qtonz_core::logging::init(&paths.logs_dir, &cli.log, true);
+
+    match cli.cmd {
+        Cmd::Ifaces { json, watch } => {
+            let core = AppCore::start(paths).await?;
+            let list = core.interfaces().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                print_ifaces(&list);
+            }
+            if watch {
+                eprintln!("watching for interface changes (Ctrl+C to stop)…");
+                let mut rx = core.bus().subscribe();
+                while let Ok(ev) = rx.recv().await {
+                    if let CoreEvent::InterfacesChanged(ch) = ev {
+                        println!(
+                            "\n[change] added={} removed={} changed={}",
+                            ch.added.len(),
+                            ch.removed.len(),
+                            ch.changed.len()
+                        );
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&ch)?);
+                        } else {
+                            print_ifaces(&ch.all);
+                        }
+                    }
+                }
+            }
+            core.shutdown().await;
+        }
+        Cmd::Config { cmd } => config_cmd(&paths, cmd)?,
+        Cmd::Status { json } => {
+            let core = AppCore::start(paths).await?;
+            let s = core.network_status().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                println!(
+                    "LAN: {}  interfaces: {} ({} eligible)  primary: {} ({})",
+                    if s.lan_connected {
+                        "connected"
+                    } else {
+                        "not connected"
+                    },
+                    s.interfaces_total,
+                    s.interfaces_eligible,
+                    s.primary_ip.as_deref().unwrap_or("-"),
+                    s.primary_interface.as_deref().unwrap_or("-"),
+                );
+                println!(
+                    "ports: discovery udp/{}  messaging tcp/{}  files tcp/{}",
+                    s.ports.discovery, s.ports.messaging, s.ports.file
+                );
+                println!(
+                    "discovery: {}  devices: {} known / {} online  peers connected: {}  pending: {}  transfers: {}",
+                    if s.discovery_active { "active" } else { "inactive" },
+                    s.devices_known,
+                    s.devices_online,
+                    s.peers_online,
+                    s.pending_messages,
+                    s.active_transfers
+                );
+            }
+            core.shutdown().await;
+        }
+        Cmd::Info => {
+            let core = AppCore::start(paths).await?;
+            println!("{}", serde_json::to_string_pretty(&core.app_info().await)?);
+            core.shutdown().await;
+        }
+        Cmd::Firewall => {
+            let cfg = AppConfig::load_or_create(&paths.config_path)?;
+            let g = qtonz_core::platform::firewall_guidance(&cfg.discovery);
+            println!("{}\n", g.summary);
+            for c in &g.commands {
+                println!("  {c}");
+            }
+            for n in &g.notes {
+                println!("\nnote: {n}");
+            }
+        }
+        Cmd::Run { seconds, json } => {
+            let core = AppCore::start(paths).await?;
+            let info = core.app_info().await;
+            eprintln!(
+                "running as {} [{}] — Ctrl+C to stop",
+                info.device_name, info.fingerprint
+            );
+            let mut rx = core.bus().subscribe();
+            let deadline = seconds.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
+            loop {
+                let ev = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => break,
+                    ev = rx.recv() => match ev { Ok(ev) => ev, Err(_) => break },
+                };
+                match ev {
+                    CoreEvent::DevicesChanged(list) => {
+                        if json {
+                            println!("{}", serde_json::to_string(&list)?);
+                        } else if let Some(d) = list.first() {
+                            println!(
+                                "[seen] {} {:<24} {:<16} msg:{} {}",
+                                d.fingerprint,
+                                d.display_name,
+                                d.addresses
+                                    .first()
+                                    .map(|a| a.ip.clone())
+                                    .unwrap_or_default(),
+                                d.addresses.first().map(|a| a.msg_port).unwrap_or(0),
+                                d.addresses
+                                    .first()
+                                    .map(|a| a.source.clone())
+                                    .unwrap_or_default(),
+                            );
+                        }
+                    }
+                    CoreEvent::NetworkStatus(s) if !json => {
+                        eprintln!(
+                            "[status] discovery={} devices={}/{} online",
+                            if s.discovery_active {
+                                "active"
+                            } else {
+                                "inactive"
+                            },
+                            s.devices_online,
+                            s.devices_known
+                        );
+                    }
+                    CoreEvent::DiscoveryStats(s) if json => {
+                        println!("{}", serde_json::to_string(&s)?)
+                    }
+                    _ => {}
+                }
+            }
+            core.shutdown().await;
+        }
+        Cmd::Discover { seconds, json } => {
+            let core = AppCore::start(paths).await?;
+            let _ = core.discovery_refresh().await;
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            let list = core.devices().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                print_devices(&list);
+            }
+            core.shutdown().await;
+        }
+        Cmd::Devices { json } => {
+            let core = AppCore::start(paths).await?;
+            let list = core.devices().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                print_devices(&list);
+            }
+            core.shutdown().await;
+        }
+        Cmd::Stats => {
+            let core = AppCore::start(paths).await?;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            println!("{}", serde_json::to_string_pretty(&core.discovery_stats())?);
+            core.shutdown().await;
+        }
+        Cmd::Diag { cmd } => {
+            let core = AppCore::start(paths).await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            match cmd {
+                DiagCmd::Loopback => {
+                    let r = core.loopback_test().await;
+                    println!("{}", serde_json::to_string_pretty(&r)?);
+                    if !r.ok {
+                        core.shutdown().await;
+                        std::process::exit(2);
+                    }
+                }
+                DiagCmd::Broadcast => match core.broadcast_test().await {
+                    Ok(r) => println!("{}", serde_json::to_string_pretty(&r)?),
+                    Err(e) => {
+                        eprintln!("broadcast test failed: {e}");
+                        core.shutdown().await;
+                        std::process::exit(2);
+                    }
+                },
+                DiagCmd::Ports => {
+                    let r = core.port_self_test().await;
+                    for c in &r.checks {
+                        println!(
+                            "{:<4} {:<28} {:<22} {}  {}",
+                            c.protocol,
+                            c.label,
+                            c.addr,
+                            if c.ok { "OK  " } else { "FAIL" },
+                            c.detail
+                        );
+                    }
+                    if !r.all_ok {
+                        core.shutdown().await;
+                        std::process::exit(2);
+                    }
+                }
+            }
+            core.shutdown().await;
+        }
+        Cmd::Peer { cmd } => {
+            let core = AppCore::start(paths).await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            match cmd {
+                PeerCmd::Test {
+                    host,
+                    msg_port,
+                    discovery_port,
+                    json,
+                } => {
+                    let r = core
+                        .test_peer(qtonz_net::ManualPeer {
+                            label: host.clone(),
+                            host,
+                            msg_port,
+                            discovery_port,
+                            ..Default::default()
+                        })
+                        .await;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&r)?);
+                    } else {
+                        for s in &r.steps {
+                            println!(
+                                "{} {:<34} {:>5} ms  {}",
+                                if s.ok { "OK  " } else { "FAIL" },
+                                s.name,
+                                s.duration_ms,
+                                s.detail
+                            );
+                        }
+                        println!("\n{}", r.summary);
+                    }
+                    core.shutdown().await;
+                    if !r.reachable {
+                        std::process::exit(2);
+                    }
+                }
+            }
+        }
+        Cmd::Org { cmd } => org_cmd(paths, cmd).await?,
+        Cmd::Enroll {
+            admin_host,
+            admin_port,
+            employee,
+            name,
+            token,
+            timeout,
+        } => {
+            let core = AppCore::start(paths).await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            core.enroll_start(qtonz_core::api::identity::JoinRequest {
+                employee_id: employee,
+                display_name: name,
+                admin_host,
+                admin_port,
+                token,
+            })
+            .await?;
+            let mut rx = core.bus().subscribe();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
+            let mut last_msg = String::new();
+            let mut shown_sas = String::new();
+            let mut code = 0;
+            loop {
+                let st = core.identity_status().await;
+                if let Some(m) = &st.pending_message {
+                    if *m != last_msg {
+                        eprintln!("[{}] {m}", st.state);
+                        last_msg = m.clone();
+                    }
+                }
+                if let Some(s) = &st.pending_sas {
+                    if s.code != shown_sas {
+                        println!("\n  PAIRING CODE: {}   (administrator device {} at {})\n  Tell this code to the administrator and wait for approval.\n", s.code, s.admin_fingerprint, s.admin_addr);
+                        shown_sas = s.code.clone();
+                    }
+                }
+                if st.state == "enrolled" {
+                    println!(
+                        "Enrolled as {} ({}) in organization {}",
+                        st.display_name.unwrap_or_default(),
+                        st.employee_id.unwrap_or_default(),
+                        st.org_name.unwrap_or_default()
+                    );
+                    break;
+                }
+                if st.state == "none"
+                    && st
+                        .pending_message
+                        .as_deref()
+                        .map(|m| m.starts_with("Rejected"))
+                        .unwrap_or(false)
+                {
+                    code = 2;
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => { code = 130; break; }
+                    _ = tokio::time::sleep_until(deadline) => { eprintln!("timed out"); code = 3; break; }
+                    _ = rx.recv() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+            core.shutdown().await;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Cmd::Admin { cmd } => admin_cmd(paths, cmd).await?,
+        Cmd::Peers { seconds, json } => {
+            let core = AppCore::start(paths).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+            loop {
+                let peers = core.connected_peers().await;
+                if json {
+                    println!("{}", serde_json::to_string(&peers)?);
+                } else {
+                    println!(
+                        "[{}] {} connected: {}",
+                        chrono::Local::now().format("%H:%M:%S"),
+                        peers.len(),
+                        peers
+                            .iter()
+                            .map(|p| format!(
+                                "{} ({}, {} {}ms)",
+                                p.info.display_name, p.info.employee_id, p.direction, p.rtt_ms
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    );
+                }
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
+            core.shutdown().await;
+        }
+        Cmd::Audit { category, limit } => {
+            let core = AppCore::start(paths).await?;
+            let rows = core.audit_recent(category, limit).await;
+            let mut t = Table::new();
+            t.load_style(UTF8_FULL_CONDENSED);
+            t.set_header(["Time", "Category", "Action", "Actor", "Subject", "Detail"]);
+            for r in &rows {
+                let when = chrono::DateTime::from_timestamp_millis(r.ts_ms)
+                    .map(|d| {
+                        d.with_timezone(&chrono::Local)
+                            .format("%H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                t.add_row(vec![
+                    Cell::new(when),
+                    Cell::new(&r.category),
+                    Cell::new(&r.action),
+                    Cell::new(
+                        r.actor_employee
+                            .clone()
+                            .or_else(|| r.actor_device.map(|d| d.short()))
+                            .unwrap_or_default(),
+                    ),
+                    Cell::new(r.subject.clone().unwrap_or_default()),
+                    Cell::new(r.detail.clone().unwrap_or_default()),
+                ]);
+            }
+            println!("{t}");
+            core.shutdown().await;
+        }
+        Cmd::Send {
+            employee,
+            text,
+            wait,
+        } => {
+            let core = AppCore::start(paths).await?;
+            let conv = core.open_dm(&employee).await?;
+            let id = core.send_message(&conv, &text, None).await?;
+            println!("stored  message {id} in conversation {conv}");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
+            let mut state = String::from("pending");
+            let mut devices = 0;
+            while tokio::time::Instant::now() < deadline {
+                if let Some(m) = core
+                    .messages(&conv, None, 500)
+                    .await?
+                    .into_iter()
+                    .find(|m| m.message_id.to_string() == id)
+                {
+                    state = m.send_state.clone();
+                    devices = m.delivered_devices;
+                    if state == "delivered_all" || state == "stored" {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            match state.as_str() {
+                "delivered_all" => println!("delivered to {devices} device(s) of {employee}"),
+                "delivered_some" => println!(
+                    "delivered to {devices} device(s); still queued for the others"
+                ),
+                "stored" => println!("{employee} has no active device yet; stored locally"),
+                _ => println!(
+                    "queued: no device of {employee} is reachable right now. It will be delivered when one connects (keep a peer running: qtonz-cli run)."
+                ),
+            }
+            core.shutdown().await;
+        }
+        Cmd::Tail { seconds } => {
+            let core = AppCore::start(paths).await?;
+            let mut rx = core.bus().subscribe();
+            let deadline = seconds.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
+            // message id -> last printed (text, state), so edits and receipts show too.
+            let mut seen: std::collections::HashMap<String, (Option<String>, String)> =
+                std::collections::HashMap::new();
+            loop {
+                for c in core.conversations().await {
+                    let id = c.row.conversation_id.to_string();
+                    for m in core.messages(&id, None, 500).await.unwrap_or_default() {
+                        let key = m.message_id.to_string();
+                        let now = (m.text.clone(), m.send_state.clone());
+                        if seen.get(&key) == Some(&now) {
+                            continue;
+                        }
+                        let first = !seen.contains_key(&key);
+                        seen.insert(key, now);
+                        let when = chrono::DateTime::from_timestamp_millis(m.created_ms as i64)
+                            .map(|d| {
+                                d.with_timezone(&chrono::Local)
+                                    .format("%H:%M:%S")
+                                    .to_string()
+                            })
+                            .unwrap_or_default();
+                        println!(
+                            "[{when}] {:<14} {}: {}{}{}  [{}]",
+                            c.display_title,
+                            m.sender_employee,
+                            match (&m.text, m.deleted_ms) {
+                                (_, Some(_)) => "(deleted)".to_string(),
+                                (Some(t), _) => t.clone(),
+                                (None, None) => String::new(),
+                            },
+                            if m.edited_ms.is_some() && m.deleted_ms.is_none() {
+                                " (edited)"
+                            } else {
+                                ""
+                            },
+                            if first { "" } else { "  (updated)" },
+                            m.send_state
+                        );
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => break,
+                    ev = rx.recv() => {
+                        if matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break; }
+                        // Coalesce bursts.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        while rx.try_recv().is_ok() {}
+                    }
+                }
+            }
+            core.shutdown().await;
+        }
+        Cmd::Dump {
+            conversation_id,
+            json,
+        } => {
+            let core = AppCore::start(paths).await?;
+            match conversation_id {
+                None => {
+                    let list = core.conversations().await;
+                    let st = core.sync_status().await;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        let mut t = Table::new();
+                        t.load_style(UTF8_FULL_CONDENSED);
+                        t.set_header(["Conversation", "With", "Unread", "Last message"]);
+                        for c in &list {
+                            t.add_row(vec![
+                                Cell::new(c.row.conversation_id.to_string()),
+                                Cell::new(format!(
+                                    "{} ({})",
+                                    c.display_title,
+                                    c.peer_employee.clone().unwrap_or_default()
+                                )),
+                                Cell::new(c.row.unread_count),
+                                Cell::new(c.row.last_text.clone().unwrap_or_default()),
+                            ]);
+                        }
+                        println!("{t}");
+                        println!(
+                            "{} conversation(s), {} event(s) stored, {} waiting for delivery",
+                            st.conversations, st.events_total, st.pending_events
+                        );
+                    }
+                }
+                Some(id) => {
+                    let events = core.dump_events(&id).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&events)?);
+                    } else {
+                        for e in &events {
+                            println!(
+                                "{} {} seq={:<4} lamport={:<4} {:<16} {} bytes  {}",
+                                e.id,
+                                e.author_device,
+                                e.seq,
+                                e.lamport,
+                                e.kind,
+                                e.body_len,
+                                e.author_employee
+                            );
+                        }
+                        println!("{} event(s)", events.len());
+                    }
+                }
+            }
+            core.shutdown().await;
+        }
+        Cmd::Backup { cmd } => {
+            let core = AppCore::start(paths).await?;
+            match cmd {
+                BackupCmd::Now => {
+                    let b = core.backup_now().await?;
+                    println!("backup written: {} ({} bytes)", b.path, b.size_bytes);
+                }
+                BackupCmd::List => {
+                    for b in core.backups() {
+                        let when = chrono::DateTime::from_timestamp_millis(b.modified_ms as i64)
+                            .map(|d| {
+                                d.with_timezone(&chrono::Local)
+                                    .format("%Y-%m-%d %H:%M:%S")
+                                    .to_string()
+                            })
+                            .unwrap_or_default();
+                        println!("{when}  {:>10} bytes  {}", b.size_bytes, b.path);
+                    }
+                }
+                BackupCmd::Restore { file } => {
+                    core.backup_restore(&file.display().to_string()).await?;
+                    println!(
+                        "database restored from {}. Anything newer than the backup is fetched from peers as they connect.",
+                        file.display()
+                    );
+                }
+            }
+            core.shutdown().await;
+        }
+        Cmd::Connections { limit, json } => {
+            let core = AppCore::start(paths).await?;
+            let rows = core.recent_connections(limit).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                let mut t = Table::new();
+                t.load_style(UTF8_FULL_CONDENSED);
+                t.set_header(["Time", "Dir", "Remote", "Phase", "Outcome", "Detail", "ms"]);
+                for r in &rows {
+                    let when = chrono::DateTime::from_timestamp_millis(r.ts_ms)
+                        .map(|d| {
+                            d.with_timezone(&chrono::Local)
+                                .format("%H:%M:%S")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| r.ts_ms.to_string());
+                    t.add_row(vec![
+                        Cell::new(when),
+                        Cell::new(&r.direction),
+                        Cell::new(r.remote_addr.clone().unwrap_or_default()),
+                        Cell::new(&r.phase),
+                        if r.outcome == "ok" {
+                            Cell::new("ok").fg(Color::Green)
+                        } else {
+                            Cell::new("fail").fg(Color::Red)
+                        },
+                        Cell::new(r.detail.clone().unwrap_or_default()),
+                        Cell::new(r.duration_ms.map(|d| d.to_string()).unwrap_or_default()),
+                    ]);
+                }
+                println!("{t}");
+            }
+            core.shutdown().await;
+        }
+    }
+    Ok(())
+}
+
+async fn org_cmd(paths: AppPaths, cmd: OrgCmd) -> Result<()> {
+    let core = AppCore::start(paths).await?;
+    match cmd {
+        OrgCmd::Create {
+            name,
+            employee,
+            display_name,
+            department,
+            designation,
+            passphrase,
+        } => {
+            let r = core
+                .org_create(qtonz_core::api::identity::CreateOrgRequest {
+                    org_name: name,
+                    employee_id: employee,
+                    display_name,
+                    department_id: department.clone(),
+                    department_name: department,
+                    designation,
+                    export_passphrase: passphrase,
+                })
+                .await?;
+            println!("organization created: {}\norganization key exported to: {}\nKEEP THAT FILE SAFE: without it no new devices can ever be enrolled.", r.org_id, r.export_path);
+        }
+        OrgCmd::Export { passphrase, path } => {
+            let p = core.org_export_key(&passphrase, path).await?;
+            println!("exported to {p}");
+        }
+        OrgCmd::Status => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&core.identity_status().await)?
+            );
+        }
+        OrgCmd::Reset { yes } => {
+            if !yes {
+                eprintln!("this forgets the organization, all trusted devices and the organization key on this device; re-run with --yes");
+                core.shutdown().await;
+                std::process::exit(2);
+            }
+            core.identity_reset().await?;
+            println!("identity reset; this device is no longer a member of any organization");
+        }
+    }
+    core.shutdown().await;
+    Ok(())
+}
+
+async fn admin_cmd(paths: AppPaths, cmd: AdminCmd) -> Result<()> {
+    let core = AppCore::start(paths).await?;
+    match cmd {
+        AdminCmd::Pending { seconds } => {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            let p = core.pending_enrollments().await;
+            if p.is_empty() {
+                println!("no pending enrollment requests");
+            }
+            for e in &p {
+                println!(
+                    "{}  {}  {} <{}>  device {}  SAS {}  from {}  {}s left",
+                    e.row.request_id,
+                    e.row.requested_employee.clone().unwrap_or_default(),
+                    e.row.requested_name.clone().unwrap_or_default(),
+                    e.row.device_name.clone().unwrap_or_default(),
+                    e.row.device_id.fingerprint(),
+                    e.row.sas_code.clone().unwrap_or_default(),
+                    e.row.remote_addr.clone().unwrap_or_default(),
+                    e.seconds_left
+                );
+            }
+        }
+        AdminCmd::Approve {
+            request_id,
+            department,
+            designation,
+            admin,
+        } => {
+            let s = core
+                .admin_approve(
+                    &request_id,
+                    qtonz_identity::authorization::AuthorizationRequest {
+                        employee_id: String::new(),
+                        display_name: String::new(),
+                        department_id: department,
+                        designation,
+                        roles: if admin { vec!["admin".into()] } else { vec![] },
+                        device_name: String::new(),
+                        platform: String::new(),
+                        expires_days: None,
+                    },
+                )
+                .await?;
+            println!(
+                "approved {} ({}) device {}",
+                s.display_name, s.employee_id, s.fingerprint
+            );
+        }
+        AdminCmd::Reject { request_id, reason } => {
+            core.admin_reject(&request_id, &reason).await?;
+            println!("rejected {request_id}");
+        }
+        AdminCmd::Serve {
+            seconds,
+            auto_approve,
+            department,
+            designation,
+        } => {
+            if !core.has_org_key() {
+                eprintln!("this device does not hold the organization key");
+                core.shutdown().await;
+                std::process::exit(2);
+            }
+            eprintln!("accepting enrollment requests for {seconds}s (Ctrl+C to stop)");
+            let mut rx = core.bus().subscribe();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+            let mut seen: std::collections::HashSet<String> = Default::default();
+            loop {
+                for e in core.pending_enrollments().await {
+                    if !seen.insert(e.row.request_id.clone()) {
+                        continue;
+                    }
+                    println!(
+                        "\n  REQUEST {}  {} <{}> on {}  device {}  from {}\n  PAIRING CODE SHOWN ON THAT DEVICE MUST READ: {}\n",
+                        e.row.request_id,
+                        e.row.requested_name.clone().unwrap_or_default(),
+                        e.row.requested_employee.clone().unwrap_or_default(),
+                        e.row.device_name.clone().unwrap_or_default(),
+                        e.row.device_id.fingerprint(),
+                        e.row.remote_addr.clone().unwrap_or_default(),
+                        e.row.sas_code.clone().unwrap_or_default()
+                    );
+                    if auto_approve {
+                        match core
+                            .admin_approve(
+                                &e.row.request_id,
+                                qtonz_identity::authorization::AuthorizationRequest {
+                                    employee_id: String::new(),
+                                    display_name: String::new(),
+                                    department_id: department.clone(),
+                                    designation: designation.clone(),
+                                    roles: vec![],
+                                    device_name: String::new(),
+                                    platform: String::new(),
+                                    expires_days: None,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(s) => {
+                                println!("  auto-approved {} ({})", s.display_name, s.employee_id)
+                            }
+                            Err(err) => println!("  approval failed: {err:#}"),
+                        }
+                    } else {
+                        println!("  approve with: qtonz-cli admin approve {}   (in another terminal, same --data-dir)", e.row.request_id);
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = rx.recv() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        }
+        AdminCmd::Devices { json } => {
+            let v = core.directory_view().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!(
+                    "organization: {}  directory v{}  revocations v{}  policy v{}",
+                    v.org_name, v.versions.directory, v.versions.revocation, v.versions.policy
+                );
+                let mut t = Table::new();
+                t.load_style(UTF8_FULL_CONDENSED);
+                t.set_header([
+                    "Fingerprint",
+                    "Employee",
+                    "Name",
+                    "Device",
+                    "Admin",
+                    "Status",
+                    "Trust",
+                    "Connected",
+                ]);
+                for d in &v.devices {
+                    t.add_row(vec![
+                        Cell::new(&d.fingerprint),
+                        Cell::new(&d.employee_id),
+                        Cell::new(&d.display_name),
+                        Cell::new(&d.device_name),
+                        Cell::new(if d.is_admin { "yes" } else { "" }),
+                        if d.status == "active" {
+                            Cell::new("active").fg(Color::Green)
+                        } else {
+                            Cell::new(&d.status).fg(Color::Red)
+                        },
+                        Cell::new(&d.trust),
+                        Cell::new(if d.connected { "yes" } else { "" }),
+                    ]);
+                }
+                println!("{t}");
+            }
+        }
+        AdminCmd::Revoke { device_id, reason } => {
+            // Give the peer manager a moment to connect so the revocation is pushed
+            // to online devices before this one-shot command exits.
+            for _ in 0..12 {
+                if !core.connected_peers().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let online = core.connected_peers().await.len();
+            core.admin_revoke_device(&device_id, &reason).await?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let p = core.propagation_view().await;
+            println!(
+                "revoked {device_id}; revocation list v{} pushed to {online} connected device(s). Offline devices receive it when they next connect to any peer.",
+                p.current.revocation
+            );
+        }
+        AdminCmd::Preauth {
+            employee,
+            display_name,
+            department,
+            designation,
+            days,
+        } => {
+            let r = core
+                .admin_create_preauth(
+                    qtonz_identity::documents::EmployeeRecord {
+                        employee_id: employee,
+                        display_name,
+                        department_id: department,
+                        designation,
+                        email: String::new(),
+                        is_admin: false,
+                        status: "active".into(),
+                    },
+                    days,
+                )
+                .await?;
+            println!(
+                "pre-authorization token for {}: {}   (valid {} days, single use)",
+                r.employee_id, r.token, days
+            );
+        }
+        AdminCmd::Propagation => {
+            let p = core.propagation_view().await;
+            println!(
+                "current: directory v{}  revocations v{}  policy v{}",
+                p.current.directory, p.current.revocation, p.current.policy
+            );
+            let mut t = Table::new();
+            t.load_style(UTF8_FULL_CONDENSED);
+            t.set_header([
+                "Device",
+                "Employee",
+                "Connected",
+                "Directory",
+                "Revocations",
+                "Policy",
+            ]);
+            for r in &p.rows {
+                t.add_row(vec![
+                    Cell::new(format!("{} ({})", r.device_name, r.fingerprint)),
+                    Cell::new(&r.employee_id),
+                    Cell::new(if r.connected { "yes" } else { "no" }),
+                    Cell::new(format!(
+                        "v{}{}",
+                        r.acked.directory,
+                        if r.acked.directory < p.current.directory {
+                            " ✗"
+                        } else {
+                            " ✓"
+                        }
+                    )),
+                    Cell::new(format!(
+                        "v{}{}",
+                        r.acked.revocation,
+                        if r.acked.revocation < p.current.revocation {
+                            " ✗"
+                        } else {
+                            " ✓"
+                        }
+                    )),
+                    Cell::new(format!(
+                        "v{}{}",
+                        r.acked.policy,
+                        if r.acked.policy < p.current.policy {
+                            " ✗"
+                        } else {
+                            " ✓"
+                        }
+                    )),
+                ]);
+            }
+            println!("{t}");
+        }
+    }
+    core.shutdown().await;
+    Ok(())
+}
+
+fn config_cmd(paths: &AppPaths, cmd: ConfigCmd) -> Result<()> {
+    let fail = |issues: &[qtonz_net::config::ConfigIssue]| {
+        for i in issues {
+            eprintln!("{}: {}", i.field, i.message);
+        }
+        std::process::exit(2);
+    };
+    match cmd {
+        ConfigCmd::Show => {
+            let cfg = AppConfig::load_or_create(&paths.config_path)?;
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+        }
+        ConfigCmd::Path => println!("{}", paths.config_path.display()),
+        ConfigCmd::Validate => {
+            let cfg = AppConfig::load_or_create(&paths.config_path)?;
+            let issues = cfg.validate();
+            if issues.is_empty() {
+                println!("OK: {} is valid", paths.config_path.display());
+            } else {
+                fail(&issues);
+            }
+        }
+        ConfigCmd::Reset => {
+            AppConfig::default().save(&paths.config_path)?;
+            println!("reset {}", paths.config_path.display());
+        }
+        ConfigCmd::SetPorts {
+            discovery,
+            messaging,
+            file,
+        } => {
+            let mut cfg = AppConfig::load_or_create(&paths.config_path)?;
+            if let Some(p) = discovery {
+                cfg.discovery.discovery_port = p;
+            }
+            if let Some(p) = messaging {
+                cfg.discovery.messaging_port = p;
+            }
+            if let Some(p) = file {
+                cfg.discovery.file_port = p;
+            }
+            let issues = cfg.validate();
+            if !issues.is_empty() {
+                fail(&issues);
+            }
+            cfg.save(&paths.config_path)?;
+            println!(
+                "ports: discovery={} messaging={} file={}",
+                cfg.discovery.discovery_port, cfg.discovery.messaging_port, cfg.discovery.file_port
+            );
+        }
+        ConfigCmd::AddPeer {
+            host,
+            label,
+            discovery_port,
+        } => {
+            let mut cfg = AppConfig::load_or_create(&paths.config_path)?;
+            cfg.discovery.manual_peers.push(qtonz_net::ManualPeer {
+                label: label.unwrap_or_else(|| host.clone()),
+                host: host.clone(),
+                discovery_port,
+                ..Default::default()
+            });
+            let issues = cfg.validate();
+            if !issues.is_empty() {
+                fail(&issues);
+            }
+            cfg.save(&paths.config_path)?;
+            println!("added manual peer {host}");
+        }
+        ConfigCmd::Broadcast { state } => {
+            let mut cfg = AppConfig::load_or_create(&paths.config_path)?;
+            cfg.discovery.udp_broadcast = state == "on";
+            cfg.save(&paths.config_path)?;
+            println!("udp_broadcast = {}", cfg.discovery.udp_broadcast);
+        }
+    }
+    Ok(())
+}
+
+fn print_ifaces(list: &[qtonz_net::NetInterface]) {
+    let mut t = Table::new();
+    t.load_style(UTF8_FULL_CONDENSED);
+    t.set_header([
+        "Interface",
+        "Type",
+        "IPv4",
+        "Mask",
+        "Broadcast",
+        "Gateway",
+        "State",
+        "Discovery",
+    ]);
+    for i in list {
+        let state = if i.is_up { "up" } else { "down" };
+        let disc = if i.eligible {
+            Cell::new("eligible").fg(Color::Green)
+        } else {
+            Cell::new(i.ineligible_reason.clone().unwrap_or_default()).fg(Color::DarkGrey)
+        };
+        let name = if i.is_default {
+            format!("{} *", i.friendly_name)
+        } else {
+            i.friendly_name.clone()
+        };
+        t.add_row(vec![
+            Cell::new(name),
+            Cell::new(i.kind.label()),
+            Cell::new(i.ipv4.map(|a| a.to_string()).unwrap_or_default()),
+            Cell::new(i.netmask.map(|a| a.to_string()).unwrap_or_default()),
+            Cell::new(i.broadcast.map(|a| a.to_string()).unwrap_or_default()),
+            Cell::new(i.gateway.map(|a| a.to_string()).unwrap_or_default()),
+            Cell::new(state),
+            disc,
+        ]);
+    }
+    println!("{t}");
+    println!("* = default route");
+}
+
+fn print_devices(list: &[DiscoveredDevice]) {
+    if list.is_empty() {
+        println!("no devices discovered");
+        return;
+    }
+    let mut t = Table::new();
+    t.load_style(UTF8_FULL_CONDENSED);
+    t.set_header([
+        "Fingerprint",
+        "Name",
+        "Employee",
+        "Address",
+        "Ports",
+        "Source",
+        "Seen",
+        "State",
+    ]);
+    for d in list {
+        let a = d.addresses.first();
+        t.add_row(vec![
+            Cell::new(&d.fingerprint),
+            Cell::new(&d.display_name),
+            Cell::new(d.employee_id.clone().unwrap_or_default()),
+            Cell::new(a.map(|a| a.ip.clone()).unwrap_or_default()),
+            Cell::new(
+                a.map(|a| format!("{}/{}", a.msg_port, a.file_port))
+                    .unwrap_or_default(),
+            ),
+            Cell::new(a.map(|a| a.source.clone()).unwrap_or_default()),
+            Cell::new(format!("{}×", d.seen_count)),
+            if d.online {
+                Cell::new("online · unauthorized").fg(Color::Yellow)
+            } else {
+                Cell::new("offline").fg(Color::DarkGrey)
+            },
+        ]);
+    }
+    println!("{t}");
+}

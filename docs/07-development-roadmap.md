@@ -1,0 +1,126 @@
+# QTONZ CONNECT — Development Roadmap
+
+**Document:** 07 of 07 (Phase 1 deliverable)
+**Status:** DRAFT — awaiting approval
+
+Rules observed throughout: one module per phase, complete source files with exact paths, build commands and a test procedure at the end of each phase, **no mock networking or simulated peers in production code**, no central server. Each phase ends with a checkpoint for your review before the next starts.
+
+| Phase | Name | Main crates / dirs | Exit criterion (demonstrable) |
+|---|---|---|---|
+| 1 | Architecture & protocol design | `docs/` | This document set approved |
+| 2 | Rust networking foundation & interface detection | workspace, `qtonz-proto`, `qtonz-net::ifaces`, `qtonz-core` skeleton, `qtonz-cli`, Tauri shell boots | `qtonz-cli ifaces` lists interfaces with IP/mask/broadcast/gateway on Win/mac/Ubuntu; Tauri window opens showing the same table |
+| 3 | UDP broadcast discovery | `qtonz-net::discovery`, `qtonz-store` (peer tables only), Network Devices view (basic) | Two real PCs on one VLAN see each other within 3 s; counters visible; foreign-org packets ignored |
+| 4 | Manual peers & multi-VLAN | broadcast targets, manual peers + Test Connection (TCP-level for now), peer cache, PEX frame plumbing, `docs/ops/router-udp-relay.md`, Network Settings page | Two PCs on different VLANs connect via manual peer; third PC learns the remote address via PEX; diagnostics report blocked ports correctly |
+| 5 | Secure peer authentication & pairing | `qtonz-identity`, `qtonz-net::tls/handshake`, enrollment flow, Create/Join org wizards, Admin ▸ Pending Devices | Unauthorized device is rejected (audit entry); SAS pairing enrolls a device; revocation closes live connection and propagates |
+| 6 | SQLite storage & sync engine | full `qtonz-store` schema, `qtonz-sync` (events, frontiers, queue, ACK, conflicts), backup | Localhost 2-peer test: 1 000 events each direction with random disconnects → identical logs, zero duplicates; restore-from-old-backup fast-forwards seq |
+| 7 | Direct messaging | `qtonz-core::api::messages`, chat UI (list, bubbles, composer, replies, reactions, edit/delete, receipts, typing, search, unread, starred) | Two employees chat across Win↔mac with receipts and offline queueing; search works; notifications fire |
+| 8 | Group messaging | `qtonz-sync::groups`, group UI, mentions | 3-member group where members go offline/online in all orders → converged history; last-admin guard; permissions enforced |
+| 9 | File sharing | `qtonz-files`, 37022 transport, attachment UI, previews | 1 GB file Win→Ubuntu with cancel/resume; SHA-256 mismatch detected; executable blocked by policy; 4 concurrent transfers |
+| 10 | Employee & administrator interfaces | full Admin page (directory, departments, policy editor, propagation matrix, org key, security log), Profile, Departments, polish (themes, animations, tray) | Admin publishes a policy → matrix shows which devices acked; deactivated employee's devices rejected everywhere online |
+| 11 | Packaging | `src-tauri/installer/*`, CI release workflow, firewall hooks, Local Network prompt, autostart, updater (optional internal endpoint), `docs/ops/*` | Signed-or-unsigned installers for Win x64, mac x64 + arm64, Ubuntu .deb/.AppImage install cleanly and pass first-run on fresh machines |
+| 12 | Network, security & production testing | `tests/scenarios/*`, hardening fixes, `docs/user/*` | All 18 spec scenarios executed on lab hardware with written results; security checklist passed |
+
+---
+
+## Phase details
+
+### Phase 2 — Rust networking foundation & interface detection
+**Deliverables**
+- Cargo workspace + all crate skeletons compiling; `rust-toolchain.toml`; CI matrix.
+- `qtonz-proto`: ids, consts, CBOR helpers, QDP + Frame definitions (with unit tests for round-trip encoding and size limits).
+- `qtonz-net::ifaces`: enumeration, eligibility, broadcast calculation, 10 s refresh, change events.
+- `qtonz-core`: config load/save, OS paths, event bus; `platform` stubs.
+- `qtonz-cli ifaces` and `qtonz-cli config`.
+- Tauri 2 app skeleton: window, tray, single-instance, Network Settings ▸ Interfaces table wired to a real command.
+- Frontend scaffold: Vite, Tailwind, theme tokens, layout shell, NavRail, NetworkStatusBar (placeholder values from real config).
+
+**Tests**: unit tests for broadcast math (`/24`, `/22`, `/30`, odd masks), interface classification; manual check on all three OSes.
+
+### Phase 3 — UDP broadcast discovery ✅ (built 2026-10-31)
+**Deliverables**: `discovery::{socket,sender,receiver,relay,stats}`, store tables `peer_addresses`, `unknown_devices`, `connection_log`; Network Devices view (live list with last seen, address, source); announce burst on start/iface change; Diagnostics: broadcast test, loopback test, packet counters.
+**Pulled forward from Phase 5**: the Ed25519 device key (`qtonz-identity::DeviceKey`) because announces are signed; the key file is still plain on disk until Phase 5 adds keychain wrapping. The full SQLite schema (migration 0001) is applied now so later phases only add repositories.
+**Tests**: scenarios 1, 5 (disabled), 10 (foreign org) from doc 03 §10 on two real machines; 50-process soak on one machine using distinct ports.
+**Verified so far (one PC, two CLI instances)**: scenario 1 over the real LAN broadcast on 192.168.70.255 with both instances sharing port 37020; scenario 5 with broadcast off and manual peers on ports 47020/47021; loopback self-test; foreign-org and tampered-signature rejection in unit tests. Two-machine runs are still owed.
+
+### Phase 4 — Manual peers & multi-VLAN support ✅ (built 2026-10-31)
+**Deliverables**: broadcast targets editor + per-target reply stats; manual peers CRUD + Test Connection (TCP + TLS-less probe at this stage, upgraded in Phase 5); unicast PROBE to cached/manual peers; `RELAY` re-broadcast; `PEERS` frame plumbing over a plain TCP framed connection (upgraded to TLS in Phase 5); `docs/ops/router-udp-relay.md` with Cisco / pfSense / MikroTik / Linux recipes; port accessibility (self) test.
+**Built**: `qtonz-net::transport` (framed listener on the messaging port with per-IP and concurrency limits, dialer, PEX helpers), per-target reply statistics in discovery, `AppCore::test_peer` (resolve → TCP → HELLO → UDP probe), port self-test, connection log (DB + live UI), peer-exchange pull when a new device is seen (10-minute cooldown), `docs/ops/router-udp-relay.md` and `docs/ops/firewall.md`. Every claimed identity is labelled *unverified*; Phase 5 wraps the same session in TLS with pinned keys.
+**Tests**: scenarios 3, 4, 6 of doc 03 §10 across two VLANs in the office (or two VMs on separate host-only networks with a router VM). Verified on one PC: HELLO/PEX round trip, non-QCP service detection, per-IP rate limit, two cores testing each other with logs on both sides. Two-VLAN runs are still owed.
+
+### Phase 5 — Secure peer authentication & pairing ✅ (built 2026-11-13)
+**Built**: `qtonz-identity` (keystore, org key, authorizations, signed documents, SAS, pre-auth, TLS cert); store repositories for directory, devices/trust, policy documents, acknowledgements, enrollment requests and audit; `qtonz-net::transport` rewritten on TLS 1.3 (pinned verifiers, channel-bound HELLO, long-lived heart-beated connections, peer manager with backoff and duplicate tie-break, restricted enrollment sessions, secure probe) replacing the Phase 4 plain-TCP listener; core trust table, policy gossip, admin and enrollment flows; CLI `org`, `enroll`, `admin`, `peers`, `audit`; onboarding wizard and Administration page. See doc 05 §10a for deviations.
+**Verified**: in-process test of create-org → SAS enrollment → mutual TLS connection → revocation dropping the link within 2 s with audit trail; real two-process CLI run of the same enrollment; revoked and unenrolled devices refused (spec scenarios 16 and 17); replayed HELLO rejected. Not yet verified: the desktop UI screens for this phase on a second machine, macOS Keychain and Linux Secret Service.
+
+**Deliverables**: `qtonz-identity` complete; TLS 1.3 mutual with pinned verifiers; HELLO/AUTH state machine with channel binding; RESTRICTED enrollment mode; SAS; pre-auth tokens; Create Organization wizard (forced key export); Join Organization wizard; Admin ▸ Pending Devices with approve/reject; `directory_snapshot` + `revocation_list` publish/gossip/ack; Test Connection upgraded to full auth; audit log basics; deny-cache & handshake rate limits.
+**Tests**: spec scenarios 16, 17; replay a captured HELLO → rejected; revoke a device while connected → `BYE{revoked_you}` within 2 s on all online peers; key-at-rest round trip on all three keychains.
+
+### Phase 6 — SQLite storage & synchronization engine ✅ (built 2026-11-13)
+**Built**: migration `0002` (reaction tombstones); store repositories for events (insert with duplicate and sequence-conflict detection, frontiers with gaps, per-conversation author counters), the delivery queue, conversations and messages (edits, deletes, reactions, read markers, unread counters, receipts, send state); rolling backups with restore; `qtonz-sync` (`SyncEngine`: author, validate, apply, offers, ACK after commit, queue, own-device relay, counter fast-forward); core wiring of `SYNC_OFFER` / `EVENTS` / `ACK`, messaging API and Tauri commands, `messages_changed` event, pending-message count in the status bar, hourly check for a daily backup (7 kept); CLI `send`, `tail`, `dump`, `backup now|list|restore`. See doc 02 §6.7 for deviations.
+**Verified**: engine tests with two and three in-memory devices (one employee with two devices): 600 random steps per seed with link drops and one in five ACKs lost converge to identical logs and views with every message exactly once; tampered events, foreign authors, impersonation and sequence forks refused; edit before its message, delete-wins, reaction tombstones; restore continuing the sequence. Core test with two enrolled devices over TLS: live delivery with receipt, edit, read marker, messages queued while the peer is stopped and delivered after it restarts, restore from an older backup, another device's database refused. Real two-process CLI run of send-while-offline → reconnect → identical `dump`. Not yet verified: two machines, a process killed mid-transfer (covered only by lost-ACK and restart tests), the chat UI (Phase 7).
+
+**Deliverables**: full `0001_initial.sql`; repositories; `SyncEngine` (author, receive, validate, apply, frontiers, missing ranges, queue drain, ACK-after-commit, relay decision, fast-forward on restore); backup/restore; `qtonz-cli send/tail` for scripted tests.
+**Tests**: property-style test with two `qtonz-cli` peers on localhost: random message interleaving + random kills → logs equal, `(conv, device, seq)` unique, zero duplicates; `cargo test` migration up from empty and downgrade guard; backup restore → fast-forward verified.
+
+### Phase 7 — Direct messaging ✅ (built 2026-11-13)
+**Built**: store: full-text search (FTS5, every word must match, last word as prefix), local stars, mute/pin, reply previews, the other side's read marker; core (`chat.rs`): typing and presence over `EPHEMERAL` frames, presence chosen by the user and remembered, idle → away, edit window from the organization policy, notification content with its suppression rules; shell: native notifications when the window is not in front, system-wide idle detection (`user-idle`), `QTONZ_DATA_DIR` override; UI: conversation list (filters, unread badges, typing preview, search results with highlighted matches, starred list, new-conversation picker), chat pane (day separators, grouped bubbles, reply quotes with jump, reactions, hover actions, edit, delete with confirmation, delivery and read ticks, typing indicator, paging to older messages, jump to newest), composer (Enter / Shift+Enter, emoji picker, reply and edit banners, attach button disabled until Phase 9), presence menu, Departments page with live presence, notifications switch on the Profile page. Also fixed: addresses learned during enrollment are now persisted, so two devices that stop right after pairing find each other again without discovery.
+**Verified**: store and core tests (search incl. Devanagari and operator input, stars and pins local to one device, read receipt reaching the sender, presence manual / idle / persisted and visible to the peer within 3 s, typing event not stored, notification suppressed for own message, muted conversation and Do Not Disturb). Desktop app run against a CLI peer on one PC: queued messages arrived, send / reply / react / star / edit from the UI reached the peer, search, starred list, delete dialog, Departments page, light and dark themes checked on screenshots.
+**Differences from the deliverables**: the message list pages 80 messages at a time (up to 500 in view) instead of using a virtualized list; `@mentions` wait for groups (Phase 8), where they have a use; the edit window (policy, default 60 min) is enforced on the device that authors the edit, deletion has no time limit; notification sound follows the operating system (the `notification_sound` setting is not wired yet).
+**Not verified**: native notification toast and idle detection observed on a real desktop session; typing indicator between two desktop apps (covered by the core test only); macOS and Ubuntu (Ubuntu needs `libxss-dev` for idle detection); search across 10k messages; scenarios 12, 13, 15 on Windows ↔ macOS.
+
+**Deliverables**: messages API; chat UI (virtualized list, bubbles, composer with emoji + mentions + attach stub, replies, reactions, edit/delete with windows, timestamps, delivery/read receipts, typing indicators, FTS search panel, unread counters, starred, mute/pin); native notifications (DND-aware); presence (online/away/busy/DND/offline, idle detection).
+**Tests**: spec scenarios 12, 13, 15 on Win↔mac; receipts correctness with one side offline; search across 10k messages.
+
+### Phase 8 — Group messaging
+**Deliverables**: group events, membership history, permissions, admin roles, description/image, mentions, history-on-join policy, relay of received events; group UI (create, info pane, member picker).
+**Tests**: 3–5 devices; members join/leave while others offline; concurrent admin changes; verify convergence by comparing event logs (`qtonz-cli dump`).
+
+### Phase 9 — File sharing
+**Deliverables**: `qtonz-files`; 37022 TLS transport; FILE_* protocol; content addressing; resume; SHA-256 verification; size limits; auto-download rules; cancel/retry; previews (image, PDF via WebView, video via native player); safe names & MIME sniff; transfers UI with progress; NetworkStatusBar "1 File Transfer".
+**Tests**: spec scenario 14 (4 simultaneous transfers); 1 GB cross-OS; corrupt a holder's file → mismatch detected and refetched from another holder; executable blocked.
+
+### Phase 10 — Employee & administrator interfaces
+**Deliverables**: Admin page complete (employees, devices, departments, groups management, trusted peers, network policy, broadcast IPs, manual peers in policy, app policy, local diagnostics, security event log, propagation matrix, org key export/import); Profile page; Departments view; theme polish (glassmorphism, light/dark, motion); accessibility pass; `DIAG_AUDIT_PULL`.
+**Tests**: policy publish/propagation on 5 devices with one offline → matrix correct before/after it returns; deactivate employee → all their devices rejected.
+
+### Phase 11 — Packaging
+**Deliverables**: Windows NSIS + MSI with firewall hooks; macOS .dmg (x64 & arm64) with Local Network usage description and hardened runtime (notarization if Apple Developer account available, otherwise documented right-click-open); Ubuntu .deb + AppImage with postinst guidance; autostart; updater pointed at an optional internal URL; CI release pipeline; `docs/ops/deployment.md`, firewall docs.
+**Tests**: fresh-machine installs on all four targets; spec scenarios 10, 11 (restarts), 18 (no internet).
+
+### Phase 12 — Network, security & production testing
+**Deliverables**: all 18 spec scenarios executed with written results in `tests/scenarios/RESULTS.md`; fuzzing of QDP and frame parsers (`cargo fuzz`, 1 h each); dependency audit (`cargo audit`, `npm audit`); security checklist review against doc 05; performance soak (50 devices simulated by real `qtonz-cli` processes on 3 machines); user & admin guides; v1.0.0 tag.
+
+---
+
+## Estimated effort (single senior engineer, full time)
+
+| Phase | Weeks |
+|---|---|
+| 2 | 1 |
+| 3 | 1 |
+| 4 | 1 |
+| 5 | 2 |
+| 6 | 2 |
+| 7 | 2 |
+| 8 | 1.5 |
+| 9 | 1.5 |
+| 10 | 2 |
+| 11 | 1 |
+| 12 | 1.5 |
+| **Total** | **≈ 16.5 weeks** |
+
+---
+
+## Decisions I would like confirmed before Phase 2
+
+1. **Event-sourced message model** (doc 02 §4) rather than a plain messages table with "synced" flags. It is more code up front but is what makes de-duplication, ordering, edits, reactions, group relay and backup-restore safe. Recommend: yes.
+2. **Ed25519 keys with self-signed TLS certs and key pinning** instead of an internal X.509 CA. The org key still acts as the root of trust (via `DeviceAuthorization` documents), but we avoid CA/CRL/OCSP machinery. Recommend: yes.
+3. **SAS numeric comparison** for enrollment plus **pre-authorization tokens** for IT rollouts; no PAKE in v1. Recommend: yes.
+4. **DM content is never relayed via third-party employees' devices**; only via the two employees' own devices. (Group content is relayed among members.) Recommend: yes — privacy over availability; admins can keep one always-on device per team if they want mailbox behaviour.
+5. **Transport encryption only (no E2E group keys) in v1.** Recommend: yes, documented limitation.
+6. **Org signing key held directly on admin devices** (exported/imported encrypted), rather than delegated admin certificates. Recommend: yes for v1.
+7. **CBOR with integer keys** for all wire formats. Recommend: yes.
+8. Local database **not** encrypted at rest in v1 (rely on OS full-disk encryption); private keys **are** encrypted and keychain-wrapped. Recommend: yes.
+9. IPv4-only discovery in v1.
+10. Default discovery interval 10 s, heartbeat 15 s / timeout 45 s.
+
+Reply with "approved" (optionally with changes to any numbered item) and I will begin Phase 2.

@@ -1,0 +1,210 @@
+use crate::state::CoreState;
+use qtonz_core::api::messaging::{
+    BackupInfo, ConversationView, MessageRow, OwnPresence, SearchHit, SyncStatus,
+};
+use tauri::State;
+
+fn err(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+#[tauri::command]
+pub async fn conversations_list(
+    state: State<'_, CoreState>,
+) -> Result<Vec<ConversationView>, String> {
+    Ok(state.0.conversations().await)
+}
+
+/// Open (or create) the direct conversation with an employee; returns its id.
+#[tauri::command]
+pub async fn conversations_open_dm(
+    state: State<'_, CoreState>,
+    employee_id: String,
+) -> Result<String, String> {
+    state.0.open_dm(&employee_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn messages_list(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    before_lamport: Option<u64>,
+    limit: Option<u32>,
+) -> Result<Vec<MessageRow>, String> {
+    state
+        .0
+        .messages(&conversation_id, before_lamport, limit.unwrap_or(100))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn messages_send(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    text: String,
+    reply_to: Option<String>,
+) -> Result<String, String> {
+    state
+        .0
+        .send_message(&conversation_id, &text, reply_to.as_deref())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn messages_edit(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    message_id: String,
+    text: String,
+) -> Result<(), String> {
+    state
+        .0
+        .edit_message(&conversation_id, &message_id, &text)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn messages_delete(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    message_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .delete_message(&conversation_id, &message_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn messages_react(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    message_id: String,
+    emoji: String,
+    remove: bool,
+) -> Result<(), String> {
+    state
+        .0
+        .react(&conversation_id, &message_id, &emoji, remove)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn conversations_mark_read(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+) -> Result<(), String> {
+    state.0.mark_read(&conversation_id).await.map_err(err)
+}
+
+/// Star a message on this device only.
+#[tauri::command]
+pub async fn messages_star(
+    state: State<'_, CoreState>,
+    message_id: String,
+    starred: bool,
+) -> Result<(), String> {
+    state
+        .0
+        .star_message(&message_id, starred)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn messages_starred(state: State<'_, CoreState>) -> Result<Vec<MessageRow>, String> {
+    Ok(state.0.starred_messages().await)
+}
+
+#[tauri::command]
+pub async fn messages_search(
+    state: State<'_, CoreState>,
+    query: String,
+    conversation_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<SearchHit>, String> {
+    state
+        .0
+        .search_messages(&query, conversation_id.as_deref(), limit.unwrap_or(50))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn conversations_set_muted(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    muted: bool,
+) -> Result<(), String> {
+    state
+        .0
+        .set_conversation_muted(&conversation_id, muted)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn conversations_set_pinned(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    state
+        .0
+        .set_conversation_pinned(&conversation_id, pinned)
+        .await
+        .map_err(err)
+}
+
+/// Typing indicator: sent to connected members only, never stored.
+#[tauri::command]
+pub async fn typing_set(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    typing: bool,
+) -> Result<(), String> {
+    state
+        .0
+        .set_typing(&conversation_id, typing)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn presence_get(state: State<'_, CoreState>) -> Result<OwnPresence, String> {
+    Ok(state.0.own_presence())
+}
+
+/// `online` | `away` | `busy` | `dnd`
+#[tauri::command]
+pub async fn presence_set(
+    state: State<'_, CoreState>,
+    presence: String,
+) -> Result<OwnPresence, String> {
+    state.0.set_presence(&presence).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn sync_status(state: State<'_, CoreState>) -> Result<SyncStatus, String> {
+    Ok(state.0.sync_status().await)
+}
+
+#[tauri::command]
+pub async fn backup_list(state: State<'_, CoreState>) -> Result<Vec<BackupInfo>, String> {
+    Ok(state.0.backups())
+}
+
+#[tauri::command]
+pub async fn backup_now(state: State<'_, CoreState>) -> Result<BackupInfo, String> {
+    state.0.backup_now().await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn backup_restore(state: State<'_, CoreState>, path: String) -> Result<(), String> {
+    state.0.backup_restore(&path).await.map_err(err)
+}

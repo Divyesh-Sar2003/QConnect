@@ -1,0 +1,68 @@
+import { useEffect } from "react";
+import { useParams } from "react-router";
+import { MessagesSquare, X } from "lucide-react";
+import { EmptyState } from "../components/ui";
+import { Onboarding } from "../components/onboarding/Onboarding";
+import { ChatPane } from "../components/chat/ChatPane";
+import { ConversationList } from "../components/chat/ConversationList";
+import { useChatStore } from "../stores/chat";
+import { useIdentityStore } from "../stores/identity";
+import { plural } from "../lib/format";
+
+export function MessagesView() {
+  const { filter = "all" } = useParams();
+  const status = useIdentityStore((s) => s.status);
+  const peers = useIdentityStore((s) => s.peers);
+  const conversations = useChatStore((s) => s.conversations);
+  const activeId = useChatStore((s) => s.activeId);
+  const error = useChatStore((s) => s.error);
+  const setError = useChatStore((s) => s.setError);
+  const close = useChatStore((s) => s.close);
+
+  // Escape leaves the open conversation (unless a field is handling it).
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (e.key === "Escape" && tag !== "TEXTAREA" && tag !== "INPUT") close();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [close]);
+
+  // Until this device is enrolled, the only thing to do here is set it up.
+  if (status && status.state !== "enrolled") return <Onboarding />;
+
+  const active = conversations.find((c) => c.conversation_id === activeId) ?? null;
+
+  return (
+    <div className="flex-1 flex min-w-0 relative">
+      <ConversationList filter={filter} />
+      {active ? (
+        <ChatPane conversation={active} />
+      ) : (
+        <section className="flex-1 min-w-0">
+          <EmptyState
+            icon={<MessagesSquare size={40} strokeWidth={1.5} />}
+            title="Select a conversation"
+            description={`You are ${status?.display_name ?? ""} (${status?.employee_id ?? ""}) in ${
+              status?.org_name ?? "your organization"
+            }, with ${plural(peers.length, "device")} connected. Messages to people who are offline wait on this computer and are delivered when they are reachable.`}
+          />
+        </section>
+      )}
+      {error && (
+        <div className="absolute left-1/2 -translate-x-1/2 bottom-4 z-50 max-w-[560px] flex items-center gap-3 rounded-xl bg-surface border border-danger/40 shadow-[var(--shadow)] px-4 py-2.5 text-[13px]">
+          <span className="text-danger selectable">{error}</span>
+          <button
+            type="button"
+            title="Dismiss"
+            onClick={() => setError(null)}
+            className="h-6 w-6 rounded-md grid place-items-center text-muted hover:bg-[var(--surface-2)]"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

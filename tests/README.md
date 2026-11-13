@@ -1,0 +1,154 @@
+# Tests
+
+## Unit and crate-level tests
+
+```bash
+cargo test --workspace --exclude qtonz-connect
+```
+
+Phase 2 coverage:
+
+| Crate | What is tested |
+|---|---|
+| `qtonz-proto` | CBOR forward compatibility, 32-byte id encoding (bytes in CBOR, hex in JSON), deterministic DM ids, QDP announce/relay round-trip and 512-byte budget, signing-bytes exclusion, garbage rejection, frame codec (multi-frame, partial, oversized, unknown type) |
+| `qtonz-net` | Netmask/broadcast math for /8, /22, /24, /25, /30, /32; interface classification (Ethernet/Wi-Fi/virtual/loopback incl. Windows and Linux naming); eligibility rules (auto/manual/disabled/virtual); change detection; real enumeration on the host; watcher lifecycle; config validation and JSON round-trip |
+| `qtonz-core` | Default config creation, atomic save, corrupt-file handling, AppCore start → invalid update rejected → valid update persisted and broadcast on the bus |
+
+Running `cargo test` also regenerates the ts-rs TypeScript bindings into each crate's `bindings/` folder (ignored by git) for cross-checking `src/lib/types.ts`.
+
+Phase 3 coverage:
+
+| Crate | What is tested |
+|---|---|
+| `qtonz-identity` | Ed25519 sign/verify, device-id derivation, key file create/reload/corruption; announce verification rejects tampering, wrong device id, short key, signature by another key |
+| `qtonz-store` | Full schema (migration 0001, FTS5 included) applies on file and in memory; downgrade guard; identity row create/update/mismatch; address upsert/order/attempt tracking/prune; unknown-device upsert/merge/remove; connection log insert/trim |
+| `qtonz-net::discovery` | Packet classification (valid, own echo, malformed, bad signature, foreign org, incompatible version, reply/relay/probe semantics, relay origin address), per-IP rate limiter, relay interface rule, target-set construction and toggles, jitter bounds, two socket sets sharing a port, **two real engines discovering each other over loopback unicast**, port change rebinding, stop idempotence |
+| `qtonz-core` | AppCore start creates key + database, discovery active, invalid update rejected, config change renames the device and stops/starts the engine, BOM-prefixed config tolerated |
+
+Phase 5 coverage:
+
+| Crate | What is tested |
+|---|---|
+| `qtonz-identity` | Seal/open with tamper and wrong-key rejection; keystore file fallback; device key persistence and legacy-file migration; org key save/load, serial allocation, Argon2id export/import, wrong passphrase, partitioned serials; authorization issue/verify/tamper/expiry/wrong org; signed document verify, relabel and wrong-org rejection; SAS determinism and session binding; pre-auth tokens; certificate carries the device key |
+| `qtonz-store` | Membership set/clear; users and departments with pruning; devices with status, local block surviving directory refresh, missing-from-directory revocation; policy documents (idempotent insert, latest), revocations, acknowledgements never lowering, enrollment requests; audit log |
+| `qtonz-net::transport` | TLS: trusted pair with matching exporters, unknown client refused unless enrollment is open; handshake: mutual Established, unknown client Restricted, HELLO replayed under another exporter rejected; manager: two managers connect, exchange a frame, keep exactly one connection, observe BYE and reconnect; untrusted dialer refused at TLS |
+| `qtonz-core` | Authenticator: authorized HELLO round trip, learned authorization, replay, id mismatch, revocation, unenrolled → Restricted, foreign organization; **end to end**: create organization → join with SAS (same code on both sides) → approve → both sides connected over TLS → directory v2 on the new device → revoke → link dropped within 2 s, no reconnect, audit trail present |
+
+Phase 7 coverage:
+
+| Crate | What is tested |
+|---|---|
+| `qtonz-store` | Search: all words required, last word as prefix, newest first, snippet markers, one-conversation scope, Devanagari text, FTS operators typed by the user have no effect, edited text found and old text not, deleted messages never match; reply preview on the row; stars skip deleted messages; other side's read marker; mute and pin |
+| `qtonz-core` | Two enrolled devices over TLS: notification content, none for own message / muted conversation / Do Not Disturb; presence change visible to the peer within 3 s, idle shows as away and does not override "busy", unknown presence refused, chosen presence survives a restart; typing event delivered and nothing added to the event log; search and stars local to one device; pin local; read receipt reaches the sender |
+
+## Manual verification (Phase 7) — desktop app and a CLI peer on one PC
+
+```powershell
+# Two throw-away data directories: D for the desktop app (administrator), P for a CLI peer.
+$env:QTONZ_NO_KEYCHAIN = "1"
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/D config set-ports --discovery 47320 --messaging 47321 --file 47322
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P config set-ports --discovery 47420 --messaging 47421 --file 47422
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/D org create --name "Qtonz Lab" --employee QT-0001 --display-name "Asha Admin" --passphrase "lab-passphrase-1"
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/D admin serve --auto-approve --seconds 20      # terminal 1 (lab only)
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P enroll 127.0.0.1 --admin-port 47321 --employee QT-0002 --name "Bob Dev"
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P send QT-0001 "Morning Asha"                  # queued: D is not running
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P tail                                         # terminal 1: Bob stays online
+$env:QTONZ_DATA_DIR = (Resolve-Path .qtonz-dev/D); npm run tauri dev                           # terminal 2: the app as Asha
+```
+
+Done on 2026-11-13: the queued messages appeared in the app when it started; messages sent, replied to, reacted to, starred and edited in the app reached the CLI peer (`tail` printed them, the edit as "(edited)"); search highlighted the matched word; the starred list, the delete confirmation, the Departments page and both themes rendered correctly.
+
+Still owed: two desktop apps on two machines (typing indicator and read ticks on screen, native notification toast, idle → away after 5 minutes), macOS and Ubuntu.
+
+Phase 6 coverage:
+
+| Crate | What is tested |
+|---|---|
+| `qtonz-store` | Migration 0002; event insert (duplicate, sequence conflict), frontiers with gaps, author counter and fast-forward; queue enqueue/due/retry/remove; DM creation, members and member devices; message insert, edit, delete, reaction tombstones, read markers, unread, receipts; backup create, prune and restore |
+| `qtonz-sync` | DM delivery with ACK, receipt and unread; lost ACK → resend → no duplicate; both sides offline then one connect; tampered body, non-member author, impersonation and forked sequence refused; edit arriving before its message; only the author edits/deletes (refused events not stored); delete wins; reaction removal survives a replayed add; restore from empty state continues the sequence; **three devices (one employee with two), 600 random steps × 3 seeds with link drops and lost ACKs → identical logs and views, each message once, queues empty** |
+| `qtonz-core` | Two enrolled devices over TLS: live delivery and receipt, read marker, reply, edit, edit by non-author refused, peer stopped → messages pending → peer restarted → delivered and logs equal, backup → restore → missing message returns and the sequence continues, another device's database refused |
+
+## Manual verification (Phase 6) — one PC, two CLI instances
+
+After the Phase 5 enrollment below (both instances stopped):
+
+```bash
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5B send QT-0001 "sent while A was offline"   # → queued
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5B status                                    # → 1 pending message
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5A tail --seconds 20                         # terminal 1
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5B tail --seconds 15                         # terminal 2 → [pending] then [delivered_all]
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5A dump                                      # conversation id
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5A dump <conversation-id>                    # identical output on P5B
+```
+
+Done on 2026-11-13: two messages queued on B while A was not running, delivered when A started, 0 pending afterwards, identical two-event log on both sides.
+
+Still owed: two machines; killing a process during a large transfer; three physical devices of two employees.
+
+## Manual verification (Phase 5) — one PC, two CLI instances
+
+```bash
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5A org create --name "Qtonz Lab" --employee QT-0001 --display-name "Lab Admin" --passphrase "lab-passphrase-1"
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5A admin serve --seconds 60 --auto-approve     # terminal 1 (lab only)
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5B enroll 127.0.0.1 --admin-port 48021 --employee QT-0002 --name "Lab Member"
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5B peers --seconds 10        # → 1 connected: Lab Admin (QT-0001)
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5A admin revoke <B device id>
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P5B peer test 127.0.0.1 --msg-port 48021   # → refused: revoked
+```
+
+(Each instance needs its own ports: `config set-ports --discovery 48020 --messaging 48021` etc.)
+
+Still owed: the same flow between two machines and through the desktop UI on both; macOS and Ubuntu keychains; an administrator approving while the joining device is on another VLAN.
+
+Phase 4 coverage:
+
+| Crate | What is tested |
+|---|---|
+| `qtonz-net::transport` | HELLO + PEERS round trip between a real listener and dialer on loopback (events for PEX and the inbound record), refused port and non-QCP service detection, per-IP connection rate limit |
+| `qtonz-net::transport::pex` | Stale-entry filtering and ordering; probe targets skip self, loopback, broadcast and unspecified addresses |
+| `qtonz-net::discovery` | Reply attribution to targets (subnet beats limited broadcast; unicast and configured VLAN both credited) |
+| `qtonz-core` | Two cores: Test Connection succeeds (TCP HELLO, unverified claim, signed UDP reply), both sides log the connection, the tested device appears in the list; refused port reported; port self-test on loopback; listener restarts on config change |
+
+## Manual verification (Phase 4) — one PC, two CLI instances
+
+```bash
+# C listens on tcp 47021 / udp 47020; D tests it
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/C run --seconds 30
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/D peer test 127.0.0.1 --msg-port 47021 --discovery-port 47020
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/D diag ports
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/C connections
+```
+
+Still owed (needs two VLANs): scenarios 3, 4 and 6 — directed-broadcast target with no router support (expect 0 replies, shown per target), manual seed peer across VLANs followed by peer exchange, relay through a dual-homed host.
+
+## Manual verification (Phase 3 exit criteria) — done on one PC with two CLI instances
+
+```bash
+# Scenario 1 (same VLAN, broadcast): two instances, both on 37020
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/A run --seconds 12      # terminal 1
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/B discover --seconds 6  # terminal 2
+# → B lists Instance-A at the LAN address with source "direct"; A prints [seen] Instance-B.
+
+# Scenario 5 (broadcast disabled, manual peer): different ports, pointing at each other
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/C config set-ports --discovery 47020
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/C config add-peer 127.0.0.1 --discovery-port 47021
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/C config broadcast off
+# (mirror for D with 47021 / 47020), then run C and `discover` on D → D lists Instance-C at 127.0.0.1.
+
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/D diag loopback          # ok: true
+```
+
+One-PC caveat: when two instances share the same UDP port on one Windows host (`SO_REUSEADDR`), broadcasts reach both but a *unicast* reply is delivered to only one of the sockets, so `diag broadcast` may report 0 replies even though announces arrive. This does not happen between two machines or between instances on different ports (scenario 5).
+
+Still owed (needs a second machine): scenario 1 across two physical PCs, scenario 10 (foreign organization on the same LAN), the 50-process soak.
+
+## Manual verification (Phase 2 exit criteria)
+
+1. `cargo run -p qtonz-cli -- ifaces` on Windows, macOS and Ubuntu lists every adapter with IPv4, mask, broadcast, gateway, up/down and eligibility; loopback and APIPA (169.254/16-only, down) adapters are never eligible.
+2. `cargo run -p qtonz-cli -- ifaces --watch`, then unplug the cable / toggle Wi-Fi: a `[change]` block prints within 10 s with the interface now `down`, and again when it returns.
+3. `npm run tauri dev`: the window opens; Network Settings ▸ Interfaces shows the same table as the CLI; the status bar reads "Connected to LAN · <ip>" and the port triple; Refresh re-enumerates; the Discovery tab saves changes to `config.json` and rejects invalid ports/CIDRs with field-level messages.
+4. Closing the window hides it to the tray; the tray menu reopens or quits; launching a second instance focuses the first.
+
+## Scenario scripts
+
+`tests/scenarios/` is populated from Phase 3 onward (two real machines required).

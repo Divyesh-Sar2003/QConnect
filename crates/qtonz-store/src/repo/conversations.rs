@@ -1,0 +1,197 @@
+//! `conversations`, `conversation_members`.
+
+use crate::error::StoreError;
+use qtonz_proto::{ConversationId, DeviceId};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+pub fn exists(conn: &Connection, conv: &ConversationId) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM conversations WHERE conversation_id = ?1",
+            params![conv],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Create a DM conversation between two employees (idempotent).
+pub fn ensure_dm(
+    conn: &Connection,
+    conv: &ConversationId,
+    a: &str,
+    b: &str,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    if exists(conn, conv)? {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO conversations (conversation_id, kind, created_ms, updated_ms) VALUES (?1, 'dm', ?2, ?2)",
+        params![conv, now_ms],
+    )?;
+    for e in [a, b] {
+        conn.execute(
+            "INSERT OR IGNORE INTO conversation_members (conversation_id, employee_id, role, joined_lamport, joined_ms) VALUES (?1, ?2, 'member', 0, ?3)",
+            params![conv, e, now_ms],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn is_member(
+    conn: &Connection,
+    conv: &ConversationId,
+    employee: &str,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM conversation_members WHERE conversation_id = ?1 AND employee_id = ?2 AND left_lamport IS NULL",
+            params![conv, employee],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+pub fn members(conn: &Connection, conv: &ConversationId) -> Result<Vec<String>, StoreError> {
+    let mut st = conn.prepare("SELECT employee_id FROM conversation_members WHERE conversation_id = ?1 AND left_lamport IS NULL ORDER BY employee_id")?;
+    let rows = st.query_map(params![conv], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Conversations in which `employee` is a current member.
+pub fn with_member(conn: &Connection, employee: &str) -> Result<Vec<ConversationId>, StoreError> {
+    let mut st = conn.prepare("SELECT conversation_id FROM conversation_members WHERE employee_id = ?1 AND left_lamport IS NULL")?;
+    let rows = st.query_map(params![employee], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub fn all_ids(conn: &Connection) -> Result<Vec<ConversationId>, StoreError> {
+    let mut st = conn.prepare("SELECT conversation_id FROM conversations")?;
+    let rows = st.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Active devices of every current member.
+pub fn member_devices(
+    conn: &Connection,
+    conv: &ConversationId,
+) -> Result<Vec<DeviceId>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT d.device_id FROM devices d JOIN conversation_members m ON m.employee_id = d.employee_id
+         WHERE m.conversation_id = ?1 AND m.left_lamport IS NULL AND d.status = 'active'",
+    )?;
+    let rows = st.query_map(params![conv], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub fn lamport(conn: &Connection, conv: &ConversationId) -> Result<u64, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT lamport FROM conversations WHERE conversation_id = ?1",
+            params![conv],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0) as u64)
+}
+
+pub fn bump_lamport(
+    conn: &Connection,
+    conv: &ConversationId,
+    seen: u64,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE conversations SET lamport = MAX(lamport, ?2), updated_ms = ?3 WHERE conversation_id = ?1",
+        params![conv, seen as i64, now_ms],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConversationRow {
+    #[ts(type = "string")]
+    pub conversation_id: ConversationId,
+    /// `dm` | `group`
+    pub kind: String,
+    pub title: Option<String>,
+    pub members: Vec<String>,
+    #[ts(type = "number | null")]
+    pub last_message_ms: Option<i64>,
+    pub last_text: Option<String>,
+    pub last_sender: Option<String>,
+    pub unread_count: u32,
+    pub is_muted: bool,
+    pub is_pinned: bool,
+}
+
+pub fn list(conn: &Connection) -> Result<Vec<ConversationRow>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT c.conversation_id, c.kind, c.title, c.last_message_ms, m.text, m.sender_employee, c.unread_count, c.is_muted, c.is_pinned
+         FROM conversations c LEFT JOIN messages m ON m.message_id = c.last_message_id
+         WHERE c.is_archived = 0 ORDER BY c.is_pinned DESC, c.last_message_ms DESC NULLS LAST",
+    )?;
+    let rows: Vec<ConversationRow> = st
+        .query_map([], |r| {
+            Ok(ConversationRow {
+                conversation_id: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                members: vec![],
+                last_message_ms: r.get(3)?,
+                last_text: r.get(4)?,
+                last_sender: r.get(5)?,
+                unread_count: r.get::<_, i64>(6)? as u32,
+                is_muted: r.get::<_, i64>(7)? != 0,
+                is_pinned: r.get::<_, i64>(8)? != 0,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        row.members = members(conn, &row.conversation_id)?;
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// Mute notifications for a conversation on this device only.
+pub fn set_muted(
+    conn: &Connection,
+    conv: &ConversationId,
+    muted: bool,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE conversations SET is_muted = ?2 WHERE conversation_id = ?1",
+        params![conv, muted as i64],
+    )? > 0)
+}
+
+/// Pin a conversation to the top of the list on this device only.
+pub fn set_pinned(
+    conn: &Connection,
+    conv: &ConversationId,
+    pinned: bool,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE conversations SET is_pinned = ?2 WHERE conversation_id = ?1",
+        params![conv, pinned as i64],
+    )? > 0)
+}
+
+pub fn is_muted(conn: &Connection, conv: &ConversationId) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT is_muted FROM conversations WHERE conversation_id = ?1",
+            params![conv],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0)
+        != 0)
+}

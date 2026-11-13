@@ -1,0 +1,2129 @@
+//! `AppCore` — owns configuration and services, exposes the operations the UI calls.
+
+use crate::api::devices::DiscoveredDevice;
+use crate::api::identity::{ConnectedPeer, DocumentVersions, IdentityStatus};
+use crate::api::network::{compute_status, ListenPorts, NetworkStatus, StatusInputs};
+use crate::api::session::AppInfo;
+use crate::api::transport::{PeerTestResult, PortCheck, PortSelfTest, TestStep};
+use crate::bus::{CoreEvent, EventBus};
+use crate::config::AppConfig;
+use crate::enrollment::EnrollmentState;
+use crate::paths::AppPaths;
+use crate::platform;
+use crate::trust::{CoreAddressBook, CoreAuthenticator, LocalState, TrustTable};
+use qtonz_identity::keystore::Protection;
+use qtonz_identity::tls_cert::make_tls_identity;
+use qtonz_identity::{DeviceAuthorization, DeviceKey, Keystore, OrgKey};
+use qtonz_net::config::ConfigIssue;
+use qtonz_net::discovery::{
+    BroadcastTestResult, Candidate, CandidateSource, DiscoveryEngine, DiscoveryEvent,
+    DiscoveryStats, LocalInfo, LoopbackTestResult,
+};
+use qtonz_net::ifaces::{InterfaceWatcher, NetInterface};
+use qtonz_net::transport::pex::{self, Shareable};
+use qtonz_net::transport::{
+    probe_secure, ConnectionRecord, PeerEvent, PeerManager, TlsConfigs, CAP_PEX,
+};
+use qtonz_net::{DiscoveryConfig, ManualPeer};
+use qtonz_proto::peers::Peers;
+use qtonz_proto::policy::{Policy, PolicyAck};
+use qtonz_proto::{DeviceId, Frame, FrameType, OrgId};
+use qtonz_store::repo::peers::{AddressSource, ConnectionLogEntry};
+use qtonz_store::repo::{
+    devices as devices_repo, identity as identity_repo, peers as peers_repo, settings,
+};
+use qtonz_store::Store;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc, RwLock};
+use tracing::{debug, info, warn};
+
+/// How often interfaces are re-enumerated when no OS notification is available.
+pub const IFACE_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Cached addresses older than this are dropped at start-up.
+const ADDRESS_MAX_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Minimum time between peer-exchange pulls from the same device.
+const PEX_PULL_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// Connection log rows kept in the database.
+const CONNECTION_LOG_KEEP: u32 = 5000;
+
+pub struct AppCore {
+    pub paths: AppPaths,
+    pub(crate) config: RwLock<AppConfig>,
+    pub(crate) bus: EventBus,
+    ifaces: Arc<InterfaceWatcher>,
+    pub(crate) store: Arc<Store>,
+    pub(crate) keystore: Keystore,
+    pub(crate) key: DeviceKey,
+    key_protection: Protection,
+    pub(crate) tls: TlsConfigs,
+    pub(crate) trust: Arc<TrustTable>,
+    pub(crate) auth: Arc<CoreAuthenticator>,
+    pub(crate) book: Arc<CoreAddressBook>,
+    pub(crate) peers: PeerManager,
+    pub(crate) sync: Arc<qtonz_sync::SyncEngine>,
+    /// Our own presence (user choice + idle).
+    pub(crate) presence: StdMutex<crate::chat::PresenceState>,
+    /// Latest presence of each connected device.
+    pub(crate) peer_presence: StdMutex<HashMap<DeviceId, qtonz_proto::hello::Presence>>,
+    pub(crate) has_org_key: AtomicBool,
+    pub(crate) org_name: RwLock<String>,
+    pub(crate) enroll: EnrollmentState,
+    pub(crate) peer_versions: RwLock<HashMap<DeviceId, DocumentVersions>>,
+    discovery: DiscoveryEngine,
+    devices: RwLock<HashMap<DeviceId, DiscoveredDevice>>,
+    /// Devices we may share over peer exchange (kept in sync with `devices`).
+    pex_snapshot: Arc<StdMutex<Vec<Shareable>>>,
+    pex_targets: RwLock<Vec<SocketAddrV4>>,
+    pex_attempted: StdMutex<HashMap<DeviceId, Instant>>,
+    started: Instant,
+}
+
+impl AppCore {
+    /// Load config, open the database, load/create keys, start services.
+    /// Must be called inside a tokio runtime.
+    pub async fn start(paths: AppPaths) -> anyhow::Result<Arc<Self>> {
+        paths.ensure()?;
+        let config = AppConfig::load_or_create(&paths.config_path)?;
+        for i in config.validate() {
+            warn!(field = %i.field, "config issue: {}", i.message);
+        }
+
+        let keystore = {
+            let scope = paths
+                .data_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "default".into());
+            let ks = Keystore::new(&paths.identity_dir, scope);
+            if std::env::var("QTONZ_NO_KEYCHAIN").is_ok() {
+                ks.without_keychain()
+            } else {
+                ks
+            }
+        };
+        let (key, created, key_protection) = DeviceKey::load_or_create(&keystore)?;
+        if created {
+            info!(fingerprint = %key.device_id().fingerprint(), ?key_protection, "new device identity created");
+        }
+        let store = Arc::new(Store::open(&paths.db_path)?);
+        let now = qtonz_store::now_ms();
+        let local_row = store.with_conn(|c| {
+            let row = identity_repo::ensure(
+                c,
+                &key.device_id(),
+                &key.public_key_bytes(),
+                &config.device_name,
+                now,
+            )?;
+            peers_repo::prune_addresses(c, now, ADDRESS_MAX_AGE_MS)?;
+            peers_repo::trim_connection_log(c, CONNECTION_LOG_KEEP)?;
+            Ok(row)
+        })?;
+        let org_name: String = store
+            .with_conn(|c| settings::get::<String>(c, "org_name"))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let has_org_key = OrgKey::load(&keystore).ok().flatten().is_some();
+
+        // Local state from the persisted membership.
+        let mut local = LocalState {
+            display_name: config.device_name.clone(),
+            device_name: config.device_name.clone(),
+            msg_port: config.discovery.messaging_port,
+            file_port: config.discovery.file_port,
+            pex_enabled: config.discovery.relay_enabled,
+            ..Default::default()
+        };
+        if let (Some(org_id), Some(pk), Some(cert_bytes)) = (
+            local_row.org_id,
+            &local_row.org_pubkey,
+            &local_row.auth_cert,
+        ) {
+            if let (Ok(pk), Ok(cert)) = (
+                <[u8; 32]>::try_from(pk.as_slice()),
+                DeviceAuthorization::decode(cert_bytes),
+            ) {
+                local.org_id = org_id;
+                local.org_pubkey = Some(pk);
+                local.employee_id = Some(cert.employee_id.clone());
+                local.display_name = cert.display_name.clone();
+                local.auth_cert = cert_bytes.clone();
+                local.is_admin = cert.is_admin();
+            }
+        }
+        let versions = store.with_conn(|c| {
+            use qtonz_store::repo::policy::latest_version;
+            Ok((
+                latest_version(c, "directory_snapshot")?,
+                latest_version(c, "revocation_list")?,
+                latest_version(c, "policy_bundle")?,
+            ))
+        })?;
+        local.directory_version = versions.0 as u64;
+        local.revocation_version = versions.1 as u64;
+        local.policy_version = versions.2 as u64;
+
+        let trust = TrustTable::new(key.device_id(), local.clone());
+        trust.set_accept_enrollment(has_org_key && config.admin.accept_enrollment);
+        let (learned_tx, learned_rx) = mpsc::unbounded_channel();
+        let auth = CoreAuthenticator::new(key.clone(), trust.clone(), learned_tx);
+        let book = CoreAddressBook::new(trust.clone());
+        let tls = TlsConfigs::build(&make_tls_identity(&key)?, trust.clone())?;
+        let (peers, restricted_rx) =
+            PeerManager::new(key.device_id(), tls.clone(), auth.clone(), book.clone());
+
+        let bus = EventBus::new();
+        let ifaces = Arc::new(InterfaceWatcher::start(
+            config.discovery.interfaces.clone(),
+            IFACE_POLL_INTERVAL,
+        ));
+        let discovery = DiscoveryEngine::new(
+            key.clone(),
+            Self::local_info_from(&config, &local),
+            config.discovery.clone(),
+            ifaces.clone(),
+        );
+
+        let cached = store.with_conn(peers_repo::list_unknown_devices)?;
+        let mut devices = HashMap::new();
+        for u in &cached {
+            devices.insert(u.device_id, DiscoveredDevice::from_cache(u));
+        }
+
+        let sync = Arc::new(qtonz_sync::SyncEngine::new(
+            store.clone(),
+            key.clone(),
+            local.employee_id.clone(),
+        ));
+
+        let core = Arc::new(Self {
+            paths,
+            config: RwLock::new(config.clone()),
+            bus,
+            ifaces,
+            store,
+            keystore,
+            key,
+            key_protection,
+            tls,
+            trust,
+            auth,
+            book,
+            peers,
+            sync,
+            presence: StdMutex::new(Default::default()),
+            peer_presence: StdMutex::new(HashMap::new()),
+            has_org_key: AtomicBool::new(has_org_key),
+            org_name: RwLock::new(org_name),
+            enroll: EnrollmentState::default(),
+            peer_versions: RwLock::new(HashMap::new()),
+            discovery,
+            devices: RwLock::new(devices),
+            pex_snapshot: Arc::new(StdMutex::new(Vec::new())),
+            pex_targets: RwLock::new(Vec::new()),
+            pex_attempted: StdMutex::new(HashMap::new()),
+            started: Instant::now(),
+        });
+
+        core.load_trust_from_store().await;
+        core.load_presence().await;
+        core.load_address_cache().await;
+        core.spawn_iface_forwarder();
+        core.spawn_discovery_consumer();
+        core.spawn_peer_consumer();
+        core.spawn_learned_consumer(learned_rx);
+        core.spawn_restricted_consumer(restricted_rx);
+        core.spawn_queue_ticker();
+        core.spawn_auto_backup();
+        core.refresh_unicast_targets().await;
+        if let Err(e) = core.peers.start(config.discovery.messaging_port).await {
+            warn!(
+                port = config.discovery.messaging_port,
+                "peer manager could not bind: {e}"
+            );
+        }
+        if config.discovery.auto_discovery || config.discovery.manual_discovery {
+            if let Err(e) = core.discovery.start().await {
+                warn!("discovery engine failed to start: {e}");
+            }
+        } else {
+            info!("discovery disabled by configuration");
+        }
+        // Resume a pending enrollment is intentionally not automatic: the user re-enters
+        // the request so the display name / admin address can be corrected.
+        if local_row.enrollment_state == "pending" {
+            let _ = core
+                .store
+                .run(move |c| identity_repo::set_enrollment_state(c, "none", now))
+                .await;
+        }
+
+        info!(
+            version = crate::APP_VERSION,
+            data_dir = %core.paths.data_dir.display(),
+            device = %core.key.device_id().short(),
+            state = %core.identity_state().await,
+            admin = has_org_key,
+            "AppCore started"
+        );
+        Ok(core)
+    }
+
+    fn local_info_from(config: &AppConfig, local: &LocalState) -> LocalInfo {
+        LocalInfo {
+            org_id: local.org_id,
+            employee_id: local.employee_id.clone(),
+            display_name: if local.display_name.is_empty() {
+                config.device_name.clone()
+            } else {
+                local.display_name.clone()
+            },
+            msg_port: config.discovery.messaging_port,
+            file_port: config.discovery.file_port,
+        }
+    }
+
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+    pub fn device_id(&self) -> DeviceId {
+        self.key.device_id()
+    }
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    pub async fn config(&self) -> AppConfig {
+        self.config.read().await.clone()
+    }
+
+    /* ---------------------------------------------------------- identity */
+
+    pub(crate) async fn identity_state(&self) -> String {
+        self.store
+            .run(identity_repo::get)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.enrollment_state)
+            .unwrap_or_else(|| "none".into())
+    }
+
+    pub async fn identity_status(&self) -> IdentityStatus {
+        let l = self.trust.local();
+        let state = self.identity_state().await;
+        let cert = DeviceAuthorization::decode(&l.auth_cert).ok();
+        let (sas, message) = {
+            let j = self.enroll.join.read().unwrap();
+            (j.sas.clone(), j.message.clone())
+        };
+        IdentityStatus {
+            state: state.clone(),
+            is_admin: self.has_org_key(),
+            org_id: l.org_pubkey.map(|_| l.org_id.to_hex()),
+            org_name: {
+                let n = self.org_name.read().await.clone();
+                if n.is_empty() {
+                    None
+                } else {
+                    Some(n)
+                }
+            },
+            employee_id: l.employee_id.map(|e| e.to_string()),
+            display_name: cert.as_ref().map(|c| c.display_name.clone()),
+            department_id: cert.as_ref().map(|c| c.department_id.clone()),
+            designation: cert.as_ref().map(|c| c.designation.clone()),
+            device_id: self.key.device_id().to_hex(),
+            fingerprint: self.key.device_id().fingerprint(),
+            key_protection: self.key_protection,
+            accept_enrollment: self.trust.accepts_enrollment(),
+            versions: self.our_versions(),
+            pending_sas: if state == "pending" { sas } else { None },
+            pending_message: if state == "pending" {
+                message
+            } else {
+                message.filter(|m| m.starts_with("Rejected"))
+            },
+        }
+    }
+
+    /// Re-announce, refresh discovery identity, emit `IdentityChanged`.
+    pub(crate) async fn after_identity_change(&self) {
+        let cfg = self.config.read().await.clone();
+        let local = self.trust.local();
+        self.discovery
+            .set_local_info(Self::local_info_from(&cfg, &local))
+            .await;
+        self.bus
+            .emit(CoreEvent::IdentityChanged(self.identity_status().await));
+        let status = self.network_status().await;
+        self.bus.emit(CoreEvent::NetworkStatus(status));
+    }
+
+    /// Leave the organization: forget membership, trust and the org key (if held).
+    pub async fn identity_reset(&self) -> anyhow::Result<()> {
+        self.enroll_cancel().await;
+        self.peers.stop().await;
+        let now = qtonz_store::now_ms();
+        self.store
+            .run(move |c| {
+                identity_repo::clear_membership(c, now)?;
+                c.execute_batch("DELETE FROM trusted_peers; DELETE FROM devices; DELETE FROM users; DELETE FROM departments; DELETE FROM policy_documents; DELETE FROM revocations; DELETE FROM policy_acks; DELETE FROM enrollment_requests;")?;
+                Ok(())
+            })
+            .await?;
+        OrgKey::remove(&self.keystore)?;
+        self.has_org_key
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.trust.set_accept_enrollment(false);
+        self.trust
+            .replace(vec![], Default::default(), Default::default());
+        let cfg = self.config.read().await.clone();
+        self.trust.update_local(|l| {
+            *l = LocalState {
+                display_name: cfg.device_name.clone(),
+                device_name: cfg.device_name.clone(),
+                msg_port: cfg.discovery.messaging_port,
+                file_port: cfg.discovery.file_port,
+                pex_enabled: cfg.discovery.relay_enabled,
+                ..Default::default()
+            };
+        });
+        *self.org_name.write().await = String::new();
+        self.peer_versions.write().await.clear();
+        let _ = self.peers.start(cfg.discovery.messaging_port).await;
+        self.after_identity_change().await;
+        Ok(())
+    }
+
+    /* ------------------------------------------------------------ config */
+
+    /// Validate, persist and apply a new configuration.
+    pub async fn update_config(&self, new: AppConfig) -> Result<AppConfig, Vec<ConfigIssue>> {
+        let issues = new.validate();
+        if !issues.is_empty() {
+            return Err(issues);
+        }
+        let mut new = new;
+        new.schema_version = crate::config::CONFIG_SCHEMA_VERSION;
+        if let Err(e) = new.save(&self.paths.config_path) {
+            return Err(vec![ConfigIssue {
+                field: "config".into(),
+                message: format!("could not save: {e}"),
+            }]);
+        }
+        let (selection_changed, discovery_changed, name_changed, port_changed) = {
+            let mut guard = self.config.write().await;
+            let sel = guard.discovery.interfaces != new.discovery.interfaces;
+            let disc = guard.discovery != new.discovery;
+            let name = guard.device_name != new.device_name;
+            let port = guard.discovery.messaging_port != new.discovery.messaging_port;
+            *guard = new.clone();
+            (sel, disc, name, port)
+        };
+        if selection_changed {
+            self.ifaces
+                .set_selection(new.discovery.interfaces.clone())
+                .await;
+        }
+        if name_changed {
+            let now = qtonz_store::now_ms();
+            let id = self.key.device_id();
+            let pk = self.key.public_key_bytes();
+            let name = new.device_name.clone();
+            let _ = self
+                .store
+                .run(move |c| identity_repo::ensure(c, &id, &pk, &name, now).map(|_| ()))
+                .await;
+        }
+        if discovery_changed || name_changed {
+            self.trust.update_local(|l| {
+                l.device_name = new.device_name.clone();
+                if l.employee_id.is_none() {
+                    l.display_name = new.device_name.clone();
+                }
+                l.msg_port = new.discovery.messaging_port;
+                l.file_port = new.discovery.file_port;
+                l.pex_enabled = new.discovery.relay_enabled;
+            });
+            self.apply_discovery_config(&new.discovery).await;
+            self.refresh_unicast_targets().await;
+            if port_changed {
+                self.peers.stop().await;
+                if let Err(e) = self.peers.start(new.discovery.messaging_port).await {
+                    warn!("peer manager could not rebind: {e}");
+                }
+            }
+            self.after_identity_change().await;
+        }
+        self.trust
+            .set_accept_enrollment(self.has_org_key() && new.admin.accept_enrollment);
+        self.bus.emit(CoreEvent::ConfigChanged(new.clone()));
+        let status = self.network_status().await;
+        self.bus.emit(CoreEvent::NetworkStatus(status));
+        info!("configuration updated");
+        Ok(new)
+    }
+
+    async fn apply_discovery_config(&self, d: &DiscoveryConfig) {
+        let want_running = d.auto_discovery || d.manual_discovery;
+        if let Err(e) = self.discovery.apply_config(d.clone()).await {
+            warn!("could not apply discovery config: {e}");
+        }
+        if want_running && !self.discovery.is_running() {
+            if let Err(e) = self.discovery.start().await {
+                warn!("discovery engine failed to start: {e}");
+            }
+        } else if !want_running && self.discovery.is_running() {
+            self.discovery.stop().await;
+        }
+    }
+
+    /// Manual peers (resolved) + cached addresses + peer-exchange hints → unicast targets.
+    async fn refresh_unicast_targets(&self) {
+        let cfg = self.config.read().await.discovery.clone();
+        let mut targets: Vec<SocketAddrV4> = Vec::new();
+        for p in cfg
+            .manual_peers
+            .iter()
+            .filter(|p| p.enabled && !p.host.trim().is_empty())
+        {
+            let port = p.discovery_port.unwrap_or(cfg.discovery_port);
+            for v4 in Self::resolve_v4(&p.host).await {
+                targets.push(SocketAddrV4::new(v4, port));
+            }
+        }
+        if let Ok(cached) = self.store.run(peers_repo::all_addresses).await {
+            for a in cached {
+                if let Ok(ip) = a.ip.parse() {
+                    targets.push(SocketAddrV4::new(ip, cfg.discovery_port));
+                }
+            }
+        }
+        targets.extend(self.pex_targets.read().await.iter().copied());
+        self.discovery.set_unicast_targets(targets).await;
+    }
+
+    /// Seed the peer manager's address book from the persisted address cache.
+    async fn load_address_cache(&self) {
+        if let Ok(rows) = self.store.run(peers_repo::all_addresses).await {
+            for a in rows.into_iter().rev() {
+                if let Ok(ip) = a.ip.parse() {
+                    self.book
+                        .note(a.device_id, SocketAddrV4::new(ip, a.msg_port));
+                }
+            }
+        }
+    }
+
+    /// Note where a device listens and keep it across restarts. Used for addresses
+    /// learned during enrollment, when no authenticated connection has existed yet:
+    /// without this, two devices that stop right after pairing could only find each
+    /// other again through discovery.
+    pub(crate) fn remember_address(&self, id: DeviceId, addr: SocketAddrV4) {
+        self.book.note(id, addr);
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            let now = qtonz_store::now_ms();
+            let _ = store
+                .run(move |c| {
+                    peers_repo::upsert_address(
+                        c,
+                        &id,
+                        &addr.ip().to_string(),
+                        addr.port(),
+                        0,
+                        AddressSource::Manual,
+                        now,
+                    )
+                })
+                .await;
+        });
+    }
+
+    pub(crate) async fn resolve_v4(host: &str) -> Vec<std::net::Ipv4Addr> {
+        let host = host.trim();
+        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            return vec![ip];
+        }
+        match tokio::net::lookup_host((host, 0)).await {
+            Ok(addrs) => addrs
+                .filter_map(|a| match a.ip() {
+                    IpAddr::V4(v4) => Some(v4),
+                    _ => None,
+                })
+                .collect(),
+            Err(e) => {
+                debug!(host, "did not resolve: {e}");
+                vec![]
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------ interfaces */
+
+    pub async fn interfaces(&self) -> Vec<NetInterface> {
+        self.ifaces.current().await
+    }
+
+    pub async fn refresh_interfaces(&self) -> Vec<NetInterface> {
+        self.ifaces.refresh_and_get().await
+    }
+
+    /* --------------------------------------------------------------- devices */
+
+    fn online_window_ms(interval_secs: u64) -> u64 {
+        interval_secs.max(3) * 3 * 1000
+    }
+
+    /// Current discovered-device list, most recently seen first, with trust and
+    /// connection state folded in.
+    pub async fn devices(&self) -> Vec<DiscoveredDevice> {
+        let window = Self::online_window_ms(self.config.read().await.discovery.interval_secs);
+        let now = qtonz_net::now_ms();
+        let connected: std::collections::HashSet<DeviceId> = self
+            .peers
+            .connected()
+            .await
+            .iter()
+            .map(|c| c.device_id())
+            .collect();
+        let mut list: Vec<DiscoveredDevice> = self
+            .devices
+            .read()
+            .await
+            .values()
+            .cloned()
+            .map(|mut d| {
+                d.online = now.saturating_sub(d.last_seen_ms) <= window;
+                if let Some(id) = d.id() {
+                    d.trust = match self.trust.get(&id) {
+                        Some(e) => match e.status {
+                            crate::trust::TrustStatus::Trusted => {
+                                crate::api::devices::DeviceTrust::Trusted
+                            }
+                            _ => crate::api::devices::DeviceTrust::Revoked,
+                        },
+                        None => crate::api::devices::DeviceTrust::Unauthorized,
+                    };
+                    d.connected = connected.contains(&id);
+                    if let Some(e) = self.trust.get(&id) {
+                        if d.display_name.is_empty() {
+                            d.display_name = e.display_name.clone();
+                        }
+                        d.employee_id = Some(e.employee_id.to_string());
+                    }
+                }
+                d
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then(b.online.cmp(&a.online))
+                .then(b.last_seen_ms.cmp(&a.last_seen_ms))
+        });
+        list
+    }
+
+    pub async fn forget_device(&self, device_id_hex: &str) -> bool {
+        let Ok(id) = DeviceId::from_hex(device_id_hex) else {
+            return false;
+        };
+        let removed = self.devices.write().await.remove(&id).is_some();
+        self.pex_snapshot
+            .lock()
+            .unwrap()
+            .retain(|s| s.device_id != id);
+        self.book.forget(&id);
+        let _ = self
+            .store
+            .run(move |c| {
+                peers_repo::remove_unknown_device(c, &id)?;
+                c.execute("DELETE FROM peer_addresses WHERE device_id = ?1", [&id])?;
+                Ok(())
+            })
+            .await;
+        if removed {
+            self.bus
+                .emit(CoreEvent::DevicesChanged(self.devices().await));
+        }
+        removed
+    }
+
+    pub async fn discovery_refresh(&self) -> Result<usize, String> {
+        self.refresh_unicast_targets().await;
+        self.peers.kick();
+        self.discovery.probe_now().await.map_err(|e| e.to_string())
+    }
+
+    pub fn discovery_stats(&self) -> DiscoveryStats {
+        self.discovery.stats()
+    }
+
+    pub async fn loopback_test(&self) -> LoopbackTestResult {
+        self.discovery
+            .loopback_test(Duration::from_millis(1000))
+            .await
+    }
+
+    pub async fn broadcast_test(&self) -> Result<BroadcastTestResult, String> {
+        self.discovery
+            .broadcast_test(Duration::from_secs(3))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn on_candidate(self: &Arc<Self>, c: Candidate) {
+        let mut c = c;
+        if let Some(name) = c.received_on.clone() {
+            if let Some(i) = self
+                .ifaces
+                .current()
+                .await
+                .into_iter()
+                .find(|i| i.name == name)
+            {
+                c.received_on = Some(i.friendly_name);
+            }
+        }
+        let is_new = {
+            let mut map = self.devices.write().await;
+            match map.get_mut(&c.device_id) {
+                Some(d) => {
+                    d.merge(&c);
+                    false
+                }
+                None => {
+                    info!(device = %c.device_id.short(), name = %c.display_name, ip = %c.ip, "new device discovered");
+                    map.insert(c.device_id, DiscoveredDevice::from_candidate(&c));
+                    true
+                }
+            }
+        };
+        self.update_pex_snapshot(&c);
+        if c.file_port != 0 {
+            self.book
+                .note(c.device_id, SocketAddrV4::new(c.ip, c.msg_port));
+            // A trusted device became reachable: connect without waiting for backoff.
+            if self.trust.get(&c.device_id).is_some() {
+                self.peers.reset_backoff(&c.device_id);
+            }
+        }
+
+        let now = qtonz_store::now_ms();
+        let store_c = c.clone();
+        let res = self
+            .store
+            .run(move |conn| {
+                let name =
+                    (!store_c.display_name.is_empty()).then_some(store_c.display_name.as_str());
+                let emp = store_c.employee_id.as_ref().map(|e| e.as_str());
+                peers_repo::upsert_unknown_device(
+                    conn,
+                    &store_c.device_id,
+                    Some(&store_c.pubkey),
+                    emp,
+                    name,
+                    &store_c.ip.to_string(),
+                    store_c.msg_port,
+                    store_c.file_port,
+                    now,
+                )?;
+                if store_c.file_port != 0 {
+                    let source = match store_c.source {
+                        CandidateSource::Direct => AddressSource::Discovery,
+                        CandidateSource::Relayed => AddressSource::Relay,
+                    };
+                    peers_repo::upsert_address(
+                        conn,
+                        &store_c.device_id,
+                        &store_c.ip.to_string(),
+                        store_c.msg_port,
+                        store_c.file_port,
+                        source,
+                        now,
+                    )?;
+                    devices_repo::touch_last_seen(conn, &store_c.device_id, now)?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = res {
+            warn!("could not persist discovered device: {e}");
+        }
+        self.bus
+            .emit(CoreEvent::DevicesChanged(self.devices().await));
+        if c.file_port != 0 {
+            self.maybe_pull_pex(c.device_id, is_new).await;
+        }
+    }
+
+    fn update_pex_snapshot(&self, c: &Candidate) {
+        if c.file_port == 0 {
+            return;
+        }
+        let entry = Shareable {
+            device_id: c.device_id,
+            employee_id: c.employee_id.as_ref().map(|e| e.to_string()),
+            ip: c.ip,
+            msg_port: c.msg_port,
+            file_port: c.file_port,
+            last_seen_ms: c.received_ms,
+            direct: c.source == CandidateSource::Direct,
+        };
+        let mut snap = self.pex_snapshot.lock().unwrap();
+        snap.retain(|s| s.device_id != c.device_id);
+        snap.push(entry);
+    }
+
+    fn our_peers(&self) -> Peers {
+        let known = self.pex_snapshot.lock().unwrap().clone();
+        pex::build(&known, qtonz_net::now_ms())
+    }
+
+    /// Peer exchange now rides on the authenticated connection: when a trusted device
+    /// is (re)discovered and we are connected, send it our PEERS frame.
+    async fn maybe_pull_pex(self: &Arc<Self>, device: DeviceId, is_new: bool) {
+        let cfg = self.config.read().await.discovery.clone();
+        if !cfg.relay_enabled || !self.peers.is_connected(&device).await {
+            return;
+        }
+        {
+            let mut m = self.pex_attempted.lock().unwrap();
+            let now = Instant::now();
+            if let Some(t) = m.get(&device) {
+                if now.duration_since(*t) < PEX_PULL_COOLDOWN && !is_new {
+                    return;
+                }
+            }
+            m.insert(device, now);
+        }
+        if let Ok(f) = Frame::new(FrameType::Peers, &self.our_peers()) {
+            self.peers.send(&device, f).await;
+        }
+    }
+
+    async fn apply_pex(&self, peers: &Peers, from: Option<DeviceId>) {
+        let port = self.config.read().await.discovery.discovery_port;
+        for e in peers
+            .entries
+            .iter()
+            .filter(|e| e.device_id != self.key.device_id())
+        {
+            for a in &e.addrs {
+                self.book
+                    .note(e.device_id, SocketAddrV4::new(a.ip, a.msg_port));
+            }
+        }
+        let new_targets = pex::probe_targets(peers, self.key.device_id(), port);
+        if new_targets.is_empty() {
+            return;
+        }
+        info!(entries = peers.entries.len(), targets = new_targets.len(), from = ?from.map(|d| d.short()), "peer exchange received");
+        {
+            let mut t = self.pex_targets.write().await;
+            for a in &new_targets {
+                if !t.contains(a) {
+                    t.push(*a);
+                }
+            }
+            t.truncate(2000);
+        }
+        let now = qtonz_store::now_ms();
+        let entries = peers.entries.clone();
+        let ours = self.key.device_id();
+        let _ = self
+            .store
+            .run(move |c| {
+                for e in entries.iter().filter(|e| e.device_id != ours) {
+                    for a in &e.addrs {
+                        peers_repo::upsert_address(
+                            c,
+                            &e.device_id,
+                            &a.ip.to_string(),
+                            a.msg_port,
+                            a.file_port,
+                            AddressSource::Pex,
+                            now,
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        self.refresh_unicast_targets().await;
+        self.peers.kick();
+        let _ = self.discovery.probe_now().await;
+    }
+
+    /* ------------------------------------------------------------- peers */
+
+    pub async fn connected_peers(&self) -> Vec<ConnectedPeer> {
+        let live = self.peer_presence.lock().unwrap().clone();
+        self.peers
+            .connected()
+            .await
+            .into_iter()
+            .map(|c| ConnectedPeer {
+                info: {
+                    let mut info = c.info.clone();
+                    info.presence = live
+                        .get(&c.device_id())
+                        .copied()
+                        .unwrap_or_else(|| c.presence());
+                    info
+                },
+                direction: c.direction.into(),
+                remote: c.remote.to_string(),
+                rtt_ms: c.rtt_ms(),
+                connected_secs: c.connected_at.elapsed().as_secs(),
+            })
+            .collect()
+    }
+
+    pub async fn disconnect_peer(&self, device_id_hex: &str) -> bool {
+        let Ok(id) = DeviceId::from_hex(device_id_hex) else {
+            return false;
+        };
+        self.peers
+            .disconnect(&id, qtonz_proto::hello::ByeReason::Reconfig)
+            .await;
+        true
+    }
+
+    /* ------------------------------------------------------- test connection */
+
+    pub async fn test_peer(self: &Arc<Self>, peer: ManualPeer) -> PeerTestResult {
+        let cfg = self.config.read().await.discovery.clone();
+        let mut result = PeerTestResult {
+            host: peer.host.clone(),
+            resolved: vec![],
+            steps: vec![],
+            reachable: false,
+            udp_reply: false,
+            claimed: None,
+            summary: String::new(),
+        };
+        let t0 = Instant::now();
+        let ips = Self::resolve_v4(&peer.host).await;
+        result.resolved = ips.iter().map(|i| i.to_string()).collect();
+        result.steps.push(TestStep {
+            name: "resolve".into(),
+            ok: !ips.is_empty(),
+            duration_ms: t0.elapsed().as_millis() as u32,
+            detail: if ips.is_empty() {
+                "hostname did not resolve to an IPv4 address".into()
+            } else {
+                result.resolved.join(", ")
+            },
+        });
+        if ips.is_empty() {
+            result.summary = "Unreachable: name resolution failed.".into();
+            return result;
+        }
+        for ip in &ips {
+            let addr = SocketAddr::V4(SocketAddrV4::new(*ip, peer.msg_port));
+            let outcome = probe_secure(addr, &self.tls, &*self.auth).await;
+            self.log_outbound(&outcome).await;
+            result.push_outcome(&outcome);
+            if outcome.reachable {
+                result.reachable = true;
+                result.claimed = outcome.claimed.clone();
+                let t1 = Instant::now();
+                let udp_port = peer.discovery_port.unwrap_or(cfg.discovery_port);
+                let mut rx = self.discovery.subscribe();
+                self.discovery
+                    .set_unicast_targets(
+                        [
+                            vec![SocketAddrV4::new(*ip, udp_port)],
+                            self.current_unicast_targets().await,
+                        ]
+                        .concat(),
+                    )
+                    .await;
+                let mut got = None;
+                for _ in 0..2 {
+                    let _ = self.discovery.probe_now().await;
+                    got = tokio::time::timeout(Duration::from_millis(1500), async {
+                        loop {
+                            match rx.recv().await {
+                                Ok(DiscoveryEvent::Seen(c)) if c.ip == *ip => return Some(c),
+                                Ok(_) => continue,
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(_) => return None,
+                            }
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if got.is_some() {
+                        break;
+                    }
+                }
+                result.udp_reply = got.is_some();
+                result.steps.push(TestStep {
+                    name: format!("{ip}:{udp_port} udp_probe"),
+                    ok: got.is_some(),
+                    duration_ms: t1.elapsed().as_millis() as u32,
+                    detail: match got {
+                        Some(c) => format!("signed discovery reply from {} ({})", c.ip, c.display_name),
+                        None => "no discovery reply to two probes within 3 s (UDP blocked, or the peer uses another discovery port)".into(),
+                    },
+                });
+                break;
+            }
+        }
+        result.summary = match (&result.claimed, result.udp_reply) {
+            (Some(c), udp) if c.verified => format!(
+                "Reachable and authorized: {} ({}){}",
+                c.display_name.clone().unwrap_or_default(),
+                c.employee_id.clone().unwrap_or_default(),
+                if udp {
+                    ""
+                } else {
+                    " · UDP discovery does not reach it"
+                }
+            ),
+            (Some(c), _) => format!(
+                "Reachable, but device {} is not authorized in this organization",
+                c.fingerprint
+            ),
+            (None, _) => {
+                let connected = result
+                    .steps
+                    .iter()
+                    .any(|s| s.name.ends_with("tcp_connect") && s.ok);
+                match result.steps.iter().rev().find(|s| !s.ok) {
+                    Some(s) if connected => format!(
+                        "Port reachable, but the connection was refused: {}",
+                        s.detail
+                    ),
+                    _ => "Unreachable on the messaging port.".into(),
+                }
+            }
+        };
+        result
+    }
+
+    async fn current_unicast_targets(&self) -> Vec<SocketAddrV4> {
+        let cfg = self.config.read().await.discovery.clone();
+        let mut targets = Vec::new();
+        for p in cfg.manual_peers.iter().filter(|p| p.enabled) {
+            let port = p.discovery_port.unwrap_or(cfg.discovery_port);
+            for v4 in Self::resolve_v4(&p.host).await {
+                targets.push(SocketAddrV4::new(v4, port));
+            }
+        }
+        targets.extend(self.pex_targets.read().await.iter().copied());
+        targets
+    }
+
+    pub async fn port_self_test(&self) -> PortSelfTest {
+        let cfg = self.config.read().await.discovery.clone();
+        let mut checks = Vec::new();
+        let lan_ip = self
+            .ifaces
+            .current()
+            .await
+            .into_iter()
+            .filter(|i| i.eligible)
+            .find_map(|i| i.ipv4);
+        let mut tcp_targets = vec![("loopback".to_string(), std::net::Ipv4Addr::LOCALHOST)];
+        if let Some(ip) = lan_ip {
+            tcp_targets.push(("LAN address".into(), ip));
+        }
+        for (label, ip) in tcp_targets {
+            let addr = SocketAddr::V4(SocketAddrV4::new(ip, cfg.messaging_port));
+            let o = probe_secure(addr, &self.tls, &*self.auth).await;
+            let detail = if o.reachable {
+                "listener accepted the TLS connection and answered HELLO".to_string()
+            } else {
+                o.steps
+                    .last()
+                    .map(|s| s.detail.clone())
+                    .unwrap_or_else(|| "failed".into())
+            };
+            checks.push(PortCheck {
+                label: format!("Messaging ({label})"),
+                protocol: "tcp".into(),
+                addr: addr.to_string(),
+                ok: o.reachable,
+                detail,
+            });
+        }
+        checks.push(PortCheck {
+            label: "File transfer".into(),
+            protocol: "tcp".into(),
+            addr: format!("0.0.0.0:{}", cfg.file_port),
+            ok: false,
+            detail: "not listening until Phase 9".into(),
+        });
+        let lb = self.loopback_test().await;
+        checks.push(PortCheck {
+            label: "Discovery".into(),
+            protocol: "udp".into(),
+            addr: format!("0.0.0.0:{}", cfg.discovery_port),
+            ok: lb.ok,
+            detail: lb.message,
+        });
+        let all_ok = checks
+            .iter()
+            .filter(|c| !c.detail.contains("Phase 9"))
+            .all(|c| c.ok);
+        PortSelfTest { checks, all_ok }
+    }
+
+    pub async fn recent_connections(&self, limit: u32) -> Vec<ConnectionLogEntry> {
+        self.store
+            .run(move |c| peers_repo::recent_connections(c, limit))
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn log_record(&self, r: ConnectionRecord) {
+        let now = qtonz_store::now_ms();
+        let device_id = r
+            .claimed
+            .as_ref()
+            .and_then(|c| DeviceId::from_hex(&c.device_id).ok());
+        let detail = match (&r.detail, &r.claimed) {
+            (Some(d), Some(c)) => Some(format!(
+                "{d} · {}",
+                if c.verified {
+                    format!(
+                        "{} ({})",
+                        c.display_name.clone().unwrap_or_default(),
+                        c.fingerprint
+                    )
+                } else {
+                    format!("unverified {}", c.fingerprint)
+                }
+            )),
+            (None, Some(c)) => Some(if c.verified {
+                format!(
+                    "{} ({})",
+                    c.display_name.clone().unwrap_or_default(),
+                    c.fingerprint
+                )
+            } else {
+                format!("unverified {}", c.fingerprint)
+            }),
+            (d, None) => d.clone(),
+        };
+        let row = ConnectionLogEntry {
+            id: 0,
+            ts_ms: now,
+            device_id,
+            remote_addr: Some(r.remote_addr.clone()),
+            direction: r.direction.clone(),
+            phase: r.phase.clone(),
+            outcome: if r.ok { "ok".into() } else { "fail".into() },
+            detail,
+            duration_ms: Some(r.duration_ms),
+        };
+        let for_db = row.clone();
+        let _ = self
+            .store
+            .run(move |c| {
+                peers_repo::log_connection(
+                    c,
+                    for_db.ts_ms,
+                    for_db.device_id.as_ref(),
+                    for_db.remote_addr.as_deref(),
+                    &for_db.direction,
+                    &for_db.phase,
+                    &for_db.outcome,
+                    for_db.detail.as_deref(),
+                    for_db.duration_ms,
+                )
+            })
+            .await;
+        if !r.ok && r.phase != "tcp" {
+            let subject = r.remote_addr.clone();
+            let d = r.detail.clone();
+            let _ = self
+                .store
+                .run(move |c| {
+                    qtonz_store::repo::audit::log(
+                        c,
+                        now,
+                        "security",
+                        "peer_auth_failed",
+                        device_id.as_ref(),
+                        None,
+                        Some(&subject),
+                        d.as_deref(),
+                        "warn",
+                    )
+                })
+                .await;
+        }
+        self.bus.emit(CoreEvent::ConnectionLogged(row));
+    }
+
+    async fn log_outbound(&self, o: &qtonz_net::transport::ProbeOutcome) {
+        let last = o.steps.last();
+        self.log_record(ConnectionRecord {
+            direction: "dial".into(),
+            remote_addr: o.addr.clone(),
+            phase: last.map(|s| s.name.clone()).unwrap_or_else(|| "tcp".into()),
+            ok: o.reachable,
+            detail: last.map(|s| s.detail.clone()),
+            claimed: o.claimed.clone(),
+            duration_ms: o.steps.iter().map(|s| s.duration_ms).sum(),
+        })
+        .await;
+    }
+
+    /* ---------------------------------------------------------------- status */
+
+    pub async fn network_status(&self) -> NetworkStatus {
+        let cfg = self.config.read().await;
+        let ports = ListenPorts {
+            discovery: cfg.discovery.discovery_port,
+            messaging: cfg.discovery.messaging_port,
+            file: cfg.discovery.file_port,
+        };
+        drop(cfg);
+        let ifaces = self.ifaces.current().await;
+        let devices = self.devices().await;
+        let mut s = compute_status(StatusInputs {
+            ifaces: &ifaces,
+            ports,
+            discovery_active: self.discovery.is_running(),
+            listener_bound: self.peers.bound_port().is_some(),
+            devices_online: devices.iter().filter(|d| d.online).count() as u32,
+            devices_known: devices.len() as u32,
+            uptime_secs: self.started.elapsed().as_secs(),
+        });
+        s.peers_online = self.peers.connected().await.len() as u32;
+        s.pending_messages = self.sync.pending_count();
+        s
+    }
+
+    pub async fn app_info(&self) -> AppInfo {
+        let cfg = self.config.read().await;
+        AppInfo {
+            app_version: crate::APP_VERSION.into(),
+            protocol_version: qtonz_proto::PROTOCOL_VERSION,
+            os: platform::os_name().into(),
+            arch: platform::arch().into(),
+            hostname: crate::config::default_device_name(),
+            device_name: cfg.device_name.clone(),
+            device_id: self.key.device_id().to_hex(),
+            fingerprint: self.key.device_id().fingerprint(),
+            data_dir: self.paths.data_dir.display().to_string(),
+            config_path: self.paths.config_path.display().to_string(),
+            logs_dir: self.paths.logs_dir.display().to_string(),
+            db_path: self.paths.db_path.display().to_string(),
+            enrollment_state: self.identity_state().await,
+        }
+    }
+
+    pub async fn firewall_guidance(&self) -> platform::FirewallGuidance {
+        let cfg = self.config.read().await;
+        platform::firewall_guidance(&cfg.discovery)
+    }
+
+    pub async fn shutdown(&self) {
+        self.enroll_cancel().await;
+        self.discovery.stop().await;
+        self.peers.stop().await;
+        self.ifaces.stop();
+        info!("AppCore stopped");
+    }
+
+    /* ----------------------------------------------------------------- tasks */
+
+    fn spawn_iface_forwarder(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let mut rx = self.ifaces.subscribe();
+        tokio::spawn(async move {
+            while let Ok(change) = rx.recv().await {
+                let Some(core) = weak.upgrade() else { break };
+                core.bus.emit(CoreEvent::InterfacesChanged(change));
+                let status = core.network_status().await;
+                core.bus.emit(CoreEvent::NetworkStatus(status));
+            }
+        });
+    }
+
+    fn spawn_discovery_consumer(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let mut rx = self.discovery.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!("discovery consumer lagged by {n} events");
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let Some(core) = weak.upgrade() else { break };
+                match ev {
+                    DiscoveryEvent::Seen(c) => core.on_candidate(c).await,
+                    DiscoveryEvent::Stats(s) => {
+                        core.bus.emit(CoreEvent::DiscoveryStats(s));
+                        let status = core.network_status().await;
+                        core.bus.emit(CoreEvent::NetworkStatus(status));
+                    }
+                    DiscoveryEvent::Started { .. } | DiscoveryEvent::Stopped => {
+                        let status = core.network_status().await;
+                        core.bus.emit(CoreEvent::NetworkStatus(status));
+                    }
+                    DiscoveryEvent::OwnEcho { .. } => {}
+                }
+            }
+        });
+    }
+
+    fn spawn_peer_consumer(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let mut rx = self.peers.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!("peer consumer lagged by {n} events");
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let Some(core) = weak.upgrade() else { break };
+                match ev {
+                    PeerEvent::Connected { info, remote, .. } => {
+                        // Remember where this device listens so we can dial it after a
+                        // restart even if discovery never sees it (doc 03 §7).
+                        if let SocketAddr::V4(a) = remote {
+                            let addr = SocketAddrV4::new(*a.ip(), info.listen_ports.msg);
+                            core.book.note(info.device_id, addr);
+                            let (id, ip, mp, fp) = (
+                                info.device_id,
+                                a.ip().to_string(),
+                                info.listen_ports.msg,
+                                info.listen_ports.file,
+                            );
+                            let now = qtonz_store::now_ms();
+                            let _ = core
+                                .store
+                                .run(move |c| {
+                                    peers_repo::upsert_address(
+                                        c,
+                                        &id,
+                                        &ip,
+                                        mp,
+                                        fp,
+                                        AddressSource::Inbound,
+                                        now,
+                                    )?;
+                                    peers_repo::record_attempt(c, &id, &ip, mp, true, None, now)
+                                })
+                                .await;
+                        }
+                        core.note_peer_version(
+                            info.device_id,
+                            qtonz_proto::policy::PolicyKind::DirectorySnapshot,
+                            info.directory_version,
+                        )
+                        .await;
+                        core.note_peer_version(
+                            info.device_id,
+                            qtonz_proto::policy::PolicyKind::RevocationList,
+                            info.revocation_version,
+                        )
+                        .await;
+                        core.note_peer_version(
+                            info.device_id,
+                            qtonz_proto::policy::PolicyKind::PolicyBundle,
+                            info.policy_version,
+                        )
+                        .await;
+                        core.peer_presence
+                            .lock()
+                            .unwrap()
+                            .insert(info.device_id, info.presence);
+                        core.push_documents_to(info.device_id).await;
+                        core.sync_on_connected(info.device_id).await;
+                        if info.capabilities.iter().any(|c| c == CAP_PEX) {
+                            if let Ok(f) = Frame::new(FrameType::Peers, &core.our_peers()) {
+                                core.peers.send(&info.device_id, f).await;
+                            }
+                        }
+                        let now = qtonz_store::now_ms();
+                        let id = info.device_id;
+                        let _ = core
+                            .store
+                            .run(move |c| devices_repo::touch_last_seen(c, &id, now))
+                            .await;
+                        core.bus
+                            .emit(CoreEvent::PeersChanged(core.connected_peers().await));
+                        core.bus
+                            .emit(CoreEvent::DevicesChanged(core.devices().await));
+                        let status = core.network_status().await;
+                        core.bus.emit(CoreEvent::NetworkStatus(status));
+                    }
+                    PeerEvent::Disconnected { .. } => {
+                        {
+                            let connected: std::collections::HashSet<DeviceId> = core
+                                .peers
+                                .connected()
+                                .await
+                                .iter()
+                                .map(|c| c.device_id())
+                                .collect();
+                            core.peer_presence
+                                .lock()
+                                .unwrap()
+                                .retain(|d, _| connected.contains(d));
+                        }
+                        core.bus
+                            .emit(CoreEvent::PeersChanged(core.connected_peers().await));
+                        core.bus
+                            .emit(CoreEvent::DevicesChanged(core.devices().await));
+                        let status = core.network_status().await;
+                        core.bus.emit(CoreEvent::NetworkStatus(status));
+                    }
+                    PeerEvent::Frame { device_id, frame } => match frame.ty {
+                        FrameType::Policy => {
+                            if let Ok(p) = frame.decode_payload::<Policy>() {
+                                core.on_policy_frame(device_id, p).await;
+                            }
+                        }
+                        FrameType::PolicyAck => {
+                            if let Ok(a) = frame.decode_payload::<PolicyAck>() {
+                                core.on_policy_ack(device_id, a).await;
+                            }
+                        }
+                        FrameType::Peers => {
+                            if let Ok(p) = frame.decode_payload::<Peers>() {
+                                core.apply_pex(&p, Some(device_id)).await;
+                            }
+                        }
+                        FrameType::Ephemeral => {
+                            if let Ok(e) =
+                                frame.decode_payload::<qtonz_proto::ephemeral::Ephemeral>()
+                            {
+                                core.on_ephemeral(device_id, e).await;
+                            }
+                        }
+                        FrameType::SyncOffer => {
+                            if let Ok(o) = frame.decode_payload::<qtonz_proto::sync::SyncOffer>() {
+                                core.on_sync_offer(device_id, o).await;
+                            }
+                        }
+                        FrameType::Events => {
+                            match frame.decode_payload::<qtonz_proto::sync::EventsBatch>() {
+                                Ok(b) => core.on_events(device_id, b).await,
+                                Err(e) => {
+                                    warn!(from = %device_id.short(), "undecodable EVENTS frame: {e}")
+                                }
+                            }
+                        }
+                        FrameType::Ack => {
+                            if let Ok(a) = frame.decode_payload::<qtonz_proto::sync::Ack>() {
+                                core.on_ack(device_id, a).await;
+                            }
+                        }
+                        other => {
+                            debug!(from = %device_id.short(), ?other, "frame ignored (not implemented in this phase)")
+                        }
+                    },
+                    PeerEvent::Presence {
+                        device_id,
+                        presence,
+                    } => {
+                        core.peer_presence
+                            .lock()
+                            .unwrap()
+                            .insert(device_id, presence);
+                        core.bus
+                            .emit(CoreEvent::PeersChanged(core.connected_peers().await));
+                    }
+                    PeerEvent::Attempt(r) => core.log_record(r).await,
+                    PeerEvent::ListenerBound { .. } | PeerEvent::ListenerFailed { .. } => {
+                        let status = core.network_status().await;
+                        core.bus.emit(CoreEvent::NetworkStatus(status));
+                    }
+                    PeerEvent::RestrictedOpened { .. } => {}
+                }
+            }
+        });
+    }
+
+    /// Persist authorizations learned from valid HELLOs of devices the directory had
+    /// not told us about yet.
+    fn spawn_learned_consumer(
+        self: &Arc<Self>,
+        mut rx: mpsc::UnboundedReceiver<DeviceAuthorization>,
+    ) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(cert) = rx.recv().await {
+                let Some(core) = weak.upgrade() else { break };
+                let now = qtonz_store::now_ms();
+                let raw = match cert.encode() {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                let row = devices_repo::DeviceRow {
+                    device_id: cert.device_id,
+                    pubkey: cert.device_pubkey.clone(),
+                    employee_id: cert.employee_id.to_string(),
+                    device_name: cert.device_name.clone(),
+                    platform: Some(cert.platform.clone()),
+                    auth_cert: raw,
+                    auth_serial: cert.serial as i64,
+                    auth_issued_ms: cert.issued_ms as i64,
+                    auth_expires_ms: cert.expires_ms.map(|e| e as i64),
+                    status: "active".into(),
+                    revoked_reason: None,
+                    last_seen_ms: Some(now),
+                    trust: "active".into(),
+                };
+                let emp = cert.employee_id.to_string();
+                let name = cert.display_name.clone();
+                let _ = core
+                    .store
+                    .run(move |c| {
+                        if qtonz_store::repo::directory::list_users(c)?
+                            .iter()
+                            .all(|u| u.employee_id != emp)
+                        {
+                            qtonz_store::repo::directory::upsert_user(
+                                c,
+                                &qtonz_store::repo::directory::UserRow {
+                                    employee_id: emp.clone(),
+                                    display_name: name,
+                                    department_id: None,
+                                    designation: None,
+                                    email: None,
+                                    is_admin: false,
+                                    status: "active".into(),
+                                    directory_version: 0,
+                                },
+                                now,
+                            )?;
+                        }
+                        devices_repo::upsert_device(c, &row, now)
+                    })
+                    .await;
+            }
+        });
+    }
+}
+
+/// Kept for callers that still refer to the Phase 4 organization id placeholder.
+pub fn unenrolled_org() -> OrgId {
+    OrgId::ZERO
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::identity::{CreateOrgRequest, JoinRequest};
+    use qtonz_identity::authorization::AuthorizationRequest;
+
+    fn free_udp_port() -> u16 {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+    fn free_tcp_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    async fn core_with(dir: &std::path::Path, name: &str) -> (Arc<AppCore>, u16, u16) {
+        qtonz_net::BIND_LOOPBACK_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::env::set_var("QTONZ_NO_KEYCHAIN", "1");
+        let (udp, tcp) = (free_udp_port(), free_tcp_port());
+        let paths = AppPaths::from_data_dir(dir);
+        let mut cfg = AppConfig {
+            device_name: name.into(),
+            ..AppConfig::default()
+        };
+        cfg.discovery.discovery_port = udp;
+        cfg.discovery.messaging_port = tcp;
+        cfg.discovery.udp_broadcast = false;
+        cfg.save(&paths.config_path).unwrap();
+        (AppCore::start(paths).await.unwrap(), udp, tcp)
+    }
+
+    async fn wait_for(
+        mut f: impl FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
+        secs: u64,
+    ) -> bool {
+        for _ in 0..(secs * 10) {
+            if f().await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// A creates the organization, N joins and is approved; both end up connected.
+    async fn enrolled_pair(
+        da: &std::path::Path,
+        dn: &std::path::Path,
+    ) -> (Arc<AppCore>, Arc<AppCore>) {
+        let (a, _, ta) = core_with(da, "admin-pc").await;
+        let (n, _, _) = core_with(dn, "new-pc").await;
+        a.org_create(CreateOrgRequest {
+            org_name: "Qtonz Test".into(),
+            employee_id: "QT-0001".into(),
+            display_name: "Admin".into(),
+            department_id: "IT".into(),
+            department_name: "IT".into(),
+            designation: "Administrator".into(),
+            export_passphrase: "correct horse battery".into(),
+        })
+        .await
+        .unwrap();
+        n.enroll_start(JoinRequest {
+            employee_id: "QT-0002".into(),
+            display_name: "Newbie".into(),
+            admin_host: Some("127.0.0.1".into()),
+            admin_port: Some(ta),
+            token: None,
+        })
+        .await
+        .unwrap();
+        let a2 = a.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let a = a2.clone();
+                    Box::pin(async move { !a.pending_enrollments().await.is_empty() })
+                },
+                10
+            )
+            .await
+        );
+        let pending = a.pending_enrollments().await;
+        a.admin_approve(
+            &pending[0].row.request_id,
+            AuthorizationRequest {
+                employee_id: "".into(),
+                display_name: "".into(),
+                department_id: "DEV".into(),
+                designation: "Engineer".into(),
+                roles: vec![],
+                device_name: "".into(),
+                platform: "".into(),
+                expires_days: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (a3, n3) = (a.clone(), n.clone());
+        assert!(
+            wait_for(
+                move || {
+                    let (a, n) = (a3.clone(), n3.clone());
+                    Box::pin(async move {
+                        a.connected_peers().await.len() == 1 && n.connected_peers().await.len() == 1
+                    })
+                },
+                20
+            )
+            .await,
+            "peers did not connect"
+        );
+        (a, n)
+    }
+
+    async fn texts(core: &Arc<AppCore>, conv: &str) -> Vec<String> {
+        core.messages(conv, None, 500)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.text.unwrap_or_else(|| "<deleted>".into()))
+            .collect()
+    }
+
+    async fn wait_texts(core: &Arc<AppCore>, conv: &str, want: &[&str], secs: u64) {
+        for _ in 0..(secs * 10) {
+            if texts(core, conv).await == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("expected {want:?}, got {:?}", texts(core, conv).await);
+    }
+
+    /// Phase 6 on one host: live delivery with ACK and receipts, edit, read marker,
+    /// queueing while the peer is offline, delivery after it restarts (no loss, no
+    /// duplicates), and restore from an older backup without reusing sequence numbers.
+    #[tokio::test]
+    async fn messages_sync_offline_queue_and_restore() {
+        let da = tempfile::tempdir().unwrap();
+        let dn = tempfile::tempdir().unwrap();
+        let (a, n) = enrolled_pair(da.path(), dn.path()).await;
+
+        // Live delivery.
+        let conv = a.open_dm("QT-0002").await.unwrap();
+        assert!(a.open_dm("QT-0001").await.is_err(), "no DM with yourself");
+        assert!(a.open_dm("QT-9999").await.is_err(), "unknown employee");
+        let m1 = a.send_message(&conv, "hello", None).await.unwrap();
+        wait_texts(&n, &conv, &["hello"], 10).await;
+        let nc = n.conversations().await;
+        assert_eq!(nc.len(), 1);
+        assert_eq!(nc[0].row.unread_count, 1);
+        assert_eq!(nc[0].display_title, "Admin");
+        assert!(nc[0].peer_connected);
+        // The ACK came back: delivered to N's one device, nothing pending.
+        let a2 = a.clone();
+        let c2 = conv.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let (a, c) = (a2.clone(), c2.clone());
+                    Box::pin(async move {
+                        let m = a.messages(&c, None, 10).await.unwrap();
+                        m[0].send_state == "delivered_all" && m[0].delivered_devices == 1
+                    })
+                },
+                5
+            )
+            .await,
+            "no delivery receipt"
+        );
+        assert_eq!(a.network_status().await.pending_messages, 0);
+
+        // Reply, edit, read marker.
+        n.mark_read(&conv).await.unwrap();
+        assert_eq!(n.conversations().await[0].row.unread_count, 0);
+        n.send_message(&conv, "hi admin", Some(&m1)).await.unwrap();
+        a.edit_message(&conv, &m1, "hello!").await.unwrap();
+        wait_texts(&a, &conv, &["hello!", "hi admin"], 10).await;
+        wait_texts(&n, &conv, &["hello!", "hi admin"], 10).await;
+        assert!(
+            n.edit_message(&conv, &m1, "hijack").await.is_err(),
+            "only the author may edit"
+        );
+
+        // N goes offline; A keeps writing. Messages are queued, not lost.
+        let n_paths = n.paths.clone();
+        n.shutdown().await;
+        drop(n);
+        let a3 = a.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let a = a3.clone();
+                    Box::pin(async move { a.connected_peers().await.is_empty() })
+                },
+                10
+            )
+            .await
+        );
+        a.send_message(&conv, "while you were away 1", None)
+            .await
+            .unwrap();
+        a.send_message(&conv, "while you were away 2", None)
+            .await
+            .unwrap();
+        assert_eq!(a.network_status().await.pending_messages, 2);
+        let rows = a.messages(&conv, None, 10).await.unwrap();
+        assert_eq!(rows[3].send_state, "pending");
+
+        // N comes back (same data directory): the queue drains.
+        let n = AppCore::start(n_paths).await.unwrap();
+        let all = [
+            "hello!",
+            "hi admin",
+            "while you were away 1",
+            "while you were away 2",
+        ];
+        wait_texts(&n, &conv, &all, 30).await;
+        let a4 = a.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let a = a4.clone();
+                    Box::pin(async move { a.network_status().await.pending_messages == 0 })
+                },
+                10
+            )
+            .await,
+            "queue not drained after reconnect"
+        );
+        assert_eq!(
+            a.dump_events(&conv).await.unwrap(),
+            n.dump_events(&conv).await.unwrap()
+        );
+
+        // Backup, write more, restore the older backup: the newer message comes back
+        // from N and the next one continues the sequence.
+        let backup = a.backup_now().await.unwrap();
+        assert!(a.backups().iter().any(|b| b.path == backup.path));
+        a.send_message(&conv, "after backup", None).await.unwrap();
+        let mut five = all.to_vec();
+        five.push("after backup");
+        wait_texts(&n, &conv, &five, 10).await;
+        a.backup_restore(&backup.path).await.unwrap();
+        wait_texts(&a, &conv, &five, 15).await;
+        a.send_message(&conv, "after restore", None).await.unwrap();
+        five.push("after restore");
+        wait_texts(&n, &conv, &five, 10).await;
+        let dump = a.dump_events(&conv).await.unwrap();
+        assert_eq!(dump, n.dump_events(&conv).await.unwrap());
+        let mut seqs: Vec<(String, u64)> = dump
+            .iter()
+            .map(|e| (e.author_device.clone(), e.seq))
+            .collect();
+        let total = seqs.len();
+        seqs.sort();
+        seqs.dedup();
+        assert_eq!(seqs.len(), total, "a sequence number was reused");
+        assert!(
+            a.backup_restore(
+                &dn.path()
+                    .join("data")
+                    .join("qtonz.db")
+                    .display()
+                    .to_string()
+            )
+            .await
+            .is_err(),
+            "another device's database must be refused"
+        );
+
+        a.shutdown().await;
+        n.shutdown().await;
+    }
+
+    async fn presence_seen_by(core: &Arc<AppCore>, want: u8, secs: u64) -> bool {
+        for _ in 0..(secs * 10) {
+            let peers = core.connected_peers().await;
+            if peers.len() == 1 && peers[0].info.presence as u8 == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Phase 7 on one host: notification content and its suppression rules, presence
+    /// (manual, idle, persisted), typing signals, search, local stars, read receipts.
+    #[tokio::test]
+    async fn typing_presence_search_stars_and_notifications() {
+        let da = tempfile::tempdir().unwrap();
+        let dn = tempfile::tempdir().unwrap();
+        let (a, n) = enrolled_pair(da.path(), dn.path()).await;
+        let conv = a.open_dm("QT-0002").await.unwrap();
+        let m1 = a
+            .send_message(&conv, "budget meeting at 3", None)
+            .await
+            .unwrap();
+        wait_texts(&n, &conv, &["budget meeting at 3"], 10).await;
+
+        // Notification content, and the three reasons not to show one.
+        let note = n.notification_for(&conv).await.expect("a notification");
+        assert_eq!(note.title, "Admin");
+        assert_eq!(note.body, "budget meeting at 3");
+        assert!(
+            a.notification_for(&conv).await.is_none(),
+            "never for our own message"
+        );
+        n.set_conversation_muted(&conv, true).await.unwrap();
+        assert!(n.notification_for(&conv).await.is_none(), "muted");
+        assert!(n.conversations().await[0].row.is_muted);
+        n.set_conversation_muted(&conv, false).await.unwrap();
+        n.set_presence("dnd").await.unwrap();
+        assert!(n.notification_for(&conv).await.is_none(), "do not disturb");
+
+        // Presence reaches the peer at once (not only with the next heartbeat).
+        assert!(presence_seen_by(&a, 3, 3).await, "A does not see N as DND");
+        n.set_presence("online").await.unwrap();
+        assert!(presence_seen_by(&a, 0, 3).await);
+        n.set_idle(true).await;
+        assert_eq!(n.own_presence().effective, "away");
+        assert_eq!(n.own_presence().manual, "online");
+        assert!(presence_seen_by(&a, 1, 3).await, "idle shows as away");
+        n.set_idle(false).await;
+        assert!(presence_seen_by(&a, 0, 3).await);
+        // A manual "busy" is not overridden by idleness.
+        n.set_presence("busy").await.unwrap();
+        n.set_idle(true).await;
+        assert_eq!(n.own_presence().effective, "busy");
+        assert!(n.set_presence("invisible").await.is_err());
+
+        // Typing signal arrives as an event and is not stored anywhere.
+        let mut rx = n.bus().subscribe();
+        a.set_typing(&conv, true).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(CoreEvent::Typing {
+                    conversation_id,
+                    employee_id,
+                    typing,
+                }) = rx.recv().await
+                {
+                    return (conversation_id, employee_id, typing);
+                }
+            }
+        })
+        .await
+        .expect("typing event");
+        assert_eq!(got, (conv.clone(), "QT-0001".to_string(), true));
+        assert_eq!(a.dump_events(&conv).await.unwrap().len(), 1);
+
+        // Search and stars are local to the device.
+        let hits = n.search_messages("budg", None, 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.message_id.to_string(), m1);
+        assert!(n
+            .search_messages("payroll", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        n.star_message(&m1, true).await.unwrap();
+        assert_eq!(n.starred_messages().await.len(), 1);
+        assert!(a.starred_messages().await.is_empty());
+        n.set_conversation_pinned(&conv, true).await.unwrap();
+        assert!(n.conversations().await[0].row.is_pinned);
+        assert!(!a.conversations().await[0].row.is_pinned);
+
+        // Read receipt: A learns that N has read the message.
+        assert_eq!(a.conversations().await[0].read_by_others, 0);
+        n.mark_read(&conv).await.unwrap();
+        let a2 = a.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let a = a2.clone();
+                    Box::pin(async move { a.conversations().await[0].read_by_others >= 1 })
+                },
+                5
+            )
+            .await,
+            "no read receipt"
+        );
+
+        // The chosen presence survives a restart.
+        let n_paths = n.paths.clone();
+        n.shutdown().await;
+        drop(n);
+        let n = AppCore::start(n_paths).await.unwrap();
+        assert_eq!(n.own_presence().manual, "busy");
+        a.shutdown().await;
+        n.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn start_update_and_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, udp, _) = core_with(dir.path(), "pc-a").await;
+        assert!(dir.path().join("identity").join("device.key.enc").exists());
+        let status = core.network_status().await;
+        assert_eq!(status.ports.discovery, udp);
+        assert!(status.discovery_active);
+        assert!(status.listener_bound);
+        assert_eq!(core.identity_status().await.state, "none");
+
+        let mut cfg = core.config().await;
+        cfg.discovery.discovery_port = 80;
+        assert!(core.update_config(cfg.clone()).await.is_err());
+        cfg.discovery.discovery_port = udp;
+        cfg.device_name = "renamed-pc".into();
+        let saved = core.update_config(cfg).await.unwrap();
+        assert_eq!(saved.device_name, "renamed-pc");
+        let pst = core.port_self_test().await;
+        assert!(
+            pst.checks
+                .iter()
+                .any(|c| c.label.starts_with("Messaging (loopback)") && c.ok),
+            "{pst:?}"
+        );
+        core.shutdown().await;
+    }
+
+    /// Full Phase 5 flow on one host: A creates the organization, N joins through
+    /// A (SAS pairing), both connect over TLS, A revokes N and the connection drops.
+    #[tokio::test]
+    async fn create_org_enroll_connect_revoke() {
+        let da = tempfile::tempdir().unwrap();
+        let dn = tempfile::tempdir().unwrap();
+        let (a, _, ta) = core_with(da.path(), "admin-pc").await;
+        let (n, _, _) = core_with(dn.path(), "new-pc").await;
+
+        let created = a
+            .org_create(CreateOrgRequest {
+                org_name: "Qtonz Test".into(),
+                employee_id: "QT-0001".into(),
+                display_name: "Admin".into(),
+                department_id: "IT".into(),
+                department_name: "IT".into(),
+                designation: "Administrator".into(),
+                export_passphrase: "correct horse battery".into(),
+            })
+            .await
+            .unwrap();
+        assert!(std::path::Path::new(&created.export_path).exists());
+        let st = a.identity_status().await;
+        assert_eq!(st.state, "enrolled");
+        assert!(st.is_admin);
+        assert!(st.accept_enrollment);
+        assert_eq!(st.versions.directory, 1);
+
+        // N joins via A's address.
+        n.enroll_start(JoinRequest {
+            employee_id: "QT-0002".into(),
+            display_name: "Newbie".into(),
+            admin_host: Some("127.0.0.1".into()),
+            admin_port: Some(ta),
+            token: None,
+        })
+        .await
+        .unwrap();
+        // A sees the pending request with a SAS; N shows the same code.
+        let a2 = a.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let a = a2.clone();
+                    Box::pin(async move { !a.pending_enrollments().await.is_empty() })
+                },
+                10
+            )
+            .await,
+            "no pending request on A"
+        );
+        let pending = a.pending_enrollments().await;
+        let req = &pending[0];
+        let n_status = n.identity_status().await;
+        assert_eq!(n_status.state, "pending");
+        let n_sas = n_status.pending_sas.clone().expect("N has a SAS");
+        assert_eq!(
+            req.row.sas_code.as_deref(),
+            Some(n_sas.code.as_str()),
+            "SAS codes must match on both screens"
+        );
+        assert_eq!(n_sas.admin_fingerprint, a.device_id().fingerprint());
+
+        // Admin compares the code and approves.
+        let summary = a
+            .admin_approve(
+                &req.row.request_id,
+                AuthorizationRequest {
+                    employee_id: "".into(),
+                    display_name: "".into(),
+                    department_id: "DEV".into(),
+                    designation: "Engineer".into(),
+                    roles: vec![],
+                    device_name: "".into(),
+                    platform: "".into(),
+                    expires_days: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.employee_id, "QT-0002");
+
+        let n2 = n.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let n = n2.clone();
+                    Box::pin(async move { n.identity_status().await.state == "enrolled" })
+                },
+                10
+            )
+            .await,
+            "N not enrolled"
+        );
+        let ns = n.identity_status().await;
+        assert_eq!(ns.employee_id.as_deref(), Some("QT-0002"));
+        assert_eq!(ns.org_id, a.identity_status().await.org_id);
+        assert_eq!(
+            ns.versions.directory, 2,
+            "N received directory v2 (with itself)"
+        );
+
+        // Both sides establish an authenticated connection.
+        let (a3, n3) = (a.clone(), n.clone());
+        assert!(
+            wait_for(
+                move || {
+                    let (a, n) = (a3.clone(), n3.clone());
+                    Box::pin(async move {
+                        a.connected_peers().await.len() == 1 && n.connected_peers().await.len() == 1
+                    })
+                },
+                15
+            )
+            .await,
+            "peers did not connect"
+        );
+        let ap = a.connected_peers().await;
+        assert_eq!(ap[0].info.employee_id.as_str(), "QT-0002");
+        assert_eq!(a.network_status().await.peers_online, 1);
+
+        // Directory view on A lists both devices; N's device is connected.
+        let dv = a.directory_view().await;
+        assert_eq!(dv.devices.len(), 2);
+        assert!(dv
+            .devices
+            .iter()
+            .any(|d| d.employee_id == "QT-0002" && d.connected));
+
+        // Revoke N: connection drops on both sides within 2 s, N's trust is revoked.
+        let n_id = n.device_id().to_hex();
+        a.admin_revoke_device(&n_id, "laptop lost").await.unwrap();
+        let (a4, n4) = (a.clone(), n.clone());
+        assert!(
+            wait_for(
+                move || {
+                    let (a, n) = (a4.clone(), n4.clone());
+                    Box::pin(async move {
+                        a.connected_peers().await.is_empty() && n.connected_peers().await.is_empty()
+                    })
+                },
+                2
+            )
+            .await,
+            "revoked device still connected"
+        );
+        let dv = a.directory_view().await;
+        let nd = dv
+            .devices
+            .iter()
+            .find(|d| d.employee_id == "QT-0002")
+            .unwrap();
+        assert_eq!(nd.status, "revoked");
+        // N cannot reconnect: wait a few seconds and confirm.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(a.connected_peers().await.is_empty());
+        // Audit on A records the sequence.
+        let audit = a.audit_recent(None, 50).await;
+        for action in [
+            "org_created",
+            "enroll_request",
+            "enroll_approved",
+            "device_revoked",
+        ] {
+            assert!(
+                audit.iter().any(|r| r.action == action),
+                "missing audit action {action}: {audit:?}"
+            );
+        }
+        a.shutdown().await;
+        n.shutdown().await;
+    }
+}

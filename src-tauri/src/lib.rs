@@ -1,0 +1,131 @@
+//! Tauri 2 desktop shell: window, tray, single instance, IPC commands and the
+//! `core://event` bridge from `AppCore`'s event bus to the WebView.
+
+mod commands;
+mod events;
+mod state;
+mod tray;
+
+use qtonz_core::{AppCore, AppPaths};
+use state::CoreState;
+use tauri::Manager;
+use tracing::{error, info};
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            // A second launch just focuses the running instance.
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            // QTONZ_DATA_DIR runs the app on another data directory (testing, demos).
+            let paths = match std::env::var_os("QTONZ_DATA_DIR") {
+                Some(dir) if !dir.is_empty() => {
+                    AppPaths::from_data_dir(std::path::PathBuf::from(dir))
+                }
+                _ => AppPaths::default_dirs()?,
+            };
+            paths.ensure()?;
+            // Log level is read from config after it loads; start at info and let
+            // RUST_LOG override.
+            qtonz_core::logging::init(&paths.logs_dir, "info", cfg!(debug_assertions));
+            info!(version = qtonz_core::APP_VERSION, "QTONZ CONNECT starting");
+
+            let core = tauri::async_runtime::block_on(AppCore::start(paths)).map_err(|e| {
+                error!("AppCore failed to start: {e:#}");
+                e
+            })?;
+
+            events::bridge(app.handle().clone(), core.clone());
+            events::idle_watch(core.clone());
+            tray::setup(app.handle())?;
+            app.manage(CoreState(core));
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Close → hide to tray; the peer stack keeps running (doc 01 §7).
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::session::app_info,
+            commands::network::network_list_interfaces,
+            commands::network::network_refresh_interfaces,
+            commands::network::network_status,
+            commands::network::platform_firewall_guidance,
+            commands::settings::config_get,
+            commands::settings::config_update,
+            commands::settings::config_validate,
+            commands::devices::devices_list,
+            commands::devices::devices_forget,
+            commands::devices::discovery_refresh,
+            commands::devices::discovery_stats,
+            commands::devices::diag_loopback,
+            commands::devices::diag_broadcast,
+            commands::transport::peers_test,
+            commands::transport::diag_ports,
+            commands::transport::connections_recent,
+            commands::identity::identity_status,
+            commands::identity::identity_reset,
+            commands::identity::org_create,
+            commands::identity::org_export_key,
+            commands::identity::org_import_key,
+            commands::identity::enroll_start,
+            commands::identity::enroll_cancel,
+            commands::identity::admin_pending,
+            commands::identity::admin_approve,
+            commands::identity::admin_reject,
+            commands::identity::admin_revoke_device,
+            commands::identity::admin_block_device,
+            commands::identity::admin_set_employee_status,
+            commands::identity::admin_upsert_employee,
+            commands::identity::admin_upsert_department,
+            commands::identity::admin_create_preauth,
+            commands::identity::admin_set_accept_enrollment,
+            commands::identity::admin_publish_policy,
+            commands::identity::policy_current,
+            commands::identity::directory_view,
+            commands::identity::propagation_view,
+            commands::identity::audit_recent,
+            commands::identity::peers_connected,
+            commands::identity::peers_disconnect,
+            commands::messaging::conversations_list,
+            commands::messaging::conversations_open_dm,
+            commands::messaging::conversations_mark_read,
+            commands::messaging::messages_list,
+            commands::messaging::messages_send,
+            commands::messaging::messages_edit,
+            commands::messaging::messages_delete,
+            commands::messaging::messages_react,
+            commands::messaging::sync_status,
+            commands::messaging::backup_list,
+            commands::messaging::backup_now,
+            commands::messaging::backup_restore,
+            commands::messaging::messages_star,
+            commands::messaging::messages_starred,
+            commands::messaging::messages_search,
+            commands::messaging::conversations_set_muted,
+            commands::messaging::conversations_set_pinned,
+            commands::messaging::typing_set,
+            commands::messaging::presence_get,
+            commands::messaging::presence_set,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building QTONZ CONNECT")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<CoreState>() {
+                    tauri::async_runtime::block_on(state.0.shutdown());
+                }
+            }
+        });
+}

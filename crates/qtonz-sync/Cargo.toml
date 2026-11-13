@@ -1,0 +1,20 @@
+[package]
+name = "qtonz-sync"
+description = "Event log semantics and synchronization: authoring, validation, materialization, frontiers, store-and-forward."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+qtonz-proto = { path = "../qtonz-proto" }
+qtonz-store = { path = "../qtonz-store" }
+qtonz-identity = { path = "../qtonz-identity" }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }

@@ -1,0 +1,218 @@
+//! `config.json` — local, user-editable settings. Policy-locked values are layered on
+//! top at runtime in later phases; this file always holds the local values.
+
+use qtonz_net::config::{ConfigIssue, DiscoveryConfig};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use tracing::{info, warn};
+use ts_rs::TS;
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct UiConfig {
+    pub theme: Theme,
+    pub start_minimized: bool,
+    pub launch_at_login: bool,
+    pub notifications_enabled: bool,
+    pub notification_sound: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: Theme::System,
+            start_minimized: false,
+            launch_at_login: false,
+            notifications_enabled: true,
+            notification_sound: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct LoggingConfig {
+    /// `tracing` filter directive, e.g. `info`, `qtonz_net=debug,info`.
+    pub level: String,
+    pub keep_days: u32,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".into(),
+            keep_days: 14,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct AdminConfig {
+    /// Administrator devices accept enrollment connections from unknown devices.
+    pub accept_enrollment: bool,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            accept_enrollment: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct AppConfig {
+    pub schema_version: u32,
+    /// Shown to peers; defaults to the OS hostname.
+    pub device_name: String,
+    pub ui: UiConfig,
+    pub discovery: DiscoveryConfig,
+    pub logging: LoggingConfig,
+    pub admin: AdminConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            device_name: default_device_name(),
+            ui: UiConfig::default(),
+            discovery: DiscoveryConfig::default(),
+            logging: LoggingConfig::default(),
+            admin: AdminConfig::default(),
+        }
+    }
+}
+
+pub fn default_device_name() -> String {
+    hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "qtonz-device".to_string())
+}
+
+impl AppConfig {
+    /// Load from disk. Missing file → defaults are written. Corrupt file → it is moved
+    /// aside as `config.json.bad` and defaults are used (never silently overwritten).
+    pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::read_to_string(path) {
+            // Editors such as Notepad may prepend a UTF-8 BOM; serde_json rejects it.
+            Ok(text) => {
+                match serde_json::from_str::<AppConfig>(text.trim_start_matches('\u{feff}')) {
+                    Ok(mut cfg) => {
+                        if cfg.device_name.trim().is_empty() {
+                            cfg.device_name = default_device_name();
+                        }
+                        Ok(cfg)
+                    }
+                    Err(e) => {
+                        let bad = path.with_extension("json.bad");
+                        warn!(error = %e, bad = %bad.display(), "config.json is invalid; moving aside and using defaults");
+                        let _ = std::fs::rename(path, &bad);
+                        let cfg = AppConfig::default();
+                        cfg.save(path)?;
+                        Ok(cfg)
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                info!(path = %path.display(), "creating default config.json");
+                let cfg = AppConfig::default();
+                cfg.save(path)?;
+                Ok(cfg)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Atomic save (write temp file, then rename over the target).
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let text = serde_json::to_string_pretty(self)?;
+        std::fs::write(&tmp, text)?;
+        // On Windows, rename fails if the target exists; remove first.
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Vec<ConfigIssue> {
+        let mut issues = self.discovery.validate();
+        if self.device_name.trim().is_empty() {
+            issues.push(ConfigIssue {
+                field: "device_name".into(),
+                message: "device name is empty".into(),
+            });
+        } else if self.device_name.chars().count() > 48 {
+            issues.push(ConfigIssue {
+                field: "device_name".into(),
+                message: "device name is longer than 48 characters".into(),
+            });
+        }
+        issues
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_creates_default_then_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = AppConfig::load_or_create(&path).unwrap();
+        assert!(path.exists());
+        assert_eq!(cfg.discovery.discovery_port, 37020);
+        let mut edited = cfg.clone();
+        edited.discovery.discovery_port = 47020;
+        edited.save(&path).unwrap();
+        let again = AppConfig::load_or_create(&path).unwrap();
+        assert_eq!(again, edited);
+        assert!(!dir.path().join("config.json.tmp").exists());
+    }
+
+    #[test]
+    fn utf8_bom_is_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "\u{feff}{\"device_name\": \"bom-pc\"}").unwrap();
+        let cfg = AppConfig::load_or_create(&path).unwrap();
+        assert_eq!(cfg.device_name, "bom-pc");
+        assert!(!dir.path().join("config.json.bad").exists());
+    }
+
+    #[test]
+    fn corrupt_config_is_moved_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{ this is not json").unwrap();
+        let cfg = AppConfig::load_or_create(&path).unwrap();
+        assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(dir.path().join("config.json.bad").exists());
+    }
+}

@@ -1,0 +1,165 @@
+import { invoke } from "@tauri-apps/api/core";
+import type * as T from "./types";
+import type {
+  AppConfig,
+  AppInfo,
+  BroadcastTestResult,
+  ConfigIssue,
+  ConnectionLogEntry,
+  DiscoveredDevice,
+  DiscoveryStats,
+  FirewallGuidance,
+  LoopbackTestResult,
+  ManualPeer,
+  NetInterface,
+  NetworkStatus,
+  PeerTestResult,
+  PortSelfTest,
+} from "./types";
+
+/** True when running inside the Tauri shell (false in a plain browser tab). */
+export function isTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export class NotInTauriError extends Error {
+  constructor() {
+    super("QTONZ CONNECT must run inside the desktop application (Tauri). Start it with `npm run tauri dev`.");
+    this.name = "NotInTauriError";
+  }
+}
+
+function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauri()) return Promise.reject(new NotInTauriError());
+  return invoke<T>(cmd, args);
+}
+
+/** Typed wrappers — one per Tauri command (`area_verb`). */
+export const api = {
+  appInfo: () => call<AppInfo>("app_info"),
+
+  network: {
+    listInterfaces: () => call<NetInterface[]>("network_list_interfaces"),
+    refreshInterfaces: () => call<NetInterface[]>("network_refresh_interfaces"),
+    status: () => call<NetworkStatus>("network_status"),
+    firewallGuidance: () => call<FirewallGuidance>("platform_firewall_guidance"),
+  },
+
+  devices: {
+    list: () => call<DiscoveredDevice[]>("devices_list"),
+    forget: (deviceId: string) => call<boolean>("devices_forget", { deviceId }),
+  },
+
+  discovery: {
+    /** Send a probe round now; resolves to the number of packets sent. */
+    refresh: () => call<number>("discovery_refresh"),
+    stats: () => call<DiscoveryStats>("discovery_stats"),
+    loopbackTest: () => call<LoopbackTestResult>("diag_loopback"),
+    broadcastTest: () => call<BroadcastTestResult>("diag_broadcast"),
+    portTest: () => call<PortSelfTest>("diag_ports"),
+  },
+
+  peers: {
+    /** DNS → TCP → QCP HELLO → UDP probe against one manual peer entry. */
+    test: (peer: ManualPeer) => call<PeerTestResult>("peers_test", { peer }),
+  },
+
+  connections: {
+    recent: (limit = 200) => call<ConnectionLogEntry[]>("connections_recent", { limit }),
+  },
+
+  identity: {
+    status: () => call<T.IdentityStatus>("identity_status"),
+    reset: () => call<void>("identity_reset"),
+    createOrg: (req: T.CreateOrgRequest) => call<T.CreateOrgResult>("org_create", { req }),
+    exportOrgKey: (passphrase: string, path: string | null = null) =>
+      call<string>("org_export_key", { passphrase, path }),
+    enrollStart: (req: T.JoinRequest) => call<void>("enroll_start", { req }),
+    enrollCancel: () => call<void>("enroll_cancel"),
+    connectedPeers: () => call<T.ConnectedPeer[]>("peers_connected"),
+    directory: () => call<T.DirectoryView>("directory_view"),
+  },
+
+  admin: {
+    pending: () => call<T.PendingEnrollment[]>("admin_pending"),
+    approve: (requestId: string, req: T.AuthorizationRequest) =>
+      call<T.AuthorizationSummary>("admin_approve", { requestId, req }),
+    reject: (requestId: string, reason: string) => call<void>("admin_reject", { requestId, reason }),
+    revokeDevice: (deviceId: string, reason: string) => call<void>("admin_revoke_device", { deviceId, reason }),
+    blockDevice: (deviceId: string, blocked: boolean) => call<void>("admin_block_device", { deviceId, blocked }),
+    setEmployeeStatus: (employeeId: string, active: boolean) =>
+      call<void>("admin_set_employee_status", { employeeId, active }),
+    createPreauth: (rec: T.EmployeeRecord, validDays: number) =>
+      call<T.PreAuthResult>("admin_create_preauth", { rec, validDays }),
+    setAcceptEnrollment: (accept: boolean) => call<void>("admin_set_accept_enrollment", { accept }),
+    propagation: () => call<T.PropagationView>("propagation_view"),
+    audit: (category: string | null = null, limit = 200) => call<T.AuditRow[]>("audit_recent", { category, limit }),
+  },
+
+  conversations: {
+    list: () => call<T.ConversationView[]>("conversations_list"),
+    /** Open (or create) the direct conversation with an employee; resolves to its id. */
+    openDm: (employeeId: string) => call<string>("conversations_open_dm", { employeeId }),
+    markRead: (conversationId: string) => call<void>("conversations_mark_read", { conversationId }),
+    /** Mute / pin apply to this device only. */
+    setMuted: (conversationId: string, muted: boolean) =>
+      call<void>("conversations_set_muted", { conversationId, muted }),
+    setPinned: (conversationId: string, pinned: boolean) =>
+      call<void>("conversations_set_pinned", { conversationId, pinned }),
+    /** Typing indicator: reaches connected members only, never stored. */
+    setTyping: (conversationId: string, typing: boolean) => call<void>("typing_set", { conversationId, typing }),
+  },
+
+  presence: {
+    get: () => call<T.OwnPresence>("presence_get"),
+    set: (presence: T.PresenceName) => call<T.OwnPresence>("presence_set", { presence }),
+  },
+
+  messages: {
+    list: (conversationId: string, beforeLamport: number | null = null, limit = 100) =>
+      call<T.MessageRow[]>("messages_list", { conversationId, beforeLamport, limit }),
+    /** Resolves to the new message id. Offline recipients get it when they connect. */
+    send: (conversationId: string, text: string, replyTo: string | null = null) =>
+      call<string>("messages_send", { conversationId, text, replyTo }),
+    edit: (conversationId: string, messageId: string, text: string) =>
+      call<void>("messages_edit", { conversationId, messageId, text }),
+    delete: (conversationId: string, messageId: string) =>
+      call<void>("messages_delete", { conversationId, messageId }),
+    react: (conversationId: string, messageId: string, emoji: string, remove = false) =>
+      call<void>("messages_react", { conversationId, messageId, emoji, remove }),
+    /** Stars stay on this device. */
+    star: (messageId: string, starred: boolean) => call<void>("messages_star", { messageId, starred }),
+    starred: () => call<T.MessageRow[]>("messages_starred"),
+    search: (query: string, conversationId: string | null = null, limit = 50) =>
+      call<T.SearchHit[]>("messages_search", { query, conversationId, limit }),
+  },
+
+  storage: {
+    syncStatus: () => call<T.SyncStatus>("sync_status"),
+    backups: () => call<T.BackupInfo[]>("backup_list"),
+    backupNow: () => call<T.BackupInfo>("backup_now"),
+    restore: (path: string) => call<void>("backup_restore", { path }),
+  },
+
+  config: {
+    get: () => call<AppConfig>("config_get"),
+    /** Rejects with `ConfigIssue[]` when validation fails. */
+    update: (config: AppConfig) => call<AppConfig>("config_update", { config }),
+    validate: (config: AppConfig) => call<ConfigIssue[]>("config_validate", { config }),
+  },
+};
+
+export function isConfigIssues(e: unknown): e is ConfigIssue[] {
+  return Array.isArray(e) && e.every((i) => i && typeof i.field === "string" && typeof i.message === "string");
+}
+
+export function errorMessage(e: unknown): string {
+  if (e instanceof Error) return e.message;
+  if (typeof e === "string") return e;
+  if (isConfigIssues(e)) return e.map((i) => `${i.field}: ${i.message}`).join("; ");
+  try {
+    return JSON.stringify(e);
+  } catch {
+    return String(e);
+  }
+}

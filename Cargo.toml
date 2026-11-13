@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/qtonz-proto",
+  "crates/qtonz-identity",
+  "crates/qtonz-store",
+  "crates/qtonz-net",
+  "crates/qtonz-sync",
+  "crates/qtonz-files",
+  "crates/qtonz-core",
+  "crates/qtonz-cli",
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-Proprietary"
+authors = ["Qtonz Infosoft Pvt Ltd"]
+repository = ""
+publish = false
+
+[workspace.dependencies]
+# async & io
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+bytes = "1"
+socket2 = { version = "0.6", features = ["all"] }
+netdev = "0.47"
+ipnet = "2"
+# serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ciborium = "0.2"
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+hex = "0.4"
+# crypto
+sha2 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+rand = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = "1"
+# storage
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
+# errors & logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+# misc
+dirs = "7"
+clap = { version = "4.6", features = ["derive"] }
+comfy-table = "8"
+ts-rs = { version = "12", features = ["serde-compat", "uuid-impl"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 1

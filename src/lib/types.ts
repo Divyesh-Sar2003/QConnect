@@ -1,0 +1,603 @@
+/**
+ * TypeScript mirrors of the Rust DTOs exposed over Tauri IPC.
+ *
+ * Source of truth: the `#[derive(TS)]` structs in `crates/qtonz-net` and
+ * `crates/qtonz-core`. `npm run gen-types` regenerates `src/lib/bindings/` from Rust
+ * via ts-rs so this file can be cross-checked; keep them in sync when adding fields.
+ */
+
+export type IfaceKind = "ethernet" | "wifi" | "virtual" | "loopback" | "other";
+
+export interface NetInterface {
+  index: number;
+  name: string;
+  friendly_name: string;
+  kind: IfaceKind;
+  mac: string | null;
+  ipv4: string | null;
+  prefix_len: number | null;
+  netmask: string | null;
+  broadcast: string | null;
+  gateway: string | null;
+  is_up: boolean;
+  is_default: boolean;
+  eligible: boolean;
+  ineligible_reason: string | null;
+}
+
+export interface IfaceChange {
+  added: NetInterface[];
+  removed: NetInterface[];
+  changed: NetInterface[];
+  all: NetInterface[];
+}
+
+export type InterfaceMode = "auto" | "manual";
+
+export interface InterfaceSelection {
+  mode: InterfaceMode;
+  include_virtual: boolean;
+  disabled: string[];
+  enabled: string[];
+}
+
+export interface BroadcastTarget {
+  label: string;
+  network: string;
+  broadcast: string;
+  enabled: boolean;
+}
+
+export interface ManualPeer {
+  label: string;
+  host: string;
+  msg_port: number;
+  file_port: number;
+  /** UDP port the peer listens on for discovery; null = same as ours. */
+  discovery_port: number | null;
+  enabled: boolean;
+}
+
+export interface DiscoveryConfig {
+  auto_discovery: boolean;
+  udp_broadcast: boolean;
+  reply_to_announce: boolean;
+  manual_discovery: boolean;
+  relay_enabled: boolean;
+  discovery_port: number;
+  messaging_port: number;
+  file_port: number;
+  interval_secs: number;
+  interfaces: InterfaceSelection;
+  broadcast_targets: BroadcastTarget[];
+  manual_peers: ManualPeer[];
+}
+
+export interface ConfigIssue {
+  field: string;
+  message: string;
+}
+
+export type Theme = "system" | "light" | "dark";
+
+export interface UiConfig {
+  theme: Theme;
+  start_minimized: boolean;
+  launch_at_login: boolean;
+  notifications_enabled: boolean;
+  notification_sound: boolean;
+}
+
+export interface LoggingConfig {
+  level: string;
+  keep_days: number;
+}
+
+export interface AppConfig {
+  schema_version: number;
+  device_name: string;
+  ui: UiConfig;
+  discovery: DiscoveryConfig;
+  logging: LoggingConfig;
+  admin: { accept_enrollment: boolean };
+}
+
+export interface ListenPorts {
+  discovery: number;
+  messaging: number;
+  file: number;
+}
+
+export interface NetworkStatus {
+  lan_connected: boolean;
+  interfaces_total: number;
+  interfaces_eligible: number;
+  primary_ip: string | null;
+  primary_interface: string | null;
+  ports: ListenPorts;
+  discovery_active: boolean;
+  listener_bound: boolean;
+  devices_online: number;
+  devices_known: number;
+  peers_online: number;
+  pending_messages: number;
+  active_transfers: number;
+  uptime_secs: number;
+}
+
+export interface AppInfo {
+  app_version: string;
+  protocol_version: number;
+  os: string;
+  arch: string;
+  hostname: string;
+  device_name: string;
+  device_id: string;
+  fingerprint: string;
+  data_dir: string;
+  config_path: string;
+  logs_dir: string;
+  db_path: string;
+  enrollment_state: string;
+}
+
+export type PacketKind = "announce" | "probe" | "reply" | "relay";
+export type DeviceTrust = "unauthorized" | "trusted" | "revoked";
+
+export interface DeviceAddress {
+  ip: string;
+  msg_port: number;
+  file_port: number;
+  source: string;
+  last_seen_ms: number;
+}
+
+export interface DiscoveredDevice {
+  device_id: string;
+  fingerprint: string;
+  display_name: string;
+  employee_id: string | null;
+  org_id: string | null;
+  addresses: DeviceAddress[];
+  first_seen_ms: number;
+  last_seen_ms: number;
+  seen_count: number;
+  last_kind: PacketKind | null;
+  relayed_by: string | null;
+  received_on: string | null;
+  proto_version: number | null;
+  trust: DeviceTrust;
+  online: boolean;
+  /** An authenticated TLS connection to this device is open. */
+  connected: boolean;
+}
+
+export interface PacketCounts {
+  announce: number;
+  probe: number;
+  reply: number;
+  relay: number;
+}
+
+export interface DropCounts {
+  malformed: number;
+  foreign_org: number;
+  bad_signature: number;
+  own_echo: number;
+  duplicate: number;
+  rate_limited: number;
+  incompatible_version: number;
+}
+
+export interface InterfaceStat {
+  name: string;
+  rx: number;
+  tx: number;
+  last_rx_ms: number;
+  last_tx_ms: number;
+}
+
+export interface TargetStat {
+  label: string;
+  target: string;
+  kind: string;
+  sent: number;
+  replies: number;
+  last_sent_ms: number;
+  last_reply_ms: number;
+}
+
+export interface DiscoveryStats {
+  running: boolean;
+  port: number;
+  started_ms: number;
+  sent: PacketCounts;
+  received: PacketCounts;
+  dropped: DropCounts;
+  last_tx_ms: number;
+  last_rx_ms: number;
+  interfaces: InterfaceStat[];
+  targets: TargetStat[];
+}
+
+export interface ClaimedPeer {
+  device_id: string;
+  fingerprint: string;
+  org_id: string;
+  employee_id: string | null;
+  display_name: string | null;
+  app_version: string;
+  protocol_version: number;
+  msg_port: number;
+  file_port: number;
+  capabilities: string[];
+  /** True only for an authorized member of our organization (pinned key + signed authorization). */
+  verified: boolean;
+}
+
+/* ------------------------------ identity / admin ------------------------------ */
+
+export interface DocumentVersions {
+  directory: number;
+  revocation: number;
+  policy: number;
+}
+
+export interface PendingSas {
+  code: string;
+  admin_fingerprint: string;
+  admin_addr: string;
+}
+
+export interface IdentityStatus {
+  state: "none" | "pending" | "enrolled";
+  is_admin: boolean;
+  org_id: string | null;
+  org_name: string | null;
+  employee_id: string | null;
+  display_name: string | null;
+  department_id: string | null;
+  designation: string | null;
+  device_id: string;
+  fingerprint: string;
+  key_protection: "os_keychain" | "local_file";
+  accept_enrollment: boolean;
+  versions: DocumentVersions;
+  pending_sas: PendingSas | null;
+  pending_message: string | null;
+}
+
+export interface CreateOrgRequest {
+  org_name: string;
+  employee_id: string;
+  display_name: string;
+  department_id: string;
+  department_name: string;
+  designation: string;
+  export_passphrase: string;
+}
+
+export interface CreateOrgResult {
+  org_id: string;
+  export_path: string;
+}
+
+export interface JoinRequest {
+  employee_id: string;
+  display_name: string;
+  admin_host: string | null;
+  admin_port: number | null;
+  token: string | null;
+}
+
+export interface EnrollmentRow {
+  request_id: string;
+  device_id: string;
+  device_pubkey: number[];
+  requested_employee: string | null;
+  requested_name: string | null;
+  device_name: string | null;
+  platform: string | null;
+  remote_addr: string | null;
+  sas_code: string | null;
+  state: string;
+  decided_by: string | null;
+  created_ms: number;
+}
+
+export interface PendingEnrollment {
+  row: EnrollmentRow;
+  live: boolean;
+  seconds_left: number;
+}
+
+export interface AuthorizationRequest {
+  employee_id: string;
+  display_name: string;
+  department_id: string;
+  designation: string;
+  roles: string[];
+  device_name: string;
+  platform: string;
+  expires_days: number | null;
+}
+
+export interface AuthorizationSummary {
+  serial: string;
+  device_id: string;
+  fingerprint: string;
+  employee_id: string;
+  display_name: string;
+  department_id: string;
+  designation: string;
+  roles: string[];
+  device_name: string;
+  platform: string;
+  issued_ms: number;
+  expires_ms: number | null;
+  issued_by: string;
+}
+
+export interface EmployeeRecord {
+  employee_id: string;
+  display_name: string;
+  department_id: string;
+  designation: string;
+  email: string;
+  is_admin: boolean;
+  status: string;
+}
+
+export interface DepartmentRecord {
+  department_id: string;
+  name: string;
+  description: string;
+}
+
+export interface DeviceView {
+  device_id: string;
+  fingerprint: string;
+  employee_id: string;
+  display_name: string;
+  device_name: string;
+  platform: string | null;
+  is_admin: boolean;
+  status: string;
+  trust: string;
+  connected: boolean;
+  revoked_reason: string | null;
+  last_seen_ms: number | null;
+  authorization: AuthorizationSummary | null;
+}
+
+export interface DirectoryView {
+  org_name: string;
+  employees: EmployeeRecord[];
+  departments: DepartmentRecord[];
+  devices: DeviceView[];
+  versions: DocumentVersions;
+}
+
+export interface PeerInfo {
+  device_id: string;
+  employee_id: string;
+  display_name: string;
+  device_name: string;
+  is_admin: boolean;
+  app_version: string;
+  capabilities: string[];
+  listen_ports: { msg: number; file: number };
+  /** 0 online, 1 away, 2 busy, 3 do-not-disturb */
+  presence: number;
+  policy_version: number;
+  revocation_version: number;
+  directory_version: number;
+}
+
+export interface ConnectedPeer {
+  info: PeerInfo;
+  direction: string;
+  remote: string;
+  rtt_ms: number;
+  connected_secs: number;
+}
+
+export interface PropagationRow {
+  device_id: string;
+  fingerprint: string;
+  employee_id: string;
+  device_name: string;
+  connected: boolean;
+  acked: DocumentVersions;
+}
+
+export interface PropagationView {
+  current: DocumentVersions;
+  rows: PropagationRow[];
+}
+
+export interface PreAuthResult {
+  employee_id: string;
+  token: string;
+  expires_ms: number;
+}
+
+export interface AuditRow {
+  id: number;
+  ts_ms: number;
+  category: string;
+  action: string;
+  actor_device: string | null;
+  actor_employee: string | null;
+  subject: string | null;
+  detail: string | null;
+  severity: string;
+}
+
+export interface TestStep {
+  name: string;
+  ok: boolean;
+  duration_ms: number;
+  detail: string;
+}
+
+export interface PeerTestResult {
+  host: string;
+  resolved: string[];
+  steps: TestStep[];
+  reachable: boolean;
+  udp_reply: boolean;
+  claimed: ClaimedPeer | null;
+  summary: string;
+}
+
+export interface PortCheck {
+  label: string;
+  protocol: string;
+  addr: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface PortSelfTest {
+  checks: PortCheck[];
+  all_ok: boolean;
+}
+
+export interface ConnectionLogEntry {
+  id: number;
+  ts_ms: number;
+  device_id: string | null;
+  remote_addr: string | null;
+  direction: string;
+  phase: string;
+  outcome: string;
+  detail: string | null;
+  duration_ms: number | null;
+}
+
+export interface LoopbackTestResult {
+  ok: boolean;
+  sent_to: string[];
+  echoed_from: string[];
+  message: string;
+}
+
+export interface BroadcastTargetResult {
+  label: string;
+  target: string;
+  replies: number;
+  responders: string[];
+}
+
+export interface BroadcastTestResult {
+  targets: BroadcastTargetResult[];
+  total_replies: number;
+  distinct_devices: number;
+  duration_ms: number;
+}
+
+export interface FirewallGuidance {
+  os: string;
+  summary: string;
+  commands: string[];
+  needs_elevation: boolean;
+  notes: string[];
+}
+
+export type CoreEvent =
+  | { type: "interfaces_changed"; data: IfaceChange }
+  | { type: "network_status"; data: NetworkStatus }
+  | { type: "config_changed"; data: AppConfig }
+  | { type: "devices_changed"; data: DiscoveredDevice[] }
+  | { type: "discovery_stats"; data: DiscoveryStats }
+  | { type: "connection_logged"; data: ConnectionLogEntry }
+  | { type: "identity_changed"; data: IdentityStatus }
+  | { type: "enrollments_changed"; data: PendingEnrollment[] }
+  | { type: "peers_changed"; data: ConnectedPeer[] }
+  | { type: "directory_changed" }
+  /** An empty `conversation_id` means "everything changed" (after a restore). */
+  | { type: "messages_changed"; data: { conversation_id: string; new_messages: number } }
+  | { type: "typing"; data: { conversation_id: string; employee_id: string; typing: boolean } }
+  | { type: "presence_changed"; data: OwnPresence };
+
+/* ---- Phase 7: presence, search ---- */
+
+export type PresenceName = "online" | "away" | "busy" | "dnd";
+/** What the UI shows for another employee; `offline` means no device of theirs is connected. */
+export type PresenceShown = PresenceName | "offline";
+
+export interface OwnPresence {
+  manual: PresenceName;
+  /** What peers see: an idle device set to `online` shows as `away`. */
+  effective: PresenceName;
+  idle: boolean;
+}
+
+export interface SearchHit {
+  message: MessageRow;
+  /** Matched words are wrapped in U+0001 … U+0002. */
+  snippet: string;
+}
+
+/* ---- Phase 6: conversations, messages, backups ---- */
+
+export interface ConversationView {
+  conversation_id: string;
+  kind: "dm" | "group";
+  title: string | null;
+  members: string[];
+  last_message_ms: number | null;
+  last_text: string | null;
+  last_sender: string | null;
+  unread_count: number;
+  is_muted: boolean;
+  is_pinned: boolean;
+  peer_employee: string | null;
+  display_title: string;
+  peer_connected: boolean;
+  /** The other side has read everything up to this Lamport value. */
+  read_by_others: number;
+}
+
+export interface ReactionRow {
+  employee_id: string;
+  emoji: string;
+}
+
+/** `stored`: nobody to deliver to yet · `pending`: queued · `delivered_some` / `delivered_all`. */
+export type SendState = "stored" | "pending" | "delivered_some" | "delivered_all";
+
+export interface MessageRow {
+  message_id: string;
+  conversation_id: string;
+  sender_employee: string;
+  sender_device: string;
+  lamport: number;
+  created_ms: number;
+  /** `null` once deleted. */
+  text: string | null;
+  reply_to: string | null;
+  edited_ms: number | null;
+  deleted_ms: number | null;
+  is_starred: boolean;
+  send_state: SendState;
+  delivered_devices: number;
+  reactions: ReactionRow[];
+  /** Sender / text of the replied-to message (text is null if deleted or not here yet). */
+  reply_sender: string | null;
+  reply_text: string | null;
+}
+
+export interface SyncStatus {
+  pending_events: number;
+  events_total: number;
+  conversations: number;
+}
+
+export interface BackupInfo {
+  path: string;
+  file_name: string;
+  size_bytes: number;
+  modified_ms: number;
+}

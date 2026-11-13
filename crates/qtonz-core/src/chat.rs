@@ -1,0 +1,315 @@
+//! Phase 7: what a conversation screen needs beyond the event log — local flags
+//! (star, mute, pin), search, typing indicators, presence and notification content.
+//!
+//! Typing and presence travel as `EPHEMERAL` frames: never stored, never
+//! acknowledged, never queued. A device that is offline simply does not see them.
+
+use crate::api::messaging::{MessageRow, NotificationContent, OwnPresence, SearchHit};
+use crate::app::AppCore;
+use crate::bus::CoreEvent;
+use anyhow::anyhow;
+use qtonz_proto::ephemeral::Ephemeral;
+use qtonz_proto::hello::Presence;
+use qtonz_proto::{ConversationId, DeviceId, EventId, Frame, FrameType};
+use qtonz_store::repo::{conversations, directory, messages, settings};
+use tracing::debug;
+
+/// Longest notification body (characters).
+const NOTIFICATION_BODY_CHARS: usize = 140;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PresenceState {
+    pub manual: Presence,
+    pub idle: bool,
+}
+
+impl PresenceState {
+    pub fn effective(&self) -> Presence {
+        match (self.manual, self.idle) {
+            (Presence::Online, true) => Presence::Away,
+            (p, _) => p,
+        }
+    }
+}
+
+pub fn presence_name(p: Presence) -> &'static str {
+    match p {
+        Presence::Online => "online",
+        Presence::Away => "away",
+        Presence::Busy => "busy",
+        Presence::DoNotDisturb => "dnd",
+    }
+}
+
+pub fn presence_from_name(s: &str) -> Option<Presence> {
+    Some(match s {
+        "online" => Presence::Online,
+        "away" => Presence::Away,
+        "busy" => Presence::Busy,
+        "dnd" => Presence::DoNotDisturb,
+        _ => return None,
+    })
+}
+
+impl AppCore {
+    /* ------------------------------------------------------- local flags */
+
+    pub async fn star_message(&self, message_id: &str, starred: bool) -> anyhow::Result<()> {
+        let id = EventId::parse(message_id).map_err(|_| anyhow!("invalid message id"))?;
+        let conv = self
+            .store
+            .run(move |c| {
+                if !messages::set_starred(c, &id, starred)? {
+                    return Ok(None);
+                }
+                Ok(messages::get(c, &id)?.map(|m| m.conversation_id))
+            })
+            .await?
+            .ok_or_else(|| anyhow!("message not found"))?;
+        self.bus.emit(CoreEvent::MessagesChanged {
+            conversation_id: conv.to_string(),
+            new_messages: 0,
+        });
+        Ok(())
+    }
+
+    pub async fn starred_messages(&self) -> Vec<MessageRow> {
+        self.store
+            .run(|c| messages::starred(c, 500))
+            .await
+            .unwrap_or_default()
+    }
+
+    pub async fn set_conversation_muted(
+        &self,
+        conversation_id: &str,
+        muted: bool,
+    ) -> anyhow::Result<()> {
+        let conv = ConversationId::parse(conversation_id)
+            .map_err(|_| anyhow!("invalid conversation id"))?;
+        self.store
+            .run(move |c| conversations::set_muted(c, &conv, muted))
+            .await?;
+        self.bus.emit(CoreEvent::MessagesChanged {
+            conversation_id: conv.to_string(),
+            new_messages: 0,
+        });
+        Ok(())
+    }
+
+    pub async fn set_conversation_pinned(
+        &self,
+        conversation_id: &str,
+        pinned: bool,
+    ) -> anyhow::Result<()> {
+        let conv = ConversationId::parse(conversation_id)
+            .map_err(|_| anyhow!("invalid conversation id"))?;
+        self.store
+            .run(move |c| conversations::set_pinned(c, &conv, pinned))
+            .await?;
+        self.bus.emit(CoreEvent::MessagesChanged {
+            conversation_id: conv.to_string(),
+            new_messages: 0,
+        });
+        Ok(())
+    }
+
+    /// Full-text search in the messages stored on this device.
+    pub async fn search_messages(
+        &self,
+        query: &str,
+        conversation_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<SearchHit>> {
+        let conv = conversation_id
+            .map(|c| ConversationId::parse(c).map_err(|_| anyhow!("invalid conversation id")))
+            .transpose()?;
+        let q = query.to_string();
+        let limit = limit.clamp(1, 200);
+        Ok(self
+            .store
+            .run(move |c| messages::search(c, &q, conv.as_ref(), limit))
+            .await?)
+    }
+
+    /* ------------------------------------------------------------ typing */
+
+    /// Tell the other members' connected devices that we started or stopped typing.
+    pub async fn set_typing(&self, conversation_id: &str, typing: bool) -> anyhow::Result<()> {
+        let conv = ConversationId::parse(conversation_id)
+            .map_err(|_| anyhow!("invalid conversation id"))?;
+        let me = self
+            .employee_id()
+            .ok_or_else(|| anyhow!("this device is not enrolled"))?;
+        let members = self
+            .store
+            .run(move |c| conversations::members(c, &conv))
+            .await?;
+        if !members.iter().any(|m| m == me.as_str()) {
+            return Ok(());
+        }
+        let msg = if typing {
+            Ephemeral::TypingStart {
+                conversation_id: conv,
+            }
+        } else {
+            Ephemeral::TypingStop {
+                conversation_id: conv,
+            }
+        };
+        let frame = Frame::new(FrameType::Ephemeral, &msg)?;
+        for c in self.peers.connected().await {
+            let emp = c.info.employee_id.as_str();
+            if emp != me.as_str() && members.iter().any(|m| m == emp) {
+                self.peers.send(&c.device_id(), frame.clone()).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn on_ephemeral(&self, from: DeviceId, msg: Ephemeral) {
+        match msg {
+            Ephemeral::TypingStart { conversation_id }
+            | Ephemeral::TypingStop { conversation_id } => {
+                let typing = matches!(msg, Ephemeral::TypingStart { .. });
+                let Some(entry) = self.trust.get(&from) else {
+                    return;
+                };
+                let emp = entry.employee_id.to_string();
+                // Only members of the conversation may signal in it.
+                let check = emp.clone();
+                let ok = self
+                    .store
+                    .run(move |c| conversations::is_member(c, &conversation_id, &check))
+                    .await
+                    .unwrap_or(false);
+                if !ok {
+                    debug!(from = %from.short(), "typing signal for a conversation the sender is not in");
+                    return;
+                }
+                self.bus.emit(CoreEvent::Typing {
+                    conversation_id: conversation_id.to_string(),
+                    employee_id: emp,
+                    typing,
+                });
+            }
+            Ephemeral::Presence { presence } => {
+                self.peer_presence.lock().unwrap().insert(from, presence);
+                self.bus
+                    .emit(CoreEvent::PeersChanged(self.connected_peers().await));
+            }
+        }
+    }
+
+    /* ---------------------------------------------------------- presence */
+
+    pub fn own_presence(&self) -> OwnPresence {
+        let s = *self.presence.lock().unwrap();
+        OwnPresence {
+            manual: presence_name(s.manual).into(),
+            effective: presence_name(s.effective()).into(),
+            idle: s.idle,
+        }
+    }
+
+    /// Restore the presence the user chose last time (called at start-up).
+    pub(crate) async fn load_presence(&self) {
+        let saved: Option<String> = self
+            .store
+            .run(|c| settings::get::<String>(c, "presence_manual"))
+            .await
+            .unwrap_or(None);
+        if let Some(p) = saved.as_deref().and_then(presence_from_name) {
+            self.presence.lock().unwrap().manual = p;
+            self.peers.set_presence(p);
+        }
+    }
+
+    /// The user picked a presence. It is remembered across restarts.
+    pub async fn set_presence(&self, name: &str) -> anyhow::Result<OwnPresence> {
+        let p = presence_from_name(name).ok_or_else(|| anyhow!("unknown presence: {name}"))?;
+        self.presence.lock().unwrap().manual = p;
+        let now = qtonz_store::now_ms();
+        let value = presence_name(p).to_string();
+        self.store
+            .run(move |c| settings::set(c, "presence_manual", &value, "local", now))
+            .await?;
+        self.publish_presence().await;
+        Ok(self.own_presence())
+    }
+
+    /// The desktop shell reports whether the user has been inactive.
+    pub async fn set_idle(&self, idle: bool) {
+        let changed = {
+            let mut s = self.presence.lock().unwrap();
+            let before = s.effective();
+            s.idle = idle;
+            before != s.effective()
+        };
+        if changed {
+            self.publish_presence().await;
+        }
+    }
+
+    async fn publish_presence(&self) {
+        let effective = self.presence.lock().unwrap().effective();
+        // Heartbeats carry it from now on; the frame makes the change visible at once.
+        self.peers.set_presence(effective);
+        if let Ok(f) = Frame::new(
+            FrameType::Ephemeral,
+            &Ephemeral::Presence {
+                presence: effective,
+            },
+        ) {
+            self.peers.broadcast(f).await;
+        }
+        self.bus
+            .emit(CoreEvent::PresenceChanged(self.own_presence()));
+    }
+
+    /* ----------------------------------------------------- notifications */
+
+    /// What to show for new messages in a conversation, or `None` when nothing
+    /// should be shown: notifications switched off, Do Not Disturb, a muted
+    /// conversation, or the newest message being our own.
+    pub async fn notification_for(&self, conversation_id: &str) -> Option<NotificationContent> {
+        if !self.config.read().await.ui.notifications_enabled {
+            return None;
+        }
+        if self.presence.lock().unwrap().manual == Presence::DoNotDisturb {
+            return None;
+        }
+        let conv = ConversationId::parse(conversation_id).ok()?;
+        let me = self.employee_id()?.to_string();
+        let (muted, last, users) = self
+            .store
+            .run(move |c| {
+                Ok((
+                    conversations::is_muted(c, &conv)?,
+                    messages::list(c, &conv, None, 1)?.pop(),
+                    directory::list_users(c)?,
+                ))
+            })
+            .await
+            .ok()?;
+        let last = last?;
+        if muted || last.sender_employee == me {
+            return None;
+        }
+        let text = last.text?;
+        let title = users
+            .iter()
+            .find(|u| u.employee_id == last.sender_employee)
+            .map(|u| u.display_name.clone())
+            .unwrap_or(last.sender_employee);
+        let mut body: String = text.chars().take(NOTIFICATION_BODY_CHARS).collect();
+        if text.chars().count() > NOTIFICATION_BODY_CHARS {
+            body.push('…');
+        }
+        Some(NotificationContent {
+            conversation_id: conversation_id.to_string(),
+            title,
+            body,
+        })
+    }
+}

@@ -1,0 +1,33 @@
+//! # qtonz-core
+//!
+//! Composition root shared by the Tauri desktop shell and the headless CLI. Owns the
+//! configuration, OS paths, the event bus that feeds the UI, and the long-running
+//! services: interface watcher, UDP discovery, the TLS peer manager, enrollment and
+//! policy distribution.
+
+pub mod admin;
+pub mod api;
+pub mod app;
+pub mod bus;
+pub mod chat;
+pub mod config;
+pub mod enrollment;
+pub mod logging;
+pub mod messaging;
+pub mod paths;
+pub mod platform;
+pub mod policy;
+pub mod trust;
+
+pub use app::AppCore;
+pub use bus::{CoreEvent, EventBus};
+pub use config::{AppConfig, Theme, UiConfig};
+pub use paths::AppPaths;
+
+/// Application version (from the workspace manifest).
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    qtonz_net::now_ms()
+}

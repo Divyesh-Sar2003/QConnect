@@ -1,0 +1,26 @@
+# Rust
+/target
+**/target
+# Node
+node_modules
+dist
+dist-ssr
+*.local
+# Tauri
+src-tauri/gen
+src-tauri/target
+# Logs / local data
+*.log
+/tmp
+/.qtonz-dev
+# OS
+.DS_Store
+Thumbs.db
+# IDE
+.vscode/*
+!.vscode/extensions.json
+.idea
+
+# ts-rs generated bindings (regenerate with npm run gen-types)
+**/bindings/
+src/lib/bindings/

@@ -1,0 +1,542 @@
+//! `messages`, `reactions`, `read_markers`, `message_receipts` — materialized from the
+//! event log by `qtonz-sync::apply`.
+
+use crate::error::StoreError;
+use qtonz_proto::{ConversationId, DeviceId, EventId};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+pub struct NewMessage<'a> {
+    pub message_id: &'a EventId,
+    pub conversation_id: &'a ConversationId,
+    pub sender_employee: &'a str,
+    pub sender_device: &'a DeviceId,
+    pub lamport: u64,
+    pub created_ms: u64,
+    pub text: &'a str,
+    pub mentions_json: &'a str,
+    pub reply_to: Option<&'a EventId>,
+    pub has_attachments: bool,
+    pub send_state: &'a str,
+    pub received_ms: i64,
+}
+
+/// Insert the message row; also makes it the conversation's last message if it sorts
+/// after the current one. Returns false if it already existed.
+pub fn insert(conn: &Connection, m: &NewMessage<'_>) -> Result<bool, StoreError> {
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_employee, sender_device, lamport, created_ms, text, text_original,
+                                         mentions, reply_to, has_attachments, send_state, received_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            m.message_id,
+            m.conversation_id,
+            m.sender_employee,
+            m.sender_device,
+            m.lamport as i64,
+            m.created_ms as i64,
+            m.text,
+            m.mentions_json,
+            m.reply_to,
+            m.has_attachments as i64,
+            m.send_state,
+            m.received_ms
+        ],
+    )?;
+    if n > 0 {
+        refresh_last_message(conn, m.conversation_id)?;
+    }
+    Ok(n > 0)
+}
+
+pub fn refresh_last_message(conn: &Connection, conv: &ConversationId) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE conversations SET
+           last_message_id = (SELECT message_id FROM messages WHERE conversation_id = ?1 ORDER BY lamport DESC, created_ms DESC, message_id DESC LIMIT 1),
+           last_message_ms = (SELECT created_ms FROM messages WHERE conversation_id = ?1 ORDER BY lamport DESC, created_ms DESC, message_id DESC LIMIT 1)
+         WHERE conversation_id = ?1",
+        params![conv],
+    )?;
+    Ok(())
+}
+
+/// What the apply rules need to know about an existing message.
+pub struct MessageMeta {
+    pub conversation_id: ConversationId,
+    pub sender_employee: String,
+    pub text: Option<String>,
+    pub edited_lamport: Option<u64>,
+    pub edited_ms: Option<u64>,
+    pub deleted: bool,
+}
+
+pub fn meta(conn: &Connection, id: &EventId) -> Result<Option<MessageMeta>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT conversation_id, sender_employee, text, edited_lamport, edited_ms, deleted_ms FROM messages WHERE message_id = ?1",
+            params![id],
+            |r| {
+                Ok(MessageMeta {
+                    conversation_id: r.get(0)?,
+                    sender_employee: r.get(1)?,
+                    text: r.get(2)?,
+                    edited_lamport: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                    edited_ms: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                    deleted: r.get::<_, Option<i64>>(5)?.is_some(),
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub fn apply_edit(
+    conn: &Connection,
+    id: &EventId,
+    text: &str,
+    mentions_json: &str,
+    lamport: u64,
+    edited_ms: u64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE messages SET text = ?2, mentions = ?3, edited_lamport = ?4, edited_ms = ?5 WHERE message_id = ?1 AND deleted_ms IS NULL",
+        params![id, text, mentions_json, lamport as i64, edited_ms as i64],
+    )?;
+    Ok(())
+}
+
+pub fn apply_delete(
+    conn: &Connection,
+    id: &EventId,
+    by: &str,
+    deleted_ms: u64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE messages SET text = NULL, text_original = NULL, deleted_ms = ?3, deleted_by = ?2 WHERE message_id = ?1 AND deleted_ms IS NULL",
+        params![id, by, deleted_ms as i64],
+    )?;
+    Ok(())
+}
+
+/// Last-writer-wins per (message, employee, emoji); `removed` rows are tombstones.
+/// Returns true if this event decided the state.
+pub fn apply_reaction(
+    conn: &Connection,
+    id: &EventId,
+    employee: &str,
+    emoji: &str,
+    removed: bool,
+    lamport: u64,
+    created_ms: u64,
+) -> Result<bool, StoreError> {
+    let cur: Option<(i64, i64, i64)> = conn
+        .query_row(
+            "SELECT lamport, created_ms, removed FROM reactions WHERE message_id = ?1 AND employee_id = ?2 AND emoji = ?3",
+            params![id, employee, emoji],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let new = (lamport as i64, created_ms as i64, removed as i64);
+    if let Some(c) = cur {
+        // Ties (same lamport and time) resolve towards "removed" on every device.
+        if new <= c {
+            return Ok(false);
+        }
+    }
+    conn.execute(
+        "INSERT INTO reactions (message_id, employee_id, emoji, lamport, created_ms, removed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(message_id, employee_id, emoji) DO UPDATE SET lamport = excluded.lamport, created_ms = excluded.created_ms, removed = excluded.removed",
+        params![id, employee, emoji, new.0, new.1, new.2],
+    )?;
+    Ok(true)
+}
+
+pub fn apply_read_marker(
+    conn: &Connection,
+    conv: &ConversationId,
+    employee: &str,
+    up_to: u64,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO read_markers (conversation_id, employee_id, up_to_lamport, updated_ms) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(conversation_id, employee_id) DO UPDATE SET up_to_lamport = MAX(read_markers.up_to_lamport, excluded.up_to_lamport), updated_ms = excluded.updated_ms",
+        params![conv, employee, up_to as i64, now_ms],
+    )?;
+    Ok(())
+}
+
+pub fn read_marker(
+    conn: &Connection,
+    conv: &ConversationId,
+    employee: &str,
+) -> Result<u64, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT up_to_lamport FROM read_markers WHERE conversation_id = ?1 AND employee_id = ?2",
+            params![conv, employee],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0) as u64)
+}
+
+/// Recompute the denormalized unread counter for `me`.
+pub fn recompute_unread(
+    conn: &Connection,
+    conv: &ConversationId,
+    me: &str,
+) -> Result<u32, StoreError> {
+    let marker = read_marker(conn, conv, me)?;
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND deleted_ms IS NULL AND sender_employee != ?2 AND lamport > ?3",
+        params![conv, me, marker as i64],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "UPDATE conversations SET unread_count = ?2 WHERE conversation_id = ?1",
+        params![conv, n],
+    )?;
+    Ok(n as u32)
+}
+
+pub fn record_receipt(
+    conn: &Connection,
+    id: &EventId,
+    device: &DeviceId,
+    employee: &str,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO message_receipts (message_id, device_id, employee_id, delivered_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![id, device, employee, now_ms],
+    )?;
+    Ok(())
+}
+
+pub fn set_send_state(conn: &Connection, id: &EventId, state: &str) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE messages SET send_state = ?2 WHERE message_id = ?1",
+        params![id, state],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReactionRow {
+    pub employee_id: String,
+    pub emoji: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MessageRow {
+    #[ts(type = "string")]
+    pub message_id: EventId,
+    #[ts(type = "string")]
+    pub conversation_id: ConversationId,
+    pub sender_employee: String,
+    #[ts(type = "string")]
+    pub sender_device: DeviceId,
+    #[ts(type = "number")]
+    pub lamport: u64,
+    #[ts(type = "number")]
+    pub created_ms: u64,
+    pub text: Option<String>,
+    #[ts(type = "string | null")]
+    pub reply_to: Option<EventId>,
+    #[ts(type = "number | null")]
+    pub edited_ms: Option<u64>,
+    #[ts(type = "number | null")]
+    pub deleted_ms: Option<u64>,
+    pub is_starred: bool,
+    /// stored | pending | delivered_some | delivered_all
+    pub send_state: String,
+    pub delivered_devices: u32,
+    pub reactions: Vec<ReactionRow>,
+    /// Sender and text of the message this one replies to (text is `None` if that
+    /// message was deleted or has not arrived yet).
+    pub reply_sender: Option<String>,
+    pub reply_text: Option<String>,
+}
+
+const ROW_COLUMNS: &str = "m.message_id, m.conversation_id, m.sender_employee, m.sender_device, m.lamport, m.created_ms, m.text, m.reply_to,
+        m.edited_ms, m.deleted_ms, m.is_starred, m.send_state,
+        (SELECT COUNT(*) FROM message_receipts r WHERE r.message_id = m.message_id),
+        (SELECT p.sender_employee FROM messages p WHERE p.message_id = m.reply_to),
+        (SELECT p.text FROM messages p WHERE p.message_id = m.reply_to)";
+
+fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok(MessageRow {
+        message_id: r.get(0)?,
+        conversation_id: r.get(1)?,
+        sender_employee: r.get(2)?,
+        sender_device: r.get(3)?,
+        lamport: r.get::<_, i64>(4)? as u64,
+        created_ms: r.get::<_, i64>(5)? as u64,
+        text: r.get(6)?,
+        reply_to: r.get(7)?,
+        edited_ms: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        deleted_ms: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+        is_starred: r.get::<_, i64>(10)? != 0,
+        send_state: r.get(11)?,
+        delivered_devices: r.get::<_, i64>(12)? as u32,
+        reactions: vec![],
+        reply_sender: r.get(13)?,
+        reply_text: r.get(14)?,
+    })
+}
+
+fn load_reactions(conn: &Connection, rows: &mut [MessageRow]) -> Result<(), StoreError> {
+    let mut st = conn.prepare_cached(
+        "SELECT employee_id, emoji FROM reactions WHERE message_id = ?1 AND removed = 0 ORDER BY created_ms, employee_id",
+    )?;
+    for m in rows.iter_mut() {
+        m.reactions = st
+            .query_map(params![m.message_id], |r| {
+                Ok(ReactionRow {
+                    employee_id: r.get(0)?,
+                    emoji: r.get(1)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(())
+}
+
+/// Messages of a conversation in display order; `before_lamport` pages backwards.
+pub fn list(
+    conn: &Connection,
+    conv: &ConversationId,
+    before_lamport: Option<u64>,
+    limit: u32,
+) -> Result<Vec<MessageRow>, StoreError> {
+    let sql = format!(
+        "SELECT {ROW_COLUMNS} FROM messages m
+         WHERE m.conversation_id = ?1 AND (?2 IS NULL OR m.lamport < ?2)
+         ORDER BY m.lamport DESC, m.created_ms DESC, m.message_id DESC LIMIT ?3"
+    );
+    let mut st = conn.prepare_cached(&sql)?;
+    let mut rows: Vec<MessageRow> = st
+        .query_map(
+            params![conv, before_lamport.map(|v| v as i64), limit],
+            map_row,
+        )?
+        .collect::<Result<_, _>>()?;
+    rows.reverse();
+    load_reactions(conn, &mut rows)?;
+    Ok(rows)
+}
+
+pub fn get(conn: &Connection, id: &EventId) -> Result<Option<MessageRow>, StoreError> {
+    let sql = format!("SELECT {ROW_COLUMNS} FROM messages m WHERE m.message_id = ?1");
+    let row = conn.query_row(&sql, params![id], map_row).optional()?;
+    match row {
+        Some(m) => {
+            let mut v = [m];
+            load_reactions(conn, &mut v)?;
+            let [m] = v;
+            Ok(Some(m))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Star or unstar a message on this device only (never synchronized).
+pub fn set_starred(conn: &Connection, id: &EventId, starred: bool) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE messages SET is_starred = ?2 WHERE message_id = ?1 AND deleted_ms IS NULL",
+        params![id, starred as i64],
+    )? > 0)
+}
+
+/// Starred messages across all conversations, newest first.
+pub fn starred(conn: &Connection, limit: u32) -> Result<Vec<MessageRow>, StoreError> {
+    let sql = format!(
+        "SELECT {ROW_COLUMNS} FROM messages m
+         WHERE m.is_starred = 1 AND m.deleted_ms IS NULL ORDER BY m.created_ms DESC LIMIT ?1"
+    );
+    let mut st = conn.prepare_cached(&sql)?;
+    let mut rows: Vec<MessageRow> = st
+        .query_map(params![limit], map_row)?
+        .collect::<Result<_, _>>()?;
+    load_reactions(conn, &mut rows)?;
+    Ok(rows)
+}
+
+/// Highest read marker among the other members: everything up to this Lamport value
+/// has been read by at least one of them (in a DM: by the peer).
+pub fn read_by_others(
+    conn: &Connection,
+    conv: &ConversationId,
+    me: &str,
+) -> Result<u64, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT MAX(up_to_lamport) FROM read_markers WHERE conversation_id = ?1 AND employee_id != ?2",
+            params![conv, me],
+            |r| r.get::<_, Option<i64>>(0),
+        )?
+        .unwrap_or(0) as u64)
+}
+
+/// Marks the start / end of a matched word inside [`SearchHit::snippet`].
+pub const SNIPPET_OPEN: char = '\u{1}';
+pub const SNIPPET_CLOSE: char = '\u{2}';
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SearchHit {
+    pub message: MessageRow,
+    /// Excerpt with the matched words wrapped in U+0001 … U+0002.
+    pub snippet: String,
+}
+
+/// Turn free text into an FTS5 query: every word must match, the last one as a
+/// prefix. Each word is passed as a quoted string, so FTS operators typed by the user
+/// have no effect. Returns `None` when there is nothing searchable.
+pub fn fts_query(input: &str) -> Option<String> {
+    let words: Vec<String> = input
+        .split_whitespace()
+        .map(|w| w.replace('"', ""))
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .take(12)
+        .map(|w| format!("\"{w}\""))
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let mut q = words.join(" ");
+    q.push('*');
+    Some(q)
+}
+
+/// Full-text search over message text, newest first. `conv` restricts the search to
+/// one conversation. Deleted messages have no text and never match.
+pub fn search(
+    conn: &Connection,
+    query: &str,
+    conv: Option<&ConversationId>,
+    limit: u32,
+) -> Result<Vec<SearchHit>, StoreError> {
+    let Some(q) = fts_query(query) else {
+        return Ok(vec![]);
+    };
+    let sql = format!(
+        "SELECT {ROW_COLUMNS}, snippet(messages_fts, 0, char(1), char(2), char(8230), 14)
+         FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+         WHERE messages_fts MATCH ?1 AND m.deleted_ms IS NULL AND (?2 IS NULL OR m.conversation_id = ?2)
+         ORDER BY m.created_ms DESC LIMIT ?3"
+    );
+    let mut st = conn.prepare_cached(&sql)?;
+    let pairs: Vec<(MessageRow, String)> = st
+        .query_map(params![q, conv, limit], |r| Ok((map_row(r)?, r.get(15)?)))?
+        .collect::<Result<_, _>>()?;
+    let (mut rows, snippets): (Vec<MessageRow>, Vec<String>) = pairs.into_iter().unzip();
+    load_reactions(conn, &mut rows)?;
+    Ok(rows
+        .into_iter()
+        .zip(snippets)
+        .map(|(message, snippet)| SearchHit { message, snippet })
+        .collect())
+}
+
+#[cfg(test)]
+mod phase7_tests {
+    use super::*;
+    use crate::repo::conversations;
+    use crate::Store;
+    use qtonz_proto::EmployeeId;
+
+    fn seed(c: &Connection) -> (ConversationId, Vec<EventId>) {
+        let conv = ConversationId::for_dm(&EmployeeId::new("A"), &EmployeeId::new("B"));
+        conversations::ensure_dm(c, &conv, "A", "B", 1).unwrap();
+        let dev = DeviceId::digest(b"d");
+        let texts = [
+            "Quarterly budget review at noon",
+            "lunch?",
+            "Budget numbers attached",
+            "नमस्ते टीम",
+        ];
+        let mut ids: Vec<EventId> = vec![];
+        for (i, t) in texts.iter().enumerate() {
+            let id = EventId::new();
+            insert(
+                c,
+                &NewMessage {
+                    message_id: &id,
+                    conversation_id: &conv,
+                    sender_employee: if i % 2 == 0 { "A" } else { "B" },
+                    sender_device: &dev,
+                    lamport: i as u64 + 1,
+                    created_ms: 1000 + i as u64,
+                    text: t,
+                    mentions_json: "[]",
+                    reply_to: ids.first(),
+                    has_attachments: false,
+                    send_state: "stored",
+                    received_ms: 1,
+                },
+            )
+            .unwrap();
+            ids.push(id);
+        }
+        (conv, ids)
+    }
+
+    #[test]
+    fn search_star_reply_preview_and_read_state() {
+        let s = Store::open_in_memory().unwrap();
+        s.with_conn(|c| {
+            let (conv, ids) = seed(c);
+            // Search: every word, the last one as a prefix, case-insensitive, newest first.
+            let hits = search(c, "budg", None, 10)?;
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].message.message_id, ids[2]);
+            assert!(hits[0].snippet.contains(SNIPPET_OPEN));
+            assert_eq!(search(c, "budget review", Some(&conv), 10)?.len(), 1);
+            assert_eq!(search(c, "नमस्ते", None, 10)?.len(), 1);
+            assert!(search(c, "\"*) OR (", None, 10)?.is_empty());
+            assert!(search(c, "   ", None, 10)?.is_empty());
+            // Edited text is searchable, the old text and deleted messages are not.
+            apply_edit(c, &ids[1], "dinner instead", "[]", 9, 9)?;
+            assert_eq!(search(c, "dinner", None, 10)?.len(), 1);
+            assert!(search(c, "lunch", None, 10)?.is_empty());
+            apply_delete(c, &ids[2], "A", 10)?;
+            assert_eq!(search(c, "budget", None, 10)?.len(), 1);
+
+            // The reply preview comes with the row.
+            let rows = list(c, &conv, None, 10)?;
+            assert_eq!(rows[1].reply_sender.as_deref(), Some("A"));
+            assert_eq!(
+                rows[1].reply_text.as_deref(),
+                Some("Quarterly budget review at noon")
+            );
+            assert_eq!(rows[0].reply_sender, None);
+
+            // Stars are local and skip deleted messages.
+            assert!(set_starred(c, &ids[0], true)?);
+            assert!(!set_starred(c, &ids[2], true)?);
+            assert_eq!(starred(c, 10)?.len(), 1);
+            assert!(get(c, &ids[0])?.unwrap().is_starred);
+            set_starred(c, &ids[0], false)?;
+            assert!(starred(c, 10)?.is_empty());
+
+            // Read state of the other side.
+            assert_eq!(read_by_others(c, &conv, "A")?, 0);
+            apply_read_marker(c, &conv, "B", 3, 1)?;
+            apply_read_marker(c, &conv, "A", 4, 1)?;
+            assert_eq!(read_by_others(c, &conv, "A")?, 3);
+
+            // Mute and pin.
+            conversations::set_muted(c, &conv, true)?;
+            conversations::set_pinned(c, &conv, true)?;
+            let row = &conversations::list(c)?[0];
+            assert!(row.is_muted && row.is_pinned);
+            assert!(conversations::is_muted(c, &conv)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+}

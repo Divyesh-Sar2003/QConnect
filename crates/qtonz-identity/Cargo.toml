@@ -1,0 +1,32 @@
+[package]
+name = "qtonz-identity"
+description = "Device/organization identities, TLS certs, authorization documents, key-at-rest."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+qtonz-proto = { path = "../qtonz-proto" }
+ed25519-dalek = { workspace = true, features = ["pkcs8"] }
+rand_core = { workspace = true }
+rand = { workspace = true }
+zeroize = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_bytes = "0.11"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+ts-rs = { workspace = true }
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+hkdf = "0.12"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }
+rustls-pki-types = "1"
+x509-parser = "0.17"
+
+[dev-dependencies]
+tempfile = "3"
