@@ -10,6 +10,7 @@ import type {
   OwnPresence,
   PresenceName,
   PresenceShown,
+  TransferView,
 } from "../lib/types";
 
 /** Messages fetched per page. */
@@ -34,6 +35,9 @@ interface ChatState {
   /** Group details and change notices for the groups that have been opened. */
   groups: Record<string, GroupInfo>;
   notices: Record<string, GroupNotice[]>;
+  /** Downloads in progress on this device. */
+  transfers: TransferView[];
+  onTransfers: (t: TransferView[]) => void;
 
   refreshGroup: (conversationId: string) => Promise<void>;
   createGroup: (req: CreateGroupRequest) => Promise<boolean>;
@@ -67,6 +71,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   error: null,
   groups: {},
   notices: {},
+  transfers: [],
+  onTransfers: (transfers) => set({ transfers }),
 
   refreshGroup: async (conversationId) => {
     try {
@@ -94,8 +100,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   load: async () => {
     try {
-      const [conversations, presence] = await Promise.all([api.conversations.list(), api.presence.get()]);
-      set({ conversations, presence, loaded: true });
+      const [conversations, presence, transfers] = await Promise.all([
+        api.conversations.list(),
+        api.presence.get(),
+        api.files.transfers(),
+      ]);
+      set({ conversations, presence, transfers, loaded: true });
     } catch (e) {
       set({ error: errorMessage(e), loaded: true });
     }

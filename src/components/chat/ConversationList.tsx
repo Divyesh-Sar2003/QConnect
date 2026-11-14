@@ -385,7 +385,8 @@ function ConversationItem({
     ? "typing…"
     : c.last_sender
       ? `${c.last_sender === me ? "You: " : lastSenderName ? `${lastSenderName.split(" ")[0]}: ` : ""}${
-          c.last_text ?? "This message was deleted"
+          // A message without text that is not deleted is a file.
+          c.last_text == null ? "This message was deleted" : c.last_text === "" ? "📎 File" : c.last_text
         }`
       : c.kind === "group" && !c.i_am_member
         ? "You are no longer a member"

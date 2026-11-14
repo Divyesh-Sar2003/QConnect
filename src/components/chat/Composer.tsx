@@ -2,6 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { CornerUpLeft, Paperclip, Pencil, SendHorizontal, Smile, X } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
 import type { GroupMemberView, MessageRow } from "../../lib/types";
+import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { Avatar } from "./Avatar";
 import { useChatStore } from "../../stores/chat";
 import { EmojiPicker } from "./EmojiPicker";
@@ -44,6 +46,10 @@ export function Composer({
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [picker, setPicker] = useState(false);
+  /** Paths of files waiting to be sent with the next Enter. */
+  const [files, setFiles] = useState<string[]>([]);
+  /** Files are being dragged over the window. */
+  const [dragging, setDragging] = useState(false);
   const [caret, setCaret] = useState(0);
   const [choice, setChoice] = useState(0);
   const [dismissed, setDismissed] = useState(false);
@@ -88,6 +94,7 @@ export function Composer({
   // Switching conversation or leaving the screen ends the signal and resets the draft.
   useEffect(() => {
     setText("");
+    setFiles([]);
     return stopTyping;
   }, [conversationId, stopTyping]);
 
@@ -126,12 +133,55 @@ export function Composer({
     idleTimer.current = window.setTimeout(stopTyping, TYPING_IDLE_MS);
   };
 
+  const addFiles = useCallback((paths: string[]) => {
+    setFiles((cur) => [...cur, ...paths.filter((p) => !cur.includes(p))]);
+    area.current?.focus();
+  }, []);
+
+  // Files dropped on the window are attached to the open conversation.
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let gone = false;
+    void getCurrentWebview()
+      .onDragDropEvent((e) => {
+        if (e.payload.type === "enter" || e.payload.type === "over") setDragging(true);
+        else setDragging(false);
+        if (e.payload.type === "drop" && e.payload.paths.length) addFiles(e.payload.paths);
+      })
+      .then((f) => {
+        if (gone) f();
+        else off = f;
+      })
+      .catch(() => undefined);
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, [addFiles]);
+
+  const pickFiles = async () => {
+    try {
+      const picked = await open({ multiple: true, title: "Send files" });
+      if (picked) addFiles(Array.isArray(picked) ? picked : [picked]);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+
   const submit = async () => {
     const value = text.trim();
-    if (!value || busy) return;
+    if ((!value && !files.length) || busy) return;
     setBusy(true);
     try {
-      if (editing) {
+      if (files.length && !editing) {
+        // The text goes with the first file as its caption.
+        for (const [i, path] of files.entries()) {
+          await api.files.send(conversationId, path, i === 0 ? value : "");
+          setFiles((cur) => cur.filter((p) => p !== path));
+        }
+        onClearReply();
+        onSent();
+      } else if (editing) {
         if (value !== (editing.text ?? "")) await api.messages.edit(conversationId, editing.message_id, value);
         onClearEdit();
       } else {
@@ -167,6 +217,20 @@ export function Composer({
 
   return (
     <div className="px-4 pb-4 pt-2">
+      {dragging && !editing && (
+        // Covers the conversation (the nearest positioned ancestor) while files hover.
+        <div className="absolute inset-0 z-30 p-4 pointer-events-none">
+          <div className="h-full w-full rounded-2xl border-2 border-dashed border-brand-400 bg-brand-500/10 backdrop-blur-sm grid place-items-center">
+            <div className="text-center">
+              <Paperclip size={34} className="mx-auto text-brand-500" />
+              <div className="mt-2 text-[15px] font-semibold">Drop files to attach them</div>
+              <div className="mt-1 text-[12.5px] text-muted">
+                Any size. They are sent when you press Enter; you can add a caption first.
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       {(replyTo || editing) && (
         <div className="mb-2 flex items-center gap-2 rounded-xl glass-2 px-3 py-2 text-[12.5px]">
           {editing ? <Pencil size={14} className="text-brand-500" /> : <CornerUpLeft size={14} className="text-brand-500" />}
@@ -191,12 +255,35 @@ export function Composer({
           </button>
         </div>
       )}
+      {files.length > 0 && !editing && (
+        <div className="mb-2 flex flex-wrap gap-1.5">
+          {files.map((p) => (
+            <span
+              key={p}
+              title={p}
+              className="max-w-[260px] flex items-center gap-1.5 rounded-lg glass-2 pl-2.5 pr-1 py-1 text-[12.5px]"
+            >
+              <Paperclip size={13} className="text-brand-500 shrink-0" />
+              <span className="truncate">{p.split(/[\\/]/).pop()}</span>
+              <button
+                type="button"
+                title="Remove"
+                onClick={() => setFiles((cur) => cur.filter((x) => x !== p))}
+                className="h-5 w-5 rounded grid place-items-center text-muted hover:bg-[var(--surface-2)]"
+              >
+                <X size={12} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
       <div className="relative flex items-end gap-1.5 rounded-2xl bg-surface border border-[var(--border-strong)] px-2 py-1.5 focus-within:border-brand-400">
         <button
           type="button"
-          disabled
-          title="File sharing arrives in Phase 9"
-          className="h-9 w-9 rounded-xl grid place-items-center text-faint opacity-60 cursor-not-allowed"
+          disabled={!!editing}
+          title="Attach files (or drop them on the window)"
+          onClick={() => void pickFiles()}
+          className="h-9 w-9 rounded-xl grid place-items-center text-muted hover:text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-40"
         >
           <Paperclip size={18} />
         </button>
@@ -204,7 +291,7 @@ export function Composer({
           ref={area}
           rows={1}
           value={text}
-          placeholder="Write a message"
+          placeholder={files.length ? "Add a caption (optional)" : "Write a message"}
           onChange={(e) => {
             setText(e.target.value);
             setCaret(e.target.selectionStart ?? e.target.value.length);
@@ -258,7 +345,7 @@ export function Composer({
         <button
           type="button"
           title={editing ? "Save (Enter)" : "Send (Enter)"}
-          disabled={!text.trim() || busy || over}
+          disabled={(!text.trim() && !files.length) || busy || over}
           onClick={() => void submit()}
           className="h-9 w-9 rounded-xl grid place-items-center bg-brand-500 text-white disabled:opacity-40 hover:bg-brand-600"
         >

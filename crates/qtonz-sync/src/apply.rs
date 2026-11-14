@@ -16,7 +16,7 @@ use qtonz_proto::events::{
     Event, EventKind, MessageCreated, MessageDeleted, MessageEdited, Reaction, ReadMarker,
 };
 use qtonz_proto::ConversationId;
-use qtonz_store::repo::{conversations, events as ev, groups, messages};
+use qtonz_store::repo::{attachments, conversations, events as ev, groups, messages};
 use rusqlite::Connection;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -127,6 +127,26 @@ pub fn apply_pending(
     Ok(stats)
 }
 
+/// Limits on what a message may say about its files. The bytes themselves are checked
+/// against the hash when they are fetched; this is about the metadata, which is
+/// stored and shown as soon as the message arrives.
+pub const MAX_ATTACHMENTS: usize = 10;
+pub const MAX_THUMB_BYTES: usize = 32 * 1024;
+pub const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
+
+fn attachments_ok(body: &MessageCreated) -> bool {
+    body.attachments.len() <= MAX_ATTACHMENTS
+        && body.attachments.iter().all(|a| {
+            let name = a.name.trim();
+            !name.is_empty()
+                && name.chars().count() <= MAX_ATTACHMENT_NAME_CHARS
+                && a.mime.len() <= 127
+                && a.thumb.len() <= MAX_THUMB_BYTES
+                // A preview is a JPEG or nothing: it is shown without a download.
+                && (a.thumb.is_empty() || a.thumb.starts_with(&[0xFF, 0xD8, 0xFF]))
+        })
+}
+
 fn mentions_json(mentions: &[qtonz_proto::EmployeeId]) -> String {
     serde_json::to_string(&mentions.iter().map(|m| m.as_str()).collect::<Vec<_>>())
         .unwrap_or_else(|_| "[]".into())
@@ -156,6 +176,9 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
             if ctx.group && !is_admin && !ctx.permissions.at(e.lamport).allow_member_post {
                 return Ok(Step::Rejected("only administrators may post in this group"));
             }
+            if !attachments_ok(&body) {
+                return Ok(Step::Rejected("invalid attachment"));
+            }
             messages::insert(
                 conn,
                 &messages::NewMessage {
@@ -173,6 +196,23 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
                     received_ms: now_ms,
                 },
             )?;
+            for a in &body.attachments {
+                attachments::insert(
+                    conn,
+                    &attachments::NewAttachment {
+                        attachment_id: &a.id,
+                        message_id: &e.id,
+                        conversation_id: &e.conversation_id,
+                        name: &a.name,
+                        safe_name: &qtonz_files::safe::sanitize_name(&a.name),
+                        size: a.size,
+                        mime: &a.mime,
+                        width: a.width,
+                        height: a.height,
+                        thumb: &a.thumb,
+                    },
+                )?;
+            }
             Ok(Step::Applied)
         }
         EventKind::MessageEdited => {

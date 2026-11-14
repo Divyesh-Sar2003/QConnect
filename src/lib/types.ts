@@ -519,7 +519,8 @@ export type CoreEvent =
   /** An empty `conversation_id` means "everything changed" (after a restore). */
   | { type: "messages_changed"; data: { conversation_id: string; new_messages: number } }
   | { type: "typing"; data: { conversation_id: string; employee_id: string; typing: boolean } }
-  | { type: "presence_changed"; data: OwnPresence };
+  | { type: "presence_changed"; data: OwnPresence }
+  | { type: "transfers_changed"; data: TransferView[] };
 
 /* ---- Phase 7: presence, search ---- */
 
@@ -651,6 +652,45 @@ export interface MessageRow {
   reply_text: string | null;
   /** Employee ids mentioned in the text. */
   mentions: string[];
+  /** Files sent with the message (empty once it is deleted). */
+  attachments: AttachmentRow[];
+}
+
+/* ---- Phase 9: files ---- */
+
+/** `remote`: only the description is here · `downloading` · `local`: on this computer, verified · `failed`. */
+export type AttachmentState = "remote" | "downloading" | "local" | "failed";
+
+export interface AttachmentRow {
+  /** SHA-256 of the file, hex. */
+  attachment_id: string;
+  message_id: string;
+  conversation_id: string;
+  /** The sender's name for the file. */
+  name: string;
+  size: number;
+  /** Declared by the sender. */
+  mime: string;
+  /** Determined from the content once the file is here. */
+  mime_sniffed: string | null;
+  width: number | null;
+  height: number | null;
+  /** Small JPEG preview as a data URL, for images. */
+  thumb: string | null;
+  state: AttachmentState;
+  local_path: string | null;
+}
+
+export interface TransferView {
+  attachment_id: string;
+  message_id: string;
+  conversation_id: string;
+  name: string;
+  total_bytes: number;
+  done_bytes: number;
+  state: "queued" | "active";
+  /** Measured rate; transfers are not throttled. */
+  bytes_per_sec: number;
 }
 
 export interface SyncStatus {

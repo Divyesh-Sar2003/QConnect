@@ -29,7 +29,29 @@ pub struct ConversationView {
     pub i_am_member: bool,
 }
 
+pub use qtonz_store::repo::attachments::AttachmentRow;
 pub use qtonz_store::repo::groups::GroupMember;
+
+/// A download in progress (or waiting for a free slot).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TransferView {
+    /// SHA-256 of the file, hex.
+    pub attachment_id: String,
+    pub message_id: String,
+    pub conversation_id: String,
+    pub name: String,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    #[ts(type = "number")]
+    pub done_bytes: u64,
+    /// `queued` | `active`
+    pub state: String,
+    /// Measured rate of the last half second. Transfers are not throttled: this is
+    /// what the network and the two disks allow.
+    #[ts(type = "number")]
+    pub bytes_per_sec: u64,
+}
 
 /// What members may do in a group (administrators may always do everything).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, Default)]

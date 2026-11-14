@@ -1,6 +1,6 @@
 [package]
 name = "qtonz-files"
-description = "Direct peer-to-peer file transfer with SHA-256 verification (Phase 9)."
+description = "Direct peer-to-peer file transfer: content-addressed storage, TLS transport on the file port, resume, SHA-256 verification, safe file names."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,4 +9,18 @@ publish.workspace = true
 
 [dependencies]
 qtonz-proto = { path = "../qtonz-proto" }
+qtonz-net = { path = "../qtonz-net" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures-util = "0.3"
+sha2 = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
+rand = { workspace = true }
+# File type from the first bytes of the content, never from the name or the sender.
+infer = "0.19"
+
+[dev-dependencies]
+qtonz-identity = { path = "../qtonz-identity" }
+tempfile = "3"
+tokio = { workspace = true }

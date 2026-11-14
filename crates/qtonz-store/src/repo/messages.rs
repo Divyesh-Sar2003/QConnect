@@ -264,14 +264,28 @@ pub struct MessageRow {
     pub reply_text: Option<String>,
     /// Employees mentioned in the text.
     pub mentions: Vec<String>,
+    /// Files sent with the message (empty once the message is deleted).
+    pub attachments: Vec<super::attachments::AttachmentRow>,
 }
 
+/// One attachment row's local state: (file, message, state, path, sniffed type, verified).
+type FileState = (
+    qtonz_proto::ContentHash,
+    EventId,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
+
 /// What a device knows about its own copy of the messages, beyond the event log:
-/// stars, delivery state and receipts. Kept across a rebuild of a conversation view.
+/// stars, delivery state, receipts and which files are on disk. Kept across a rebuild
+/// of a conversation view.
 #[derive(Debug, Default)]
 pub struct LocalState {
     rows: Vec<(EventId, i64, String, i64)>,
     receipts: Vec<(EventId, DeviceId, String, Option<i64>)>,
+    files: Vec<FileState>,
 }
 
 /// Remove everything materialized from a conversation's content events (messages,
@@ -295,6 +309,21 @@ pub fn wipe_view(conn: &Connection, conv: &ConversationId) -> Result<LocalState,
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?;
         local.receipts = rows.collect::<Result<_, _>>()?;
+        // Attachment rows go with their messages (ON DELETE CASCADE).
+        let mut st = conn.prepare(
+            "SELECT attachment_id, message_id, state, local_path, mime_sniffed, verified_ms FROM attachments WHERE conversation_id = ?1",
+        )?;
+        let rows = st.query_map(params![conv], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+        local.files = rows.collect::<Result<_, _>>()?;
     }
     conn.execute(
         "DELETE FROM reactions WHERE message_id IN (SELECT message_id FROM messages WHERE conversation_id = ?1)",
@@ -329,6 +358,13 @@ pub fn restore_local(conn: &Connection, local: &LocalState) -> Result<(), StoreE
     )?;
     for (id, device, employee, delivered) in &local.receipts {
         st.execute(params![id, device, employee, delivered])?;
+    }
+    let mut st = conn.prepare(
+        "UPDATE attachments SET state = ?3, local_path = ?4, mime_sniffed = ?5, verified_ms = ?6
+         WHERE attachment_id = ?1 AND message_id = ?2",
+    )?;
+    for (file, message, state, path, sniffed, verified) in &local.files {
+        st.execute(params![file, message, state, path, sniffed, verified])?;
     }
     Ok(())
 }
@@ -380,6 +416,7 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
             .get::<_, Option<String>>(15)?
             .and_then(|j| serde_json::from_str(&j).ok())
             .unwrap_or_default(),
+        attachments: vec![],
     })
 }
 
@@ -396,6 +433,9 @@ fn load_reactions(conn: &Connection, rows: &mut [MessageRow]) -> Result<(), Stor
                 })
             })?
             .collect::<Result<_, _>>()?;
+        if m.deleted_ms.is_none() {
+            m.attachments = super::attachments::for_message(conn, &m.message_id)?;
+        }
     }
     Ok(())
 }

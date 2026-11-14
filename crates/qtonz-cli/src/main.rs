@@ -164,6 +164,26 @@ enum Cmd {
         #[command(subcommand)]
         cmd: GroupCmd,
     },
+    /// Send a file to an employee (QT-0002) or into a conversation (its id). The file
+    /// is fetched from this device, so stay running until the recipients have it.
+    SendFile {
+        to: String,
+        path: PathBuf,
+        #[arg(long, default_value = "")]
+        caption: String,
+        /// Seconds to keep serving the file after sending.
+        #[arg(long, default_value_t = 30)]
+        serve: u64,
+    },
+    /// Files of a conversation and whether they are on this device.
+    Files { conversation_id: String },
+    /// Download a file named by a message (ids from `files` or `tail`).
+    Fetch {
+        message_id: String,
+        attachment_id: String,
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -847,6 +867,14 @@ async fn main() -> Result<()> {
                             if first { "" } else { "  (updated)" },
                             m.send_state
                         );
+                        if first {
+                            for a in &m.attachments {
+                                println!(
+                                    "           file: {} ({} bytes, {}) [{}]  id {}",
+                                    a.name, a.size, a.mime, a.state, a.attachment_id
+                                );
+                            }
+                        }
                     }
                 }
                 tokio::select! {
@@ -947,6 +975,120 @@ async fn main() -> Result<()> {
                 }
             }
             core.shutdown().await;
+        }
+        Cmd::SendFile {
+            to,
+            path,
+            caption,
+            serve,
+        } => {
+            let core = AppCore::start(paths).await?;
+            // A conversation id is a UUID; anything else is an employee id.
+            let conv = if to.len() == 36 && to.matches('-').count() == 4 {
+                to.clone()
+            } else {
+                core.open_dm(&to).await?
+            };
+            let id = core
+                .send_file(&conv, &path.display().to_string(), &caption)
+                .await?;
+            println!("sent    message {id} in conversation {conv}");
+            println!("serving the file for {serve}s (recipients fetch it from this device)…");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = tokio::time::sleep(Duration::from_secs(serve)) => {}
+            }
+            core.shutdown().await;
+        }
+        Cmd::Files { conversation_id } => {
+            let core = AppCore::start(paths).await?;
+            let rows = core.conversation_files(&conversation_id).await?;
+            let mut t = Table::new();
+            t.load_style(UTF8_FULL_CONDENSED);
+            t.set_header(["File", "Bytes", "Type", "State", "Message", "Attachment id"]);
+            for a in &rows {
+                t.add_row(vec![
+                    Cell::new(&a.name),
+                    Cell::new(a.size),
+                    Cell::new(a.mime_sniffed.as_deref().unwrap_or(&a.mime)),
+                    if a.state == "local" {
+                        Cell::new("local").fg(Color::Green)
+                    } else {
+                        Cell::new(&a.state)
+                    },
+                    Cell::new(a.message_id.to_string()),
+                    Cell::new(a.attachment_id.to_hex()),
+                ]);
+            }
+            println!("{t}");
+            core.shutdown().await;
+        }
+        Cmd::Fetch {
+            message_id,
+            attachment_id,
+            timeout,
+        } => {
+            let core = AppCore::start(paths).await?;
+            // Give the holders a moment to connect before asking.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
+            let mut started = false;
+            let mut code = 3;
+            while tokio::time::Instant::now() < deadline {
+                if !started {
+                    match core.download_attachment(&message_id, &attachment_id).await {
+                        Ok(()) => started = true,
+                        Err(e) if e.to_string().contains("reachable") => {}
+                        Err(e) => {
+                            eprintln!("{e:#}");
+                            code = 1;
+                            break;
+                        }
+                    }
+                }
+                let all = core.conversations().await;
+                let mut found = None;
+                for c in &all {
+                    let id = c.row.conversation_id.to_string();
+                    if let Some(a) = core
+                        .conversation_files(&id)
+                        .await?
+                        .into_iter()
+                        .find(|a| a.attachment_id.to_hex() == attachment_id.trim())
+                    {
+                        found = Some(a);
+                        break;
+                    }
+                }
+                match found {
+                    Some(a) if a.state == "local" => {
+                        println!(
+                            "downloaded and verified: {}",
+                            a.local_path.unwrap_or_default()
+                        );
+                        code = 0;
+                        break;
+                    }
+                    Some(a) if a.state == "failed" && started => {
+                        eprintln!(
+                            "download failed (no reachable device could provide a matching file)"
+                        );
+                        code = 2;
+                        break;
+                    }
+                    _ => {}
+                }
+                if let Some(t) = core.transfers().first() {
+                    println!("  {} / {} bytes", t.done_bytes, t.total_bytes);
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            if code == 3 {
+                eprintln!("timed out: nobody who has this file was reachable");
+            }
+            core.shutdown().await;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Cmd::Group { cmd } => {
             let core = AppCore::start(paths).await?;

@@ -34,6 +34,31 @@ Phase 5 coverage:
 | `qtonz-net::transport` | TLS: trusted pair with matching exporters, unknown client refused unless enrollment is open; handshake: mutual Established, unknown client Restricted, HELLO replayed under another exporter rejected; manager: two managers connect, exchange a frame, keep exactly one connection, observe BYE and reconnect; untrusted dialer refused at TLS |
 | `qtonz-core` | Authenticator: authorized HELLO round trip, learned authorization, replay, id mismatch, revocation, unenrolled → Restricted, foreign organization; **end to end**: create organization → join with SAS (same code on both sides) → approve → both sides connected over TLS → directory v2 on the new device → revoke → link dropped within 2 s, no reconnect, audit trail present |
 
+Phase 9 coverage:
+
+| Crate | What is tested |
+|---|---|
+| `qtonz-files` | Safe names (paths stripped, unsafe characters, reserved device names, length with extension kept); executables by last extension; type from content (a PNG called `.txt`, a program called `.jpg`); blob import is content-addressed and idempotent, corruption on disk detected, a partial file is not a file and a wrong one is deleted. **Over TLS on loopback**: whole file, empty file, resume from the bytes on disk, cancel keeps the partial file and the next attempt finishes it, a corrupted copy detected and another holder used, refusal reasons, wrong size, untrusted device never reaches the authority, a different trusted device at the address refused, four simultaneous transfers (spec scenario 14) and seven at once queued behind the per-device limit |
+| `qtonz-store` | Attachment states, serving rules (named by a live message of that conversation and present on disk), the same file in two messages stored once, deleted message ends access |
+| `qtonz-core` | Three devices: file port self-test; document fetched on request and equal byte for byte under a safe name inside the attachment directory; image preview, dimensions and automatic download; a program not fetched automatically and refused on open; a non-member refused with `forbidden`; `not_found` after the message is deleted; damaged copy on the sender → file taken from another member; size limit from the policy |
+
+## Manual verification (Phase 9) — desktop app and a CLI peer on one PC
+
+With the Phase 7 setup (D for the app, P enrolled as QT-0002), app closed:
+
+```powershell
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P send-file QT-0001 .\picture.png --caption "Latest screen" --serve 1
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P send-file QT-0001 .\plan.txt --serve 1
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P send-file QT-0001 .\invoice.pdf.exe --serve 1
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P tail          # terminal 1: Bob stays online and serves his files
+$env:QTONZ_DATA_DIR = (Resolve-Path .qtonz-dev/D); npm run tauri dev   # terminal 2
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P files <conversation-id>   # after sending a file from the app
+```
+
+Done on 2026-11-14: the picture showed its preview and downloaded by itself; the document downloaded when its button was pressed; the program stayed "not downloaded" until asked for, then showed "Program or script: not opened from here" and opening it was refused; a picture sent from the app arrived on P as `local`.
+
+Still owed: the file picker and drag-and-drop by hand, a 1 GB file, Windows ↔ macOS ↔ Ubuntu, two PCs, "Open" / "Show in folder".
+
 Phase 8 coverage:
 
 | Crate | What is tested |

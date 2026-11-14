@@ -166,6 +166,12 @@ impl AppCore {
         for d in out.relay_targets {
             self.drain_queue(d).await;
         }
+        // New messages may carry files that are fetched without asking (small images).
+        if out.new_messages > 0 {
+            for conv in &out.conversations {
+                let _ = self.auto_tx.send(*conv);
+            }
+        }
         // Other members of these groups may not be connected to whoever sent this.
         for g in out.groups {
             let _ = self.relay_tx.send(g);

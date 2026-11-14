@@ -54,6 +54,9 @@ export async function subscribeCoreEvents(): Promise<UnlistenFn> {
       case "presence_changed":
         chat.onPresence(payload.data);
         break;
+      case "transfers_changed":
+        chat.onTransfers(payload.data);
+        break;
     }
   });
 }

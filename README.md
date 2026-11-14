@@ -2,7 +2,9 @@
 
 Decentralized, peer-to-peer internal messenger for Qtonz Infosoft Pvt Ltd. No central server, no cloud, no internet. Every employee computer is both server and client. Windows 10/11, macOS (Intel & Apple Silicon), Ubuntu.
 
-**Current status: Phase 8 complete — group messaging** (built 2026-11-14: groups with administrators, permissions, history-on-join, relay between members, mentions). File transfer (Phase 9) is next.
+**Current status: Phase 9 complete — file sharing** (built 2026-11-14: files sent with messages, fetched directly from a device that has them over TLS, verified by SHA-256, resumable). Phase 8 (groups) was built the same day. Administration and diagnostics (Phase 10) is next.
+
+Files are never stored on a server: a file can be downloaded while at least one device that has it (the sender's, or another member's that already fetched it) is reachable. Programs and scripts are not downloaded automatically and are never opened from the app. There is no file size limit and no speed limit: a transfer runs as fast as the network and the disks allow. Files can be attached with the paperclip or by dropping them on a conversation.
 
 Earlier: **Phase 7 — direct messaging.** Phases 2–4 (foundation, discovery, multi-VLAN support) were built on 2026-10-31; Phase 5 (organization key, device authorizations, TLS 1.3 with pinned keys, SAS enrollment, revocation, admin UI), Phase 6 (signed event log, store-and-forward queue, frontier sync, backups) and Phase 7 (chat UI, replies, reactions, edit/delete, receipts, typing, presence, search, notifications) on 2026-11-13. Group messaging (Phase 8) is next.
 
@@ -57,6 +59,9 @@ cargo run -p qtonz-cli -- backup now                # also: backup list, backup 
 cargo run -p qtonz-cli -- group create --name "Design" --member QT-0002 --member QT-0003   # prints the group id
 cargo run -p qtonz-cli -- group send <group-id> "hello team"
 cargo run -p qtonz-cli -- group info <group-id>     # also: group add|remove|leave|admin|rename
+cargo run -p qtonz-cli -- send-file QT-0002 ./plan.pdf --caption "Draft"   # or a conversation id; keeps serving the file for 30 s
+cargo run -p qtonz-cli -- files <conversation-id>   # files and whether they are on this device
+cargo run -p qtonz-cli -- fetch <message-id> <attachment-id>
 ```
 
 Set `QTONZ_NO_KEYCHAIN=1` to keep key-wrapping keys in files instead of the OS keychain (CI, containers). Set `QTONZ_DATA_DIR=<folder>` to run the desktop app on another data directory (the CLI uses `--data-dir`); this is how the app is tested against a CLI peer on one PC, see [tests/README.md](tests/README.md).

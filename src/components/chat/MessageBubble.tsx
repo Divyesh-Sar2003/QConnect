@@ -4,6 +4,7 @@ import { Check, CheckCheck, Clock, CornerUpLeft, Pencil, SmilePlus, Star, Trash2
 import { formatTime } from "../../lib/format";
 import type { MessageRow } from "../../lib/types";
 import { EmojiPicker, QUICK_REACTIONS } from "./EmojiPicker";
+import { AttachmentView } from "./AttachmentView";
 
 export interface BubbleActions {
   onReply: (m: MessageRow) => void;
@@ -190,13 +191,14 @@ export const MessageBubble = memo(function MessageBubble({
               </span>
             </button>
           )}
+          {!deleted && m.attachments.map((a) => <AttachmentView key={a.attachment_id} a={a} mine={mine} />)}
           {deleted ? (
             <span className="italic">This message was deleted</span>
-          ) : (
+          ) : m.text ? (
             <span className="selectable whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-              <TextWithMentions text={m.text ?? ""} names={m.mentions.map(realNameOf)} mine={mine} />
+              <TextWithMentions text={m.text} names={m.mentions.map(realNameOf)} mine={mine} />
             </span>
-          )}
+          ) : null}
           <span
             className={clsx(
               "float-right ml-3 mt-1.5 flex items-center gap-1 text-[10.5px] leading-none select-none",

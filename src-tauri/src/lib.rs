@@ -22,6 +22,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // QTONZ_DATA_DIR runs the app on another data directory (testing, demos).
             let paths = match std::env::var_os("QTONZ_DATA_DIR") {
@@ -125,6 +126,13 @@ pub fn run() {
             commands::messaging::groups_remove_member,
             commands::messaging::groups_set_admin,
             commands::messaging::groups_notices,
+            commands::messaging::files_send,
+            commands::messaging::files_download,
+            commands::messaging::files_cancel,
+            commands::messaging::files_transfers,
+            commands::messaging::files_open,
+            commands::messaging::files_reveal,
+            commands::messaging::files_list,
         ])
         .build(tauri::generate_context!())
         .expect("error while building QTONZ CONNECT")

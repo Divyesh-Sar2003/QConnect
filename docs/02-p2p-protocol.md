@@ -360,9 +360,28 @@ Rules:
 - Holder serves a file only if the requesting device's employee is a member of `conversation_id` *and* that conversation contains a `MessageCreated` referencing this `attachment_id`. (Authorization check uses the event log — no "if you know the hash you can download it".)
 - Chunks are written to `<attachments>/<conv>/<id>/.part`, renamed atomically on success. Resume uses the `.part` length as `offset`.
 - Auto-download policy: images ≤ 10 MiB auto-download; everything else is user-initiated (admin-configurable). Thumbnails (≤ 320 px) are embedded inline in `MessageCreated.attachments[].thumb` (≤ 32 KiB JPEG) so previews show without a transfer.
-- Default max file size 2 GiB (admin policy). Progress events every 256 KiB or 100 ms, whichever is later.
+- No maximum file size (changed 2026-11-14 at the owner's request; the earlier design had a 2 GiB default set by policy). Progress events every 256 KiB or 100 ms, whichever is later.
 - Concurrency: 4 inbound + 4 outbound per peer; 16 total; FIFO queue beyond that.
 - Filenames are sanitized (doc 05 §10); the displayed name is the original, the on-disk name is sanitized; MIME is sniffed from magic bytes, not trusted from the sender.
+
+### 9.1 As built in Phase 9
+
+Code: `crates/qtonz-files` (transport and storage), `crates/qtonz-core/src/files.rs` (operations), `crates/qtonz-store/src/repo/attachments.rs`.
+
+| Topic | As built |
+|---|---|
+| Authentication | TLS 1.3 mutual with the same pinned device keys as the messaging port, ALPN `qcp-file/1`, no `HELLO`. The server serves only devices the trust table marks as trusted, also on an administrator device where the messaging port admits unknown devices for enrollment. The client checks that the device answering is the one it meant to ask. |
+| Authorization | Per request: the requesting device's employee must be a current member of `conversation_id`, and a message of that conversation that has not been deleted must name the file. Otherwise `FILE_ERROR` with `forbidden` or `not_found`. |
+| Storage | Content-addressed: `<attachments>/<hh>/<sha256>/<safe name>`, partial download in `.part` beside it. The same file in several messages or conversations is stored once. |
+| Verification | After `FILE_DONE` the whole file is hashed (including bytes from an earlier attempt) and compared with the attachment id from the message. A mismatch deletes the partial file and the next holder is tried. `FILE_INFO.size` must equal the size in the message. |
+| Holders | The device that sent the message first, then every other connected device of a member. A device that does not have the file answers `not_found` at once. |
+| Resume | `FILE_REQUEST.offset` is the length of the `.part` file. Cancelling (closing the connection) keeps it; so does a restart. |
+| Limits | Serving: 16 at once in total, 4 per device, further requests wait. Downloading: 4 at once per device, further ones are shown as queued. The automatic-download size comes from the organization policy (`auto_download_mb`). |
+| Size and speed | There is no file size limit: `max_file_mb` in the policy is ignored (kept only so older signed documents decode). Transfers are not throttled; the rate is whatever the network and the two disks allow. Measured on one PC over loopback (release build): 1 GiB in 1.2 s, about 880 MB/s or 7 Gbit/s, plus the final checksum pass, which took about 6 s there and depends on the disk. A file that large is never fetched automatically, so the recipient decides whether to take it; free disk space is not checked beforehand. |
+| Automatic download | Images up to the policy size, from other people's messages, never a file whose name marks it as a program. |
+| Programs and scripts | Recognized by the last extension of the name as sent, or by the content once it is here. Never downloaded automatically, never opened from the app; "Show in folder" only. |
+| Previews | The sender embeds a JPEG of at most 320 px and 32 KiB for images it can decode (JPEG, PNG, GIF, WebP, BMP, up to 50 megapixels). A message whose preview is not a JPEG or is larger is rejected when applied. |
+| Not built | `FILE_CANCEL` is accepted but cancelling is done by closing the connection; the `transfers` table is unused; no garbage collection of files whose messages were deleted; no in-app PDF or video preview. |
 
 ---
 

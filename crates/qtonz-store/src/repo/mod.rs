@@ -1,6 +1,7 @@
 //! Repositories: one module per table group. Functions take a `&Connection` so they
 //! compose inside transactions.
 
+pub mod attachments;
 pub mod audit;
 pub mod conversations;
 pub mod devices;

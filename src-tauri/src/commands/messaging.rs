@@ -1,7 +1,7 @@
 use crate::state::CoreState;
 use qtonz_core::api::messaging::{
-    BackupInfo, ConversationView, CreateGroupRequest, GroupInfo, GroupNotice, GroupPermissionsView,
-    MessageRow, OwnPresence, SearchHit, SyncStatus,
+    AttachmentRow, BackupInfo, ConversationView, CreateGroupRequest, GroupInfo, GroupNotice,
+    GroupPermissionsView, MessageRow, OwnPresence, SearchHit, SyncStatus, TransferView,
 };
 use tauri::State;
 
@@ -107,6 +107,89 @@ pub async fn conversations_mark_read(
     conversation_id: String,
 ) -> Result<(), String> {
     state.0.mark_read(&conversation_id).await.map_err(err)
+}
+
+/* ------------------------------------------------------------------- files */
+
+/// Send a file from this computer in a conversation; resolves to the message id.
+#[tauri::command]
+pub async fn files_send(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    path: String,
+    caption: Option<String>,
+) -> Result<String, String> {
+    state
+        .0
+        .send_file(&conversation_id, &path, caption.as_deref().unwrap_or(""))
+        .await
+        .map_err(err)
+}
+
+/// Start (or resume) fetching an attachment. Progress arrives as `transfers_changed`.
+#[tauri::command]
+pub async fn files_download(
+    state: State<'_, CoreState>,
+    message_id: String,
+    attachment_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .download_attachment(&message_id, &attachment_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn files_cancel(
+    state: State<'_, CoreState>,
+    attachment_id: String,
+) -> Result<(), String> {
+    state.0.cancel_transfer(&attachment_id).map_err(err)
+}
+
+#[tauri::command]
+pub async fn files_transfers(state: State<'_, CoreState>) -> Result<Vec<TransferView>, String> {
+    Ok(state.0.transfers())
+}
+
+/// Open with the default application. Refused for programs and scripts.
+#[tauri::command]
+pub async fn files_open(
+    state: State<'_, CoreState>,
+    message_id: String,
+    attachment_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .open_attachment(&message_id, &attachment_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn files_reveal(
+    state: State<'_, CoreState>,
+    message_id: String,
+    attachment_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .reveal_attachment(&message_id, &attachment_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn files_list(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+) -> Result<Vec<AttachmentRow>, String> {
+    state
+        .0
+        .conversation_files(&conversation_id)
+        .await
+        .map_err(err)
 }
 
 /* ------------------------------------------------------------------ groups */

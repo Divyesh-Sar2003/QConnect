@@ -196,7 +196,7 @@ Local vs. synced admin settings — the UI labels every admin control with one o
 | Replayed HELLO | channel binding to TLS exporter (§5.5) |
 | Replayed events | `(conversation, author_device, seq)` uniqueness + `events.id` PK → idempotent |
 | Replayed discovery packets | they only trigger a TLS dial; `boot_id`+`nonce` dedupe cache; rate limit 20 pkt/s per source IP |
-| Connection flooding | max 64 pending handshakes; per-IP: 5 handshakes / 10 s; deny-cache 60 s after `AUTH_FAIL`; RESTRICTED (enrollment) connections capped at 5 and 60 s each |
+| Connection flooding | max 64 pending handshakes; per-IP: 5 handshakes / 10 s; deny-cache 60 s after three authentication failures from one address within 60 s (never for the loopback address); RESTRICTED (enrollment) connections capped at 5 and 60 s each |
 | Event flooding by an authorized peer | per-peer 200 events/s soft limit → slow-read; 1 000/s hard → `BYE{protocol_error}` + audit |
 | Oversized frames | 1 MiB cap on 37021; chunk cap on 37022; length checked before allocation |
 | CBOR bombs | `ciborium` with recursion limit 32; bodies validated against strict structs |
@@ -236,7 +236,7 @@ Differences from the text above, all deliberate:
 | Server-side refusal | A revoked or unknown client completes its side of TLS 1.3 and then receives a fatal alert (`CertificateRevoked` / `UnknownCA`) on first read. Test Connection translates these. | TLS 1.3 validates the client certificate after the client's Finished. |
 | Org key import (§3.2) | Only on an already-enrolled device, which is then re-issued an administrator authorization. Recovery on a fresh machine is not implemented. | Keeps one enrollment path; recovery needs a design for re-seeding the directory. |
 | Policy bundle (§7) | Stored, versioned, acknowledged and shown; its values are not yet enforced on ports/discovery (`origin = policy` locking arrives with the admin UI in Phase 10). | Out of Phase 5 scope. |
-| Deny cache on one PC | Keyed by source IP, so several instances on 127.0.0.1 share it: one refused instance blocks the others for 60 s. | Correct for real networks; a lab artefact. |
+| Deny cache (changed 2026-11-14) | Originally one failed handshake refused the source address for 60 s. That was not only a lab artefact: a device enrolled a moment ago dials peers that do not have its directory entry yet, fails once, and was then kept out for a minute by each of them. Now an address is refused after three failures within 60 s, and the loopback address never is. | Found when three instances on one PC intermittently failed to connect to each other. Slows a guessing attacker slightly less; the per-IP limit of 5 handshakes per 10 s is unchanged. |
 
 ## 11. Security limitations of this P2P design (to be stated in the admin guide)
 

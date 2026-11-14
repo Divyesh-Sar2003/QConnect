@@ -32,6 +32,58 @@ pub fn arch() -> &'static str {
     std::env::consts::ARCH
 }
 
+/// Open a file with the operating system's default application for its type.
+/// Callers must not pass programs or scripts (see `AppCore::open_attachment`).
+pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        // explorer.exe hands the path to the shell as one argument: no command line
+        // is built from the file name.
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    cmd.spawn().map(|_| ())
+}
+
+/// Show a file in the file manager (selected where the OS supports it).
+pub fn reveal_path(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer.exe");
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path);
+        c.arg(arg);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg("-R").arg(path);
+        c
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut cmd = {
+        // No portable "select this file": open the folder that contains it.
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path.parent().unwrap_or(path));
+        c
+    };
+    cmd.spawn().map(|_| ())
+}
+
 /// Firewall / permission guidance for the configured ports.
 pub fn firewall_guidance(cfg: &DiscoveryConfig) -> FirewallGuidance {
     #[cfg(target_os = "windows")]

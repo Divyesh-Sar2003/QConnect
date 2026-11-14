@@ -165,7 +165,10 @@ pub struct PolicyBundle {
     pub file_port: Option<u16>,
     pub broadcast_targets: Vec<String>,
     pub seed_peers: Vec<String>,
+    /// Not enforced: files have no size limit. Kept so that documents signed by
+    /// earlier versions still decode.
     pub max_file_mb: u32,
+    /// Images up to this size are fetched without asking (0 = never).
     pub auto_download_mb: u32,
     pub share_history_on_join: bool,
     pub message_edit_window_min: u32,
@@ -183,7 +186,7 @@ impl Default for PolicyBundle {
             file_port: None,
             broadcast_targets: vec![],
             seed_peers: vec![],
-            max_file_mb: 2048,
+            max_file_mb: 0,
             auto_download_mb: 10,
             share_history_on_join: false,
             message_edit_window_min: 60,

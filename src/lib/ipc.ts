@@ -110,6 +110,20 @@ export const api = {
     setTyping: (conversationId: string, typing: boolean) => call<void>("typing_set", { conversationId, typing }),
   },
 
+  files: {
+    /** Send a file from this computer; resolves to the message id. */
+    send: (conversationId: string, path: string, caption = "") =>
+      call<string>("files_send", { conversationId, path, caption }),
+    /** Start or resume a download; progress arrives as `transfers_changed`. */
+    download: (messageId: string, attachmentId: string) => call<void>("files_download", { messageId, attachmentId }),
+    cancel: (attachmentId: string) => call<void>("files_cancel", { attachmentId }),
+    transfers: () => call<T.TransferView[]>("files_transfers"),
+    /** Rejects for programs and scripts: those are only shown in their folder. */
+    open: (messageId: string, attachmentId: string) => call<void>("files_open", { messageId, attachmentId }),
+    reveal: (messageId: string, attachmentId: string) => call<void>("files_reveal", { messageId, attachmentId }),
+    list: (conversationId: string) => call<T.AttachmentRow[]>("files_list", { conversationId }),
+  },
+
   groups: {
     /** Resolves to the new group's conversation id. */
     create: (req: T.CreateGroupRequest) => call<string>("groups_create", { req }),

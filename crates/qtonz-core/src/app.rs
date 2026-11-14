@@ -67,6 +67,16 @@ pub struct AppCore {
     pub(crate) sync: Arc<qtonz_sync::SyncEngine>,
     /// Groups that just received events (feeds the group relay task).
     pub(crate) relay_tx: mpsc::UnboundedSender<qtonz_proto::ConversationId>,
+    /// Conversations that just received messages (feeds automatic downloads).
+    pub(crate) auto_tx: mpsc::UnboundedSender<qtonz_proto::ConversationId>,
+    /// Attachment files on disk, by content hash.
+    pub(crate) blobs: qtonz_files::BlobStore,
+    /// TLS for the file port (same pinned keys, its own ALPN).
+    pub(crate) file_tls: TlsConfigs,
+    file_server: tokio::sync::Mutex<Option<qtonz_files::FileServer>>,
+    /// Downloads in progress, by attachment.
+    pub(crate) transfers: StdMutex<HashMap<qtonz_proto::ContentHash, crate::files::Transfer>>,
+    pub(crate) download_slots: Arc<tokio::sync::Semaphore>,
     /// Our own presence (user choice + idle).
     pub(crate) presence: StdMutex<crate::chat::PresenceState>,
     /// Latest presence of each connected device.
@@ -203,6 +213,15 @@ impl AppCore {
         ));
 
         let (relay_tx, relay_rx) = mpsc::unbounded_channel();
+        let (auto_tx, auto_rx) = mpsc::unbounded_channel();
+        let blobs = crate::files::blob_store(&paths);
+        let file_tls = TlsConfigs::build_with_alpn(
+            &make_tls_identity(&key)?,
+            trust.clone(),
+            qtonz_proto::consts::ALPN_FILE,
+        )?;
+        // Nothing is downloading across a restart; partial files stay for a resume.
+        store.with_conn(qtonz_store::repo::attachments::reset_interrupted)?;
 
         let core = Arc::new(Self {
             paths,
@@ -220,6 +239,12 @@ impl AppCore {
             peers,
             sync,
             relay_tx,
+            auto_tx,
+            blobs,
+            file_tls,
+            file_server: tokio::sync::Mutex::new(None),
+            transfers: StdMutex::new(HashMap::new()),
+            download_slots: Arc::new(tokio::sync::Semaphore::new(crate::files::MAX_DOWNLOADS)),
             presence: StdMutex::new(Default::default()),
             peer_presence: StdMutex::new(HashMap::new()),
             has_org_key: AtomicBool::new(has_org_key),
@@ -244,6 +269,8 @@ impl AppCore {
         core.spawn_restricted_consumer(restricted_rx);
         core.spawn_queue_ticker();
         core.spawn_group_relay(relay_rx);
+        core.spawn_auto_download(auto_rx);
+        core.start_file_server(config.discovery.file_port).await;
         core.spawn_auto_backup();
         core.refresh_unicast_targets().await;
         if let Err(e) = core.peers.start(config.discovery.messaging_port).await {
@@ -291,6 +318,47 @@ impl AppCore {
             msg_port: config.discovery.messaging_port,
             file_port: config.discovery.file_port,
         }
+    }
+
+    /// (Re)start the listener on the file port. A failure is logged and reported by
+    /// the port self-test; messaging works without it, attachments cannot be served.
+    pub(crate) async fn start_file_server(&self, port: u16) {
+        let mut slot = self.file_server.lock().await;
+        if let Some(old) = slot.take() {
+            old.stop().await;
+        }
+        let authority = Arc::new(crate::files::CoreAuthority {
+            store: self.store.clone(),
+            trust: self.trust.clone(),
+        });
+        match qtonz_files::FileServer::start(
+            port,
+            self.file_tls.clone(),
+            self.trust.clone(),
+            authority,
+        )
+        .await
+        {
+            Ok(s) => {
+                self.trust.update_local(|l| l.file_port = s.port());
+                *slot = Some(s);
+            }
+            Err(e) => {
+                // Do not send peers to a port that is someone else's: announce none.
+                self.trust.update_local(|l| l.file_port = 0);
+                warn!(port, "file listener could not start: {e}");
+            }
+        }
+    }
+
+    async fn stop_file_server(&self) {
+        if let Some(s) = self.file_server.lock().await.take() {
+            s.stop().await;
+        }
+    }
+
+    pub(crate) async fn file_port_bound(&self) -> Option<u16> {
+        self.file_server.lock().await.as_ref().map(|s| s.port())
     }
 
     pub fn bus(&self) -> &EventBus {
@@ -427,7 +495,10 @@ impl AppCore {
             let sel = guard.discovery.interfaces != new.discovery.interfaces;
             let disc = guard.discovery != new.discovery;
             let name = guard.device_name != new.device_name;
-            let port = guard.discovery.messaging_port != new.discovery.messaging_port;
+            // The file port is announced in the handshake, so changing either port
+            // means reconnecting.
+            let port = guard.discovery.messaging_port != new.discovery.messaging_port
+                || guard.discovery.file_port != new.discovery.file_port;
             *guard = new.clone();
             (sel, disc, name, port)
         };
@@ -460,6 +531,7 @@ impl AppCore {
             self.refresh_unicast_targets().await;
             if port_changed {
                 self.peers.stop().await;
+                self.start_file_server(new.discovery.file_port).await;
                 if let Err(e) = self.peers.start(new.discovery.messaging_port).await {
                     warn!("peer manager could not rebind: {e}");
                 }
@@ -1063,13 +1135,36 @@ impl AppCore {
                 detail,
             });
         }
-        checks.push(PortCheck {
-            label: "File transfer".into(),
-            protocol: "tcp".into(),
-            addr: format!("0.0.0.0:{}", cfg.file_port),
-            ok: false,
-            detail: "not listening until Phase 9".into(),
-        });
+        {
+            // A TCP connect is enough here: the TLS and authorization rules of the
+            // file port are the same code as the messaging port's, tested above.
+            let addr = SocketAddr::V4(SocketAddrV4::new(
+                std::net::Ipv4Addr::LOCALHOST,
+                cfg.file_port,
+            ));
+            let bound = self.file_port_bound().await;
+            let reachable =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false);
+            checks.push(PortCheck {
+                label: "File transfer".into(),
+                protocol: "tcp".into(),
+                addr: addr.to_string(),
+                ok: bound.is_some() && reachable,
+                detail: match (bound, reachable) {
+                    (Some(_), true) => "listener accepted the connection".into(),
+                    (Some(_), false) => {
+                        "listening, but the connection was not accepted (firewall?)".into()
+                    }
+                    (None, _) => {
+                        "not listening: the port could not be bound (in use by another program?)"
+                            .into()
+                    }
+                },
+            });
+        }
         let lb = self.loopback_test().await;
         checks.push(PortCheck {
             label: "Discovery".into(),
@@ -1078,10 +1173,7 @@ impl AppCore {
             ok: lb.ok,
             detail: lb.message,
         });
-        let all_ok = checks
-            .iter()
-            .filter(|c| !c.detail.contains("Phase 9"))
-            .all(|c| c.ok);
+        let all_ok = checks.iter().all(|c| c.ok);
         PortSelfTest { checks, all_ok }
     }
 
@@ -1210,6 +1302,7 @@ impl AppCore {
         });
         s.peers_online = self.peers.connected().await.len() as u32;
         s.pending_messages = self.sync.pending_count();
+        s.active_transfers = self.transfers.lock().unwrap().len() as u32;
         s
     }
 
@@ -1239,6 +1332,10 @@ impl AppCore {
 
     pub async fn shutdown(&self) {
         self.enroll_cancel().await;
+        for t in self.transfers.lock().unwrap().values() {
+            t.cancel.cancel();
+        }
+        self.stop_file_server().await;
         self.discovery.stop().await;
         self.peers.stop().await;
         self.ifaces.stop();
@@ -1564,6 +1661,8 @@ mod tests {
         };
         cfg.discovery.discovery_port = udp;
         cfg.discovery.messaging_port = tcp;
+        // Several devices on one host: each needs its own file port too.
+        cfg.discovery.file_port = free_tcp_port();
         cfg.discovery.udp_broadcast = false;
         cfg.save(&paths.config_path).unwrap();
         (AppCore::start(paths).await.unwrap(), udp, tcp)
@@ -1866,7 +1965,11 @@ mod tests {
             wait_for(
                 move || {
                     let n = n2.clone();
-                    Box::pin(async move { n.connected_peers().await.len() == 1 })
+                    // Connected to the administrator; it may also reach other members
+                    // through the addresses it was given at enrollment.
+                    Box::pin(
+                        async move { n.connected_peers().await.iter().any(|p| p.info.is_admin) },
+                    )
                 },
                 20
             )
@@ -1950,9 +2053,23 @@ mod tests {
         assert_eq!(info.created_by, "QT-0001");
         assert_eq!(info.description, "Screens and flows");
 
-        // B and C are not connected to each other: B's message reaches C through A.
-        assert_eq!(b.connected_peers().await.len(), 1);
-        assert_eq!(c.connected_peers().await.len(), 1);
+        // Make it a star: B and C refuse each other's device (a local block, as a
+        // stand-in for two machines that cannot reach each other). B's message then
+        // reaches C only through A.
+        until("B has Carol's device", 15, || async {
+            b.trust.get(&c.device_id()).is_some() && c.trust.get(&b.device_id()).is_some()
+        })
+        .await;
+        b.admin_block_device(&c.device_id().to_hex(), true)
+            .await
+            .unwrap();
+        c.admin_block_device(&b.device_id().to_hex(), true)
+            .await
+            .unwrap();
+        until("B and C are each connected to A only", 15, || async {
+            b.connected_peers().await.len() == 1 && c.connected_peers().await.len() == 1
+        })
+        .await;
         b.send_message(&gid, "hello team", None).await.unwrap();
         wait_texts(&a, &gid, &["hello team"], 10).await;
         wait_texts(&c, &gid, &["hello team"], 15).await;
@@ -2045,6 +2162,283 @@ mod tests {
         .await;
         a.group_leave(&gid).await.unwrap();
         assert!(a.group_info(&gid).await.unwrap().my_role.is_none());
+
+        for core in [a, b, c] {
+            core.shutdown().await;
+        }
+    }
+
+    async fn attachment_of(
+        core: &Arc<AppCore>,
+        conv: &str,
+        name: &str,
+    ) -> Option<crate::api::messaging::AttachmentRow> {
+        core.messages(conv, None, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|m| m.attachments)
+            .find(|a| a.name == name)
+    }
+
+    async fn wait_state(core: &Arc<AppCore>, conv: &str, name: &str, state: &str, secs: u64) {
+        for _ in 0..(secs * 10) {
+            if attachment_of(core, conv, name).await.map(|a| a.state) == Some(state.to_string()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "{name} did not become {state}: {:?}",
+            attachment_of(core, conv, name).await.map(|a| a.state)
+        );
+    }
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(17).wrapping_add(seed))
+            .collect()
+    }
+
+    /// Phase 9 on one host with three devices: a file sent with a message, fetched
+    /// on request and verified; an image fetched automatically with its preview; a
+    /// program never fetched or opened automatically; the size limit; nobody outside
+    /// the conversation gets the file; a damaged copy on the sender detected and the
+    /// file taken from another member; a deleted message ends access to its file.
+    #[tokio::test]
+    async fn files_send_fetch_verify_and_safety() {
+        use crate::api::messaging::CreateGroupRequest;
+        let (da, db, dc, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let dm = a.open_dm("QT-0002").await.unwrap();
+        let pst = a.port_self_test().await;
+        assert!(
+            pst.checks
+                .iter()
+                .any(|c| c.label == "File transfer" && c.ok),
+            "{pst:?}"
+        );
+
+        // A document: metadata arrives with the message, bytes only when asked for.
+        let report = work.path().join("Q3 report (final).txt");
+        let report_bytes = pattern(700_000, 3);
+        std::fs::write(&report, &report_bytes).unwrap();
+        let sent = a
+            .send_file(&dm, &report.display().to_string(), "the report")
+            .await
+            .unwrap();
+        wait_state(&b, &dm, "Q3 report (final).txt", "remote", 10).await;
+        let msg = b.messages(&dm, None, 10).await.unwrap().pop().unwrap();
+        assert_eq!(msg.message_id.to_string(), sent);
+        assert_eq!(msg.text.as_deref(), Some("the report"));
+        let att = &msg.attachments[0];
+        assert_eq!((att.size, att.mime.as_str()), (700_000, "text/plain"));
+        assert!(att.thumb.is_none() && att.local_path.is_none());
+        assert_eq!(
+            attachment_of(&a, &dm, "Q3 report (final).txt")
+                .await
+                .unwrap()
+                .state,
+            "local",
+            "the sender has it from the start"
+        );
+        let file_id = att.attachment_id.to_hex();
+        assert!(
+            b.open_attachment(&sent, &file_id).await.is_err(),
+            "not downloaded yet"
+        );
+        b.download_attachment(&sent, &file_id).await.unwrap();
+        wait_state(&b, &dm, "Q3 report (final).txt", "local", 15).await;
+        let got = attachment_of(&b, &dm, "Q3 report (final).txt")
+            .await
+            .unwrap();
+        let on_disk = std::path::PathBuf::from(got.local_path.unwrap());
+        assert_eq!(std::fs::read(&on_disk).unwrap(), report_bytes);
+        assert_eq!(
+            on_disk.file_name().unwrap().to_string_lossy(),
+            "Q3 report _final_.txt"
+        );
+        assert!(on_disk.starts_with(&b.paths.attachments_dir));
+        assert!(b.transfers().is_empty());
+        assert_eq!(b.network_status().await.active_transfers, 0);
+
+        // An image: a preview travels in the message and the file follows by itself.
+        let photo = work.path().join("whiteboard.png");
+        image::RgbImage::from_fn(800, 600, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        })
+        .save(&photo)
+        .unwrap();
+        a.send_file(&dm, &photo.display().to_string(), "")
+            .await
+            .unwrap();
+        wait_state(&b, &dm, "whiteboard.png", "local", 20).await;
+        let img = attachment_of(&b, &dm, "whiteboard.png").await.unwrap();
+        assert_eq!((img.width, img.height), (Some(800), Some(600)));
+        assert_eq!(img.mime, "image/png");
+        assert_eq!(img.mime_sniffed.as_deref(), Some("image/png"));
+        let thumb = img.thumb.unwrap();
+        assert!(thumb.starts_with("data:image/jpeg;base64,/9j/") && thumb.len() < 45_000);
+
+        // A program called like a picture's neighbour: never fetched by itself, and
+        // once fetched on request, not opened from the app.
+        let exe = work.path().join("holiday.jpg.exe");
+        let mut mz = vec![b'M', b'Z'];
+        mz.extend(pattern(4000, 1));
+        std::fs::write(&exe, &mz).unwrap();
+        let exe_msg = a
+            .send_file(&dm, &exe.display().to_string(), "")
+            .await
+            .unwrap();
+        wait_state(&b, &dm, "holiday.jpg.exe", "remote", 10).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let row = attachment_of(&b, &dm, "holiday.jpg.exe").await.unwrap();
+        assert_eq!(
+            row.state, "remote",
+            "programs are not downloaded automatically"
+        );
+        b.download_attachment(&exe_msg, &row.attachment_id.to_hex())
+            .await
+            .unwrap();
+        wait_state(&b, &dm, "holiday.jpg.exe", "local", 10).await;
+        let err = b
+            .open_attachment(&exe_msg, &row.attachment_id.to_hex())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("program or script"), "{err}");
+
+        // Carol is not in this conversation: knowing the id gets her nothing.
+        let a_file_port = a.file_port_bound().await.unwrap();
+        let req = qtonz_files::FetchRequest {
+            addr: format!("127.0.0.1:{a_file_port}").parse().unwrap(),
+            expect_device: a.device_id(),
+            attachment_id: att.attachment_id,
+            conversation_id: qtonz_proto::ConversationId::parse(&dm).unwrap(),
+            name: "x".into(),
+            expected_size: 700_000,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        match qtonz_files::fetch(&c.file_tls, &c.blobs, &req, |_, _| {}).await {
+            Err(qtonz_files::FilesError::Refused(r)) => assert_eq!(r, "forbidden"),
+            other => panic!("{other:?}"),
+        }
+        // Bob is, and can fetch it again the same way; after the message is deleted
+        // he cannot.
+        let b2 = qtonz_files::BlobStore::new(work.path().join("b-again"));
+        assert!(qtonz_files::fetch(&b.file_tls, &b2, &req, |_, _| {})
+            .await
+            .is_ok());
+        a.delete_message(&dm, &sent).await.unwrap();
+        let b3 = qtonz_files::BlobStore::new(work.path().join("b-after-delete"));
+        match qtonz_files::fetch(&b.file_tls, &b3, &req, |_, _| {}).await {
+            Err(qtonz_files::FilesError::Refused(r)) => assert_eq!(r, "not_found"),
+            other => panic!("{other:?}"),
+        }
+
+        // A group of three, with B and C connected to each other as well.
+        until("B knows Carol from the directory", 20, || async {
+            b.users().await.iter().any(|u| u.employee_id == "QT-0003")
+                && b.trust.get(&c.device_id()).is_some()
+        })
+        .await;
+        let c_port = c.config().await.discovery.messaging_port;
+        let b_port = b.config().await.discovery.messaging_port;
+        c.remember_address(
+            b.device_id(),
+            SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, b_port),
+        );
+        c.peers.kick();
+        b.remember_address(
+            c.device_id(),
+            SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, c_port),
+        );
+        b.peers.kick();
+        until("B and C are connected", 40, || async {
+            b.connected_peers().await.len() == 2 && c.connected_peers().await.len() == 2
+        })
+        .await;
+        let gid = a
+            .create_group(CreateGroupRequest {
+                name: "Launch".into(),
+                description: String::new(),
+                members: vec!["QT-0002".into(), "QT-0003".into()],
+                permissions: None,
+            })
+            .await
+            .unwrap();
+        let plan = work.path().join("plan.bin");
+        let plan_bytes = pattern(300_000, 9);
+        std::fs::write(&plan, &plan_bytes).unwrap();
+        let plan_msg = a
+            .send_file(&gid, &plan.display().to_string(), "plan")
+            .await
+            .unwrap();
+        wait_state(&b, &gid, "plan.bin", "remote", 15).await;
+        wait_state(&c, &gid, "plan.bin", "remote", 15).await;
+        let plan_id = attachment_of(&b, &gid, "plan.bin")
+            .await
+            .unwrap()
+            .attachment_id
+            .to_hex();
+        b.download_attachment(&plan_msg, &plan_id).await.unwrap();
+        wait_state(&b, &gid, "plan.bin", "local", 15).await;
+
+        // The sender's copy gets damaged on disk (same size). Carol asks the sender
+        // first, sees that the bytes do not match the message, and gets the file
+        // from Bob instead.
+        let a_copy = attachment_of(&a, &gid, "plan.bin")
+            .await
+            .unwrap()
+            .local_path
+            .unwrap();
+        let mut damaged = plan_bytes.clone();
+        damaged[1000] ^= 0xFF;
+        std::fs::write(&a_copy, &damaged).unwrap();
+        c.download_attachment(&plan_msg, &plan_id).await.unwrap();
+        wait_state(&c, &gid, "plan.bin", "local", 20).await;
+        let c_copy = attachment_of(&c, &gid, "plan.bin")
+            .await
+            .unwrap()
+            .local_path
+            .unwrap();
+        assert_eq!(std::fs::read(c_copy).unwrap(), plan_bytes);
+
+        // There is no size limit, also not through an old policy that carried one.
+        a.admin_publish_policy(qtonz_identity::documents::PolicyBundle {
+            max_file_mb: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let big = work.path().join("big.bin");
+        let big_bytes = pattern(5_000_000, 4);
+        std::fs::write(&big, &big_bytes).unwrap();
+        let big_msg = a
+            .send_file(&dm, &big.display().to_string(), "")
+            .await
+            .unwrap();
+        wait_state(&b, &dm, "big.bin", "remote", 10).await;
+        let big_id = attachment_of(&b, &dm, "big.bin")
+            .await
+            .unwrap()
+            .attachment_id
+            .to_hex();
+        b.download_attachment(&big_msg, &big_id).await.unwrap();
+        wait_state(&b, &dm, "big.bin", "local", 30).await;
+        let got = attachment_of(&b, &dm, "big.bin")
+            .await
+            .unwrap()
+            .local_path
+            .unwrap();
+        assert_eq!(std::fs::read(got).unwrap(), big_bytes);
+        assert!(a.send_file(&dm, "Z:/no/such/file.txt", "").await.is_err());
 
         for core in [a, b, c] {
             core.shutdown().await;

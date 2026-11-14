@@ -82,8 +82,10 @@ struct Inner {
     conns: RwLock<HashMap<DeviceId, ConnHandle>>,
     dialing: StdMutex<std::collections::HashSet<DeviceId>>,
     backoff: StdMutex<HashMap<DeviceId, Backoff>>,
-    /// Deny-cache after an authentication failure (doc 05 §8).
+    /// Deny-cache after repeated authentication failures (doc 05 §8).
     denied: StdMutex<HashMap<IpAddr, Instant>>,
+    /// Recent authentication failures per address: (first of the series, count).
+    strikes: StdMutex<HashMap<IpAddr, (Instant, u32)>>,
     per_ip: StdMutex<HashMap<IpAddr, (Instant, u32)>>,
     events: broadcast::Sender<PeerEvent>,
     conn_events: mpsc::Sender<ConnEvent>,
@@ -102,6 +104,8 @@ pub struct PeerManager {
 
 const MAX_RESTRICTED: usize = 5;
 const DENY_TTL: Duration = Duration::from_secs(60);
+/// Authentication failures from one address within [`DENY_TTL`] before it is refused.
+const DENY_AFTER: u32 = 3;
 const DIAL_TICK: Duration = Duration::from_secs(2);
 
 impl PeerManager {
@@ -125,6 +129,7 @@ impl PeerManager {
             dialing: StdMutex::new(Default::default()),
             backoff: StdMutex::new(HashMap::new()),
             denied: StdMutex::new(HashMap::new()),
+            strikes: StdMutex::new(HashMap::new()),
             per_ip: StdMutex::new(HashMap::new()),
             events,
             conn_events: conn_tx,
@@ -281,8 +286,28 @@ impl PeerManager {
         e.1 <= 5
     }
 
+    /// Record an authentication failure from `ip`. An address is refused outright for
+    /// [`DENY_TTL`] only after [`DENY_AFTER`] failures within that time.
+    ///
+    /// One failure is normal on a healthy network: a device that was enrolled a
+    /// moment ago dials peers that have not received its directory entry yet.
+    /// Refusing its address for a minute on the first failure kept new devices out
+    /// of the mesh for that long. The local machine's own address is never refused:
+    /// several instances on one computer share it, and anything that can connect
+    /// from it already runs as a local user.
     fn deny(&self, ip: IpAddr) {
-        self.inner.denied.lock().unwrap().insert(ip, Instant::now());
+        if ip.is_loopback() {
+            return;
+        }
+        let now = Instant::now();
+        let mut strikes = self.inner.strikes.lock().unwrap();
+        strikes.retain(|_, (t, _)| now.duration_since(*t) < DENY_TTL);
+        let e = strikes.entry(ip).or_insert((now, 0));
+        e.1 += 1;
+        if e.1 >= DENY_AFTER {
+            strikes.remove(&ip);
+            self.inner.denied.lock().unwrap().insert(ip, now);
+        }
     }
 
     fn spawn_accept_loop(&self, listener: TcpListener) -> JoinHandle<()> {

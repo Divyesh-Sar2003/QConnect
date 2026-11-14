@@ -45,6 +45,8 @@ pub enum CoreEvent {
         employee_id: String,
         typing: bool,
     },
+    /// Downloads in progress changed (started, progressed, finished).
+    TransfersChanged(Vec<crate::api::messaging::TransferView>),
     /// This device's own presence changed (chosen by the user, or idle detection).
     PresenceChanged(crate::api::messaging::OwnPresence),
 }

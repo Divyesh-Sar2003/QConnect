@@ -156,6 +156,16 @@ pub struct TlsConfigs {
 
 impl TlsConfigs {
     pub fn build(identity: &TlsIdentity, oracle: Arc<dyn TrustOracle>) -> Result<Self, NetError> {
+        Self::build_with_alpn(identity, oracle, ALPN_CONTROL)
+    }
+
+    /// Same pinning rules, for another protocol on another port (the file port uses
+    /// `qcp-file/1`). A session negotiated for one protocol cannot be used for the other.
+    pub fn build_with_alpn(
+        identity: &TlsIdentity,
+        oracle: Arc<dyn TrustOracle>,
+        alpn: &[u8],
+    ) -> Result<Self, NetError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let algs = provider.signature_verification_algorithms;
         let certs = vec![identity.cert_der.clone()];
@@ -171,7 +181,7 @@ impl TlsConfigs {
             .with_client_cert_verifier(server_verifier)
             .with_single_cert(certs.clone(), identity.key_der.clone_key())
             .map_err(|e| NetError::Config(e.to_string()))?;
-        server.alpn_protocols = vec![ALPN_CONTROL.to_vec()];
+        server.alpn_protocols = vec![alpn.to_vec()];
 
         let client_verifier = Arc::new(PinnedVerifier {
             oracle,
@@ -185,7 +195,7 @@ impl TlsConfigs {
             .with_custom_certificate_verifier(client_verifier)
             .with_client_auth_cert(certs, identity.key_der.clone_key())
             .map_err(|e| NetError::Config(e.to_string()))?;
-        client.alpn_protocols = vec![ALPN_CONTROL.to_vec()];
+        client.alpn_protocols = vec![alpn.to_vec()];
 
         Ok(Self {
             server: Arc::new(server),
