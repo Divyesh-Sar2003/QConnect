@@ -8,3 +8,4 @@ pub mod network;
 pub mod session;
 pub mod settings;
 pub mod transport;
+pub mod update;

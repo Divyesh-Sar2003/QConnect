@@ -7,6 +7,7 @@ import { useNetworkStore } from "../stores/network";
 import { useSessionStore } from "../stores/session";
 import { useUiStore } from "../stores/ui";
 import { useIdentityStore } from "../stores/identity";
+import { api } from "../lib/ipc";
 import type { Theme } from "../lib/types";
 
 const themes: { value: Theme; label: string; icon: React.ReactNode }[] = [
@@ -14,6 +15,67 @@ const themes: { value: Theme; label: string; icon: React.ReactNode }[] = [
   { value: "light", label: "Light", icon: <Sun size={16} /> },
   { value: "dark", label: "Dark", icon: <Moon size={16} /> },
 ];
+
+/** Shown only in builds that can update themselves from an internal server. */
+function UpdateSection() {
+  const [supported, setSupported] = useState(false);
+  const [available, setAvailable] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const check = async (quiet: boolean) => {
+    setBusy(true);
+    try {
+      const u = await api.update.check();
+      setSupported(u.supported);
+      setAvailable(u.available);
+      if (!quiet) setStatus(u.available ? null : "This is the newest version.");
+    } catch (e) {
+      // A build with updates but no reachable server still shows the section.
+      setSupported(true);
+      if (!quiet) setStatus(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    void check(true);
+  }, []);
+
+  if (!supported) return null;
+  return (
+    <Section
+      title="Updates"
+      description="Updates come from your organization's own server and are installed only if their signature is valid."
+    >
+      <div className="flex items-center gap-3 text-sm">
+        <Button onClick={() => void check(false)} disabled={busy}>
+          {busy ? "Checking…" : "Check for updates"}
+        </Button>
+        {available && (
+          <Button
+            variant="primary"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              setStatus("Downloading and installing…");
+              try {
+                await api.update.install();
+              } catch (e) {
+                setStatus(String(e));
+                setBusy(false);
+              }
+            }}
+          >
+            Install {available} and restart
+          </Button>
+        )}
+        {status && <span className="text-muted">{status}</span>}
+      </div>
+    </Section>
+  );
+}
 
 export function ProfilePage() {
   const info = useSessionStore((s) => s.info);
@@ -94,6 +156,34 @@ export function ProfilePage() {
             }}
           />
         </Section>
+
+        <Section
+          title="Startup"
+          description="Messages reach this computer only while QTONZ CONNECT is running: there is no server holding them. Keeping it running in the background means you miss less."
+        >
+          <div className="flex flex-col gap-3">
+            <Toggle
+              label="Start when I sign in to this computer"
+              description="Applies to the installed application."
+              checked={config?.ui.launch_at_login ?? true}
+              disabled={!config || saving}
+              onChange={(v) => {
+                if (config) void saveConfig({ ...config, ui: { ...config.ui, launch_at_login: v } });
+              }}
+            />
+            <Toggle
+              label="Stay in the tray when started at sign-in"
+              description="The window opens only when you open it. Starting the application yourself always shows the window."
+              checked={config?.ui.start_minimized ?? true}
+              disabled={!config || saving || !(config?.ui.launch_at_login ?? true)}
+              onChange={(v) => {
+                if (config) void saveConfig({ ...config, ui: { ...config.ui, start_minimized: v } });
+              }}
+            />
+          </div>
+        </Section>
+
+        <UpdateSection />
 
         <Section title="About this installation">
           <dl className="grid grid-cols-[160px_1fr] gap-y-2 text-sm selectable">

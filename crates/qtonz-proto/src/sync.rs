@@ -57,6 +57,20 @@ pub struct EventsBatch {
     pub events: Vec<Event>,
 }
 
+impl EventsBatch {
+    /// How many events an encoded batch carries, without decoding the events
+    /// themselves. 0 if the payload is not a batch. Used to rate-limit intake.
+    pub fn count(payload: &[u8]) -> u32 {
+        #[derive(Deserialize)]
+        struct Count {
+            events: Vec<serde::de::IgnoredAny>,
+        }
+        crate::cbor::decode::<Count>(payload)
+            .map(|c| c.events.len().min(u32::MAX as usize) as u32)
+            .unwrap_or(0)
+    }
+}
+
 /// Sent only after the events are committed to the local database.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ack {

@@ -3,6 +3,7 @@
 
 mod commands;
 mod events;
+mod startup;
 mod state;
 mod tray;
 
@@ -12,7 +13,18 @@ use tauri::Manager;
 use tracing::{error, info};
 
 pub fn run() {
-    tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default();
+    // Signed updates from an internal server: only in builds made for it.
+    #[cfg(feature = "updater")]
+    {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    builder
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![startup::MINIMIZED_ARG]),
+        ))
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             // A second launch just focuses the running instance.
             if let Some(w) = app.get_webview_window("main") {
@@ -45,7 +57,11 @@ pub fn run() {
             events::bridge(app.handle().clone(), core.clone());
             events::idle_watch(core.clone());
             tray::setup(app.handle())?;
+            let ui = tauri::async_runtime::block_on(core.config()).ui;
             app.manage(CoreState(core));
+            startup::apply_autostart(app.handle(), ui.launch_at_login);
+            // The window is created hidden so that a start at sign-in never flashes it.
+            startup::show_window_unless_quiet(app.handle(), ui.start_minimized);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -59,6 +75,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::session::app_info,
+            commands::update::update_check,
+            commands::update::update_install,
             commands::network::network_list_interfaces,
             commands::network::network_refresh_interfaces,
             commands::network::network_status,

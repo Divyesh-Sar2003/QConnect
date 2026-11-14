@@ -123,10 +123,36 @@ impl Default for DiscoveryConfig {
             file_port: DEFAULT_FILE_PORT,
             interval_secs: DEFAULT_DISCOVERY_INTERVAL_SECS,
             interfaces: InterfaceSelection::default(),
-            broadcast_targets: vec![],
+            broadcast_targets: default_broadcast_targets(),
             manual_peers: vec![],
         }
     }
+}
+
+/// The office networks every new installation announces itself to, besides the
+/// network it is plugged into. Each is a /24 reached by directed broadcast, so the
+/// routers between the networks must forward it (see `docs/ops/router-udp-relay.md`).
+/// Users can switch any of them off or remove them in Network settings.
+pub const DEFAULT_BROADCAST_NETWORKS: [[u8; 3]; 7] = [
+    [192, 168, 2],
+    [192, 168, 5],
+    [10, 5, 50],
+    [192, 168, 40],
+    [192, 168, 50],
+    [192, 168, 60],
+    [192, 168, 70],
+];
+
+pub fn default_broadcast_targets() -> Vec<BroadcastTarget> {
+    DEFAULT_BROADCAST_NETWORKS
+        .iter()
+        .map(|[a, b, c]| BroadcastTarget {
+            label: format!("Office {a}.{b}.{c}.x"),
+            network: format!("{a}.{b}.{c}.0/24"),
+            broadcast: Ipv4Addr::new(*a, *b, *c, 255),
+            enabled: true,
+        })
+        .collect()
 }
 
 /// One validation problem, addressed to a specific field so the UI can highlight it.
@@ -241,6 +267,7 @@ mod tests {
     #[test]
     fn broadcast_target_mismatch_is_reported() {
         let mut c = DiscoveryConfig::default();
+        let last = c.broadcast_targets.len();
         c.broadcast_targets.push(BroadcastTarget {
             label: "VLAN 20".into(),
             network: "192.168.20.0/24".into(),
@@ -250,8 +277,32 @@ mod tests {
         let issues = c.validate();
         assert_eq!(issues.len(), 1);
         assert!(issues[0].message.contains("expected 192.168.20.255"));
-        c.broadcast_targets[0].broadcast = "192.168.20.255".parse().unwrap();
+        c.broadcast_targets[last].broadcast = "192.168.20.255".parse().unwrap();
         assert!(c.is_valid());
+    }
+
+    #[test]
+    fn default_broadcast_targets_are_valid_directed_broadcasts() {
+        let c = DiscoveryConfig::default();
+        assert!(c.is_valid(), "{:?}", c.validate());
+        let addrs: Vec<String> = c
+            .broadcast_targets
+            .iter()
+            .map(|t| t.broadcast.to_string())
+            .collect();
+        assert_eq!(
+            addrs,
+            vec![
+                "192.168.2.255",
+                "192.168.5.255",
+                "10.5.50.255",
+                "192.168.40.255",
+                "192.168.50.255",
+                "192.168.60.255",
+                "192.168.70.255"
+            ]
+        );
+        assert!(c.broadcast_targets.iter().all(|t| t.enabled));
     }
 
     #[test]

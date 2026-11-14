@@ -189,6 +189,15 @@ impl AppCore {
         let tls = TlsConfigs::build(&make_tls_identity(&key)?, trust.clone())?;
         let (peers, restricted_rx) =
             PeerManager::new(key.device_id(), tls.clone(), auth.clone(), book.clone());
+        // Per-connection intake limit (doc 05 §8): an EVENTS frame costs as many
+        // units as it carries events. Only the count is read here; the events are
+        // decoded and checked where the frame is handled.
+        peers.set_frame_cost(Arc::new(|f: &qtonz_proto::Frame| {
+            if f.ty != FrameType::Events {
+                return 0;
+            }
+            qtonz_proto::sync::EventsBatch::count(&f.payload)
+        }));
 
         let bus = EventBus::new();
         let ifaces = Arc::new(InterfaceWatcher::start(
@@ -1484,7 +1493,27 @@ impl AppCore {
                         let status = core.network_status().await;
                         core.bus.emit(CoreEvent::NetworkStatus(status));
                     }
-                    PeerEvent::Disconnected { .. } => {
+                    PeerEvent::Disconnected { device_id, reason } => {
+                        if reason.starts_with(qtonz_net::transport::connection::RATE_LIMIT_REASON) {
+                            warn!(peer = %device_id.short(), "{reason}");
+                            let now = qtonz_store::now_ms();
+                            let _ = core
+                                .store
+                                .run(move |c| {
+                                    qtonz_store::repo::audit::log(
+                                        c,
+                                        now,
+                                        "security",
+                                        "rate_limited",
+                                        Some(&device_id),
+                                        None,
+                                        Some("connection closed"),
+                                        Some(&reason),
+                                        "warn",
+                                    )
+                                })
+                                .await;
+                        }
                         {
                             let connected: std::collections::HashSet<DeviceId> = core
                                 .peers
@@ -1688,6 +1717,8 @@ mod tests {
         // Several devices on one host: each needs its own file port too.
         cfg.discovery.file_port = free_tcp_port();
         cfg.discovery.udp_broadcast = false;
+        // Tests never announce to the real office networks.
+        cfg.discovery.broadcast_targets.clear();
         cfg.save(&paths.config_path).unwrap();
         (AppCore::start(paths).await.unwrap(), udp, tcp)
     }

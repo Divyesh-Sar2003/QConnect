@@ -219,4 +219,12 @@ Still owed (needs a second machine): scenario 1 across two physical PCs, scenari
 
 ## Scenario scripts
 
-`tests/scenarios/` is populated from Phase 3 onward (two real machines required).
+`tests/scenarios/RESULTS.md` records each of the 18 specification scenarios: what was run, on what, and what is still open, with the procedure for the open ones.
+
+Hostile-input tests for the network parsers (seeded, reproducible; more rounds with the variable):
+
+```powershell
+$env:QTONZ_FUZZ_ITERS = "30000000"; cargo test -p qtonz-proto --release --test robustness
+```
+
+Dependency audits: `cargo audit` (install once with `cargo install cargo-audit --locked`) and `npm audit`.

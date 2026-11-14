@@ -2,7 +2,11 @@
 
 Decentralized, peer-to-peer internal messenger for Qtonz Infosoft Pvt Ltd. No central server, no cloud, no internet. Every employee computer is both server and client. Windows 10/11, macOS (Intel & Apple Silicon), Ubuntu.
 
-**Current status: Phase 10 complete — administration and diagnostics** (built 2026-11-14: organization policy that takes effect on every device, departments, remote reading of a device's security log by an administrator, diagnostics report). Packaging (Phase 11) is next.
+**Current status: Phase 11 — packaging, built on Windows** (2026-11-14: Windows setup program and MSI with firewall rules, start at sign-in, optional signed updater, release workflow; macOS and Ubuntu packages are configured but have not been built). Installing and deploying: [docs/ops/deployment.md](docs/ops/deployment.md). Production testing (Phase 12) is in progress: results so far, all from one Windows PC, are in [tests/scenarios/RESULTS.md](tests/scenarios/RESULTS.md) and [docs/ops/security-checklist.md](docs/ops/security-checklist.md). Guides: [user](docs/user/user-guide.md), [administrator](docs/user/admin-guide.md). It has not been tested on two computers, on macOS or on Ubuntu, and is not a 1.0 release.
+
+New installations announce themselves to the office networks 192.168.2, 192.168.5, 10.5.50, 192.168.40, 192.168.50, 192.168.60 and 192.168.70 (each `/24`) in addition to their own network; the list is editable in Network Settings.
+
+Earlier: **Phase 10 — administration and diagnostics** (built 2026-11-14: organization policy that takes effect on every device, departments, remote reading of a device's security log by an administrator, diagnostics report).
 
 Earlier: **Phase 9 — file sharing** (built 2026-11-14: files sent with messages, fetched directly from a device that has them over TLS, verified by SHA-256, resumable). Phase 8 (groups) was built the same day. Administration and diagnostics (Phase 10) is next.
 

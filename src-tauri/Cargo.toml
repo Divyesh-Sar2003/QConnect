@@ -24,6 +24,11 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-notification = "2"
 # Native "choose a file" window for attachments.
 tauri-plugin-dialog = "2"
+# Start at sign-in (registry Run key / LaunchAgent / autostart .desktop).
+tauri-plugin-autostart = "2"
+# Signed updates from an internal server. Off unless built with `--features updater`
+# and a configuration that names the server and the public key (docs/ops/deployment.md).
+tauri-plugin-updater = { version = "2", optional = true }
 # System-wide idle time for automatic "away" (Linux: X11 screen-saver extension).
 user-idle = "0.6"
 serde = { workspace = true }
@@ -31,3 +36,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
+
+[features]
+default = []
+updater = ["dep:tauri-plugin-updater"]

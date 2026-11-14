@@ -91,6 +91,10 @@ struct Inner {
     conn_events: mpsc::Sender<ConnEvent>,
     restricted_tx: mpsc::Sender<RestrictedSession>,
     restricted_active: AtomicUsize,
+    /// Inbound connections that have not finished TLS and HELLO yet.
+    handshaking: AtomicUsize,
+    /// What a received frame costs against the per-connection event rate limit.
+    frame_cost: StdMutex<Option<connection::FrameCost>>,
     running: AtomicBool,
     kick: Notify,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
@@ -103,6 +107,9 @@ pub struct PeerManager {
 }
 
 const MAX_RESTRICTED: usize = 5;
+/// Inbound handshakes in progress at once, from all addresses together (doc 05 §8).
+/// Each is also bounded in time by the TLS and HELLO timeouts.
+pub const MAX_PENDING_HANDSHAKES: usize = 64;
 const DENY_TTL: Duration = Duration::from_secs(60);
 /// Authentication failures from one address within [`DENY_TTL`] before it is refused.
 const DENY_AFTER: u32 = 3;
@@ -135,6 +142,8 @@ impl PeerManager {
             conn_events: conn_tx,
             restricted_tx,
             restricted_active: AtomicUsize::new(0),
+            handshaking: AtomicUsize::new(0),
+            frame_cost: StdMutex::new(None),
             running: AtomicBool::new(false),
             kick: Notify::new(),
             tasks: StdMutex::new(Vec::new()),
@@ -153,6 +162,15 @@ impl PeerManager {
     }
     pub fn bound_port(&self) -> Option<u16> {
         *self.inner.bound_port.lock().unwrap()
+    }
+    /// Say how many events a received frame carries, for the per-connection intake
+    /// limit. Applies to connections established after the call.
+    pub fn set_frame_cost(&self, cost: connection::FrameCost) {
+        *self.inner.frame_cost.lock().unwrap() = Some(cost);
+    }
+    /// Inbound handshakes in progress right now.
+    pub fn pending_handshakes(&self) -> usize {
+        self.inner.handshaking.load(Ordering::Relaxed)
     }
     pub fn set_presence(&self, p: Presence) {
         *self.inner.our_presence.lock().unwrap() = p;
@@ -320,8 +338,25 @@ impl PeerManager {
                             debug!(%addr, "inbound refused (deny cache / rate limit)");
                             continue;
                         }
+                        // Cap on handshakes in progress: beyond it the connection is
+                        // closed at once, before any TLS work is spent on it.
+                        let pending = me.inner.handshaking.fetch_add(1, Ordering::AcqRel);
+                        let guard = PendingGuard(me.inner.clone());
+                        if pending >= MAX_PENDING_HANDSHAKES {
+                            warn!(%addr, pending, "inbound refused: too many handshakes in progress");
+                            let _ = me.inner.events.send(PeerEvent::Attempt(ConnectionRecord {
+                                direction: "accept".into(),
+                                remote_addr: addr.to_string(),
+                                phase: "tcp".into(),
+                                ok: false,
+                                detail: Some("too many handshakes in progress".into()),
+                                claimed: None,
+                                duration_ms: 0,
+                            }));
+                            continue;
+                        }
                         let me2 = me.clone();
-                        tokio::spawn(async move { me2.handle_inbound(stream, addr).await });
+                        tokio::spawn(async move { me2.handle_inbound(stream, addr, guard).await });
                     }
                     Err(e) => {
                         warn!("accept failed: {e}");
@@ -332,7 +367,7 @@ impl PeerManager {
         })
     }
 
-    async fn handle_inbound(&self, stream: TcpStream, addr: SocketAddr) {
+    async fn handle_inbound(&self, stream: TcpStream, addr: SocketAddr, pending: PendingGuard) {
         let started = Instant::now();
         let _ = stream.set_nodelay(true);
         let mut rec = ConnectionRecord {
@@ -375,7 +410,10 @@ impl PeerManager {
         let ex_enroll = exporter(tls.get_ref().1, EXPORTER_ENROLL).unwrap_or([0u8; 32]);
         rec.phase = "hello".into();
         let mut f = framed(tls);
-        match handshake::server(&mut f, &ex, tls_id, &*self.inner.auth).await {
+        let outcome = handshake::server(&mut f, &ex, tls_id, &*self.inner.auth).await;
+        // The handshake is over, whichever way it went: free the slot.
+        drop(pending);
+        match outcome {
             Ok(HandshakeOutcome::Established(info)) => {
                 rec.phase = "established".into();
                 rec.ok = true;
@@ -618,6 +656,7 @@ impl PeerManager {
             remote,
             self.inner.our_presence.clone(),
             self.inner.conn_events.clone(),
+            self.inner.frame_cost.lock().unwrap().clone(),
         );
         let mut conns = self.inner.conns.write().await;
         if let Some(existing) = conns.get(&id).cloned() {
@@ -687,6 +726,14 @@ impl PeerManager {
                 }
             }
         });
+    }
+}
+
+/// Frees a slot in the cap on handshakes in progress when dropped.
+struct PendingGuard(Arc<Inner>);
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.0.handshaking.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -786,6 +833,133 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         false
+    }
+
+    /// A connected pair: A dials B.
+    async fn pair() -> (PeerManager, PeerManager, DeviceId, DeviceId) {
+        let ka = DeviceKey::generate();
+        let kb = DeviceKey::generate();
+        let (b, _) = make(kb.clone(), &ka, None).await;
+        b.start(0).await.unwrap();
+        let (a, _) = make(ka.clone(), &kb, b.bound_port()).await;
+        (a, b, ka.device_id(), kb.device_id())
+    }
+
+    async fn next_disconnect(rx: &mut broadcast::Receiver<PeerEvent>, of: DeviceId) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(PeerEvent::Disconnected { device_id, reason }) = rx.recv().await {
+                    if device_id == of {
+                        return reason;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("no disconnect event")
+    }
+
+    #[tokio::test]
+    async fn handshakes_in_progress_are_capped_and_slots_are_freed() {
+        let (a, b, ida, idb) = pair().await;
+        let mut rx_b = b.subscribe();
+
+        // Every slot taken (as by 64 connections that opened and then said nothing).
+        b.inner
+            .handshaking
+            .store(MAX_PENDING_HANDSHAKES, Ordering::SeqCst);
+        a.start(0).await.unwrap();
+        a.kick();
+        let refused = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(PeerEvent::Attempt(r)) = rx_b.recv().await {
+                    if !r.ok {
+                        return r.detail.unwrap_or_default();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the connection was not refused");
+        assert!(refused.contains("too many handshakes"), "{refused}");
+        assert!(!b.is_connected(&ida).await);
+        assert_eq!(
+            b.pending_handshakes(),
+            MAX_PENDING_HANDSHAKES,
+            "a refused connection must not leak or free a slot"
+        );
+
+        // Slots free again: the same peer gets in, and its own slot is returned.
+        b.inner.handshaking.store(0, Ordering::SeqCst);
+        a.reset_backoff(&idb);
+        assert!(wait_connected(&b, ida).await, "B did not accept A");
+        assert_eq!(b.pending_handshakes(), 0);
+        a.stop().await;
+        b.stop().await;
+    }
+
+    #[tokio::test]
+    async fn event_flood_is_slowed_then_disconnected() {
+        // Slow read: a frame slightly over the burst allowance pauses reading.
+        let (a, b, ida, idb) = pair().await;
+        b.set_frame_cost(Arc::new(|f: &Frame| {
+            if f.ty == FrameType::SyncDone {
+                connection::EVENT_BURST + 100
+            } else {
+                0
+            }
+        }));
+        let mut rx_b = b.subscribe();
+        a.start(0).await.unwrap();
+        a.kick();
+        assert!(wait_connected(&a, idb).await);
+        assert!(wait_connected(&b, ida).await);
+        a.send(&idb, Frame::empty(FrameType::SyncDone)).await;
+        a.send(&idb, Frame::empty(FrameType::SyncDone)).await;
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while seen.len() < 2 {
+                if let Ok(PeerEvent::Frame { device_id, .. }) = rx_b.recv().await {
+                    if device_id == ida {
+                        seen.push(Instant::now());
+                    }
+                }
+            }
+        })
+        .await
+        .expect("frames not delivered");
+        let gap = seen[1].duration_since(seen[0]);
+        // 100 events over the allowance at 200 per second is half a second.
+        assert!(
+            gap >= Duration::from_millis(400),
+            "second frame was read after {gap:?}"
+        );
+        assert!(b.is_connected(&ida).await, "slow read must not disconnect");
+        a.stop().await;
+        b.stop().await;
+
+        // Hard limit: far more than the burst plus the sustained allowance.
+        let (a, b, ida, idb) = pair().await;
+        b.set_frame_cost(Arc::new(|f: &Frame| {
+            if f.ty == FrameType::SyncDone {
+                100_000
+            } else {
+                0
+            }
+        }));
+        let mut rx_a = a.subscribe();
+        let mut rx_b = b.subscribe();
+        a.start(0).await.unwrap();
+        a.kick();
+        assert!(wait_connected(&a, idb).await);
+        assert!(wait_connected(&b, ida).await);
+        a.send(&idb, Frame::empty(FrameType::SyncDone)).await;
+        let why_b = next_disconnect(&mut rx_b, ida).await;
+        assert!(why_b.starts_with(connection::RATE_LIMIT_REASON), "{why_b}");
+        let why_a = next_disconnect(&mut rx_a, idb).await;
+        assert!(why_a.contains("ProtocolError"), "{why_a}");
+        a.stop().await;
+        b.stop().await;
     }
 
     #[tokio::test]

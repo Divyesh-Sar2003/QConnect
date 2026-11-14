@@ -38,6 +38,13 @@ function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 export const api = {
   appInfo: () => call<AppInfo>("app_info"),
 
+  /** Self-update from an internal server; `supported` is false in ordinary builds. */
+  update: {
+    check: () =>
+      call<{ supported: boolean; current: string; available: string | null; notes: string | null }>("update_check"),
+    install: () => call<void>("update_install"),
+  },
+
   network: {
     listInterfaces: () => call<NetInterface[]>("network_list_interfaces"),
     refreshInterfaces: () => call<NetInterface[]>("network_refresh_interfaces"),

@@ -14,19 +14,30 @@ bar. The application never needs Internet access.
 
 ## Windows 10/11
 
-The installer adds rules for the application executable. If discovery works one way
-only, or Test Connection fails at `tcp_connect` from other PCs, run in an elevated
-PowerShell (the app shows these with the right exe path under Network Settings ▸
+The setup program (`…-setup.exe`) adds two inbound rules for the application
+executable and removes them on uninstall. They are tied to the program, not to port
+numbers, so they keep working if the ports are changed in Network Settings; they
+apply to the **Domain** and **Private** profiles only.
+
+| Rule name | Protocol |
+|---|---|
+| `QTONZ CONNECT (UDP discovery)` | UDP |
+| `QTONZ CONNECT (TCP messaging and files)` | TCP |
+
+The MSI does not add them. For MSI or Group Policy deployments, or to repair a PC, run
+`scripts/windows/firewall-rules.ps1` in an elevated PowerShell (`-Remove` deletes the
+rules; `-Program` names the executable if it is not in the default folder). The same
+thing by hand (the app shows these with the right path under Network Settings ▸
 Interfaces ▸ Firewall & OS permissions):
 
 ```powershell
-netsh advfirewall firewall add rule name="QTONZ CONNECT Discovery (UDP)" dir=in action=allow protocol=UDP localport=37020 program="C:\Program Files\QTONZ CONNECT\QTONZ CONNECT.exe" profile=any
-netsh advfirewall firewall add rule name="QTONZ CONNECT Messaging (TCP)" dir=in action=allow protocol=TCP localport=37021 program="C:\Program Files\QTONZ CONNECT\QTONZ CONNECT.exe" profile=any
-netsh advfirewall firewall add rule name="QTONZ CONNECT Files (TCP)"     dir=in action=allow protocol=TCP localport=37022 program="C:\Program Files\QTONZ CONNECT\QTONZ CONNECT.exe" profile=any
+netsh advfirewall firewall add rule name="QTONZ CONNECT (UDP discovery)" dir=in action=allow protocol=UDP program="C:\Program Files\QTONZ CONNECT\qtonz-connect.exe" profile=domain,private
+netsh advfirewall firewall add rule name="QTONZ CONNECT (TCP messaging and files)" dir=in action=allow protocol=TCP program="C:\Program Files\QTONZ CONNECT\qtonz-connect.exe" profile=domain,private
 ```
 
-Office networks should be classified as **Private** (Settings ▸ Network ▸ properties);
-the Public profile blocks most inbound traffic regardless of rules.
+Office networks should be classified as **Private** or **Domain** (Settings ▸ Network ▸
+properties). On a network Windows calls **Public** the rules above deliberately do not
+apply, and other computers cannot reach this one.
 
 ## macOS
 

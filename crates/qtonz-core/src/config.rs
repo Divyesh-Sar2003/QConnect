@@ -7,7 +7,9 @@ use std::path::Path;
 use tracing::{info, warn};
 use ts_rs::TS;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+/// 2: the default office broadcast networks were introduced; a settings file from
+/// version 1 gets them added once (see `AppConfig::load_or_create`).
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
 #[serde(rename_all = "snake_case")]
@@ -34,8 +36,10 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: Theme::System,
-            start_minimized: false,
-            launch_at_login: false,
+            // A messenger that is not running receives nothing, so installed builds
+            // start at sign-in and, when started that way, stay in the tray.
+            start_minimized: true,
+            launch_at_login: true,
             notifications_enabled: true,
             notification_sound: true,
         }
@@ -122,6 +126,23 @@ impl AppConfig {
                         if cfg.device_name.trim().is_empty() {
                             cfg.device_name = default_device_name();
                         }
+                        if cfg.schema_version < 2 {
+                            // Settings saved before the default office networks
+                            // existed: add the ones not already listed, once. After
+                            // this the user's list is theirs; removals stay removed.
+                            for t in qtonz_net::config::default_broadcast_targets() {
+                                if !cfg
+                                    .discovery
+                                    .broadcast_targets
+                                    .iter()
+                                    .any(|x| x.broadcast == t.broadcast)
+                                {
+                                    cfg.discovery.broadcast_targets.push(t);
+                                }
+                            }
+                            cfg.schema_version = CONFIG_SCHEMA_VERSION;
+                            cfg.save(path)?;
+                        }
                         Ok(cfg)
                     }
                     Err(e) => {
@@ -204,6 +225,33 @@ mod tests {
         let cfg = AppConfig::load_or_create(&path).unwrap();
         assert_eq!(cfg.device_name, "bom-pc");
         assert!(!dir.path().join("config.json.bad").exists());
+    }
+
+    #[test]
+    fn version_1_settings_gain_the_default_networks_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        // An older file: one network of the user's own, which is also a default.
+        std::fs::write(
+            &path,
+            r#"{"schema_version": 1, "device_name": "old-pc", "discovery": {"broadcast_targets": [
+                {"label": "Mine", "network": "192.168.40.0/24", "broadcast": "192.168.40.255", "enabled": false}
+            ]}}"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load_or_create(&path).unwrap();
+        assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
+        let t = &cfg.discovery.broadcast_targets;
+        assert_eq!(t.len(), 7, "six added, the user's own entry kept");
+        assert_eq!(t[0].label, "Mine");
+        assert!(!t[0].enabled, "the user's choice is not overridden");
+
+        // Removing one afterwards sticks: the addition happens only once.
+        let mut edited = cfg.clone();
+        edited.discovery.broadcast_targets.truncate(1);
+        edited.save(&path).unwrap();
+        let again = AppConfig::load_or_create(&path).unwrap();
+        assert_eq!(again.discovery.broadcast_targets.len(), 1);
     }
 
     #[test]

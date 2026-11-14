@@ -21,7 +21,7 @@
         "center": true,
         "resizable": true,
         "decorations": true,
-        "visible": true
+        "visible": false
       }
     ],
     "security": {
@@ -49,10 +49,16 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "copyright": "Copyright © 2026 Qtonz Infosoft Pvt Ltd",
     "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller"
+      },
       "nsis": {
-        "installMode": "currentUser",
-        "languages": ["English"]
+        "installMode": "perMachine",
+        "languages": ["English"],
+        "displayLanguageSelector": false,
+        "installerHooks": "windows/hooks.nsh"
       }
     },
     "macOS": {
@@ -60,7 +66,11 @@
     },
     "linux": {
       "deb": {
-        "depends": []
+        "depends": ["libxss1"],
+        "postInstallScript": "linux/postinst.sh"
+      },
+      "rpm": {
+        "depends": ["libXScrnSaver"]
       }
     }
   }

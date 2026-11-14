@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://updates.intranet.example/qtonz-connect/latest.json"],
+      "pubkey": "PASTE THE PUBLIC KEY PRINTED BY: npm run tauri signer generate"
+    }
+  }
+}

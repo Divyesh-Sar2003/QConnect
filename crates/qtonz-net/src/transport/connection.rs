@@ -33,6 +33,82 @@ pub enum ConnEvent {
     },
 }
 
+/// How many rate-limited units (events) a received frame carries. Supplied by the
+/// layer that understands frame bodies; frames that cost 0 are never limited.
+pub type FrameCost = Arc<dyn Fn(&Frame) -> u32 + Send + Sync>;
+
+/// Events a peer may deliver per second in the long run (doc 05 §8, soft limit).
+pub const SOFT_EVENTS_PER_SEC: u32 = 200;
+/// Events a peer may deliver at once before the soft limit starts to apply. A device
+/// catching another up on its history sends thousands at once, legitimately.
+pub const EVENT_BURST: u32 = 20_000;
+/// Sustained rate above which the connection is closed (doc 05 §8, hard limit).
+pub const HARD_EVENTS_PER_SEC: u32 = 1_000;
+const HARD_WINDOW: Duration = Duration::from_secs(30);
+/// Start of the close reason when the hard limit closed a connection.
+pub const RATE_LIMIT_REASON: &str = "event rate limit exceeded";
+/// Longest single pause; well under the heartbeat timeout.
+const MAX_PAUSE: Duration = Duration::from_secs(8);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Proceed,
+    /// Do not read from this connection for this long ("slow read"): the peer's own
+    /// TCP send buffer fills and it is held back, without delaying other peers.
+    Pause(Duration),
+    /// The peer keeps exceeding the hard limit: close the connection.
+    Disconnect,
+}
+
+/// Per-connection intake limiter for events. Pure: time is passed in.
+#[derive(Debug)]
+pub struct ReadLimiter {
+    tokens: f64,
+    last: Instant,
+    window_start: Instant,
+    window_count: u64,
+}
+
+impl ReadLimiter {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            tokens: EVENT_BURST as f64,
+            last: now,
+            window_start: now,
+            window_count: 0,
+        }
+    }
+
+    /// Account for `n` units received at `now`.
+    pub fn on(&mut self, n: u32, now: Instant) -> Verdict {
+        if n == 0 {
+            return Verdict::Proceed;
+        }
+        // Hard limit: more than the burst plus HARD_EVENTS_PER_SEC for a whole window.
+        if now.duration_since(self.window_start) >= HARD_WINDOW {
+            self.window_start = now;
+            self.window_count = 0;
+        }
+        self.window_count += n as u64;
+        let hard = EVENT_BURST as u64 + HARD_EVENTS_PER_SEC as u64 * HARD_WINDOW.as_secs();
+        if self.window_count > hard {
+            return Verdict::Disconnect;
+        }
+        // Soft limit: a bucket that refills at SOFT_EVENTS_PER_SEC.
+        let refill = now.duration_since(self.last).as_secs_f64() * SOFT_EVENTS_PER_SEC as f64;
+        self.tokens = (self.tokens + refill).min(EVENT_BURST as f64);
+        self.last = now;
+        if self.tokens >= n as f64 {
+            self.tokens -= n as f64;
+            return Verdict::Proceed;
+        }
+        let deficit = n as f64 - self.tokens;
+        self.tokens = 0.0;
+        let pause = Duration::from_secs_f64(deficit / SOFT_EVENTS_PER_SEC as f64);
+        Verdict::Pause(pause.min(MAX_PAUSE))
+    }
+}
+
 /// Handle to a running connection.
 #[derive(Clone)]
 pub struct ConnHandle {
@@ -86,6 +162,7 @@ pub fn spawn<S>(
     remote: std::net::SocketAddr,
     our_presence: Arc<Mutex<Presence>>,
     events: mpsc::Sender<ConnEvent>,
+    cost: Option<FrameCost>,
 ) -> ConnHandle
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -125,6 +202,7 @@ where
     let ev = events.clone();
     tokio::spawn(async move {
         let mut last_rx = Instant::now();
+        let mut limiter = ReadLimiter::new(Instant::now());
         let mut seq: u32 = 0;
         let mut ping_sent: Option<(u32, Instant)> = None;
         let mut hb = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
@@ -173,7 +251,27 @@ where
                                 break r;
                             }
                             _ => {
+                                let units = cost.as_ref().map_or(0, |c| c(&frame));
                                 let _ = ev.send(ConnEvent::Frame { device_id, frame }).await;
+                                match limiter.on(units, Instant::now()) {
+                                    Verdict::Proceed => {}
+                                    Verdict::Pause(d) => {
+                                        debug!(%device_id, units, pause_ms = d.as_millis() as u64, "event rate over the soft limit: slow read");
+                                        tokio::select! {
+                                            _ = reader_cancel.cancelled() => break "closed locally".into(),
+                                            _ = tokio::time::sleep(d) => {}
+                                        }
+                                        // Our own pause is not the peer's silence.
+                                        last_rx = Instant::now();
+                                    }
+                                    Verdict::Disconnect => {
+                                        if let Ok(f) = Frame::new(FrameType::Bye, &Bye { reason: ByeReason::ProtocolError }) {
+                                            let _ = tx_hb.send(f).await;
+                                            tokio::time::sleep(Duration::from_millis(50)).await;
+                                        }
+                                        break format!("{RATE_LIMIT_REASON}: more than {HARD_EVENTS_PER_SEC} events per second sustained");
+                                    }
+                                }
                             }
                         }
                     }
@@ -201,5 +299,64 @@ where
         cancel,
         rtt_ms,
         presence: peer_presence,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_burst_is_free_then_the_soft_limit_pauses_in_proportion() {
+        let t0 = Instant::now();
+        let mut l = ReadLimiter::new(t0);
+        // Catching up: the whole burst allowance at once is fine.
+        assert_eq!(l.on(EVENT_BURST, t0), Verdict::Proceed);
+        // The next 400 events are two seconds' worth at the soft rate.
+        assert_eq!(l.on(400, t0), Verdict::Pause(Duration::from_secs(2)));
+        // A very large frame is paused for the capped time only.
+        assert_eq!(l.on(5_000, t0), Verdict::Pause(MAX_PAUSE));
+        // Frames that carry no events are never limited.
+        assert_eq!(l.on(0, t0), Verdict::Proceed);
+    }
+
+    #[test]
+    fn ordinary_traffic_is_never_paused_and_the_bucket_refills() {
+        let t0 = Instant::now();
+        let mut l = ReadLimiter::new(t0);
+        assert_eq!(l.on(EVENT_BURST, t0), Verdict::Proceed);
+        // 100 events per second for a minute, right after an exhausted burst.
+        for s in 1..=60 {
+            let now = t0 + Duration::from_secs(s);
+            assert_eq!(l.on(100, now), Verdict::Proceed, "second {s}");
+        }
+        // After a quiet period the full burst is available again.
+        let later = t0 + Duration::from_secs(60 + 200);
+        assert_eq!(l.on(EVENT_BURST, later), Verdict::Proceed);
+    }
+
+    #[test]
+    fn a_sustained_flood_is_disconnected() {
+        let t0 = Instant::now();
+        let mut l = ReadLimiter::new(t0);
+        let mut verdicts = Vec::new();
+        // 10 000 events every second: ten times the hard limit.
+        for s in 0..10 {
+            verdicts.push(l.on(10_000, t0 + Duration::from_secs(s)));
+        }
+        assert_eq!(verdicts[0], Verdict::Proceed);
+        assert!(matches!(verdicts[2], Verdict::Pause(_)));
+        assert!(verdicts.contains(&Verdict::Disconnect));
+        // The fastest a paused, honest sender can go stays under the hard limit:
+        // one maximum pause per frame of 5 000 events is 625 events per second.
+        let mut l = ReadLimiter::new(t0);
+        let mut now = t0;
+        for _ in 0..40 {
+            match l.on(5_000, now) {
+                Verdict::Pause(d) => now += d,
+                Verdict::Proceed => {}
+                Verdict::Disconnect => panic!("an honest sender was disconnected"),
+            }
+        }
     }
 }

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into the generated Info.plist of the macOS bundle. -->
+<plist version="1.0">
+<dict>
+  <!-- macOS 11+ asks the user before an application may talk to devices on the local
+       network. Without this text the prompt has no explanation and may be denied;
+       without the permission, discovery and every connection fail. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>QTONZ CONNECT finds your colleagues' computers on the office network and exchanges messages and files with them directly. It does not use the internet.</string>
+  <!-- A messenger that keeps running in the menu bar when its window is closed. -->
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.business</string>
+</dict>
+</plist>
