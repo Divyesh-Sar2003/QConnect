@@ -65,6 +65,8 @@ pub struct AppCore {
     pub(crate) book: Arc<CoreAddressBook>,
     pub(crate) peers: PeerManager,
     pub(crate) sync: Arc<qtonz_sync::SyncEngine>,
+    /// Groups that just received events (feeds the group relay task).
+    pub(crate) relay_tx: mpsc::UnboundedSender<qtonz_proto::ConversationId>,
     /// Our own presence (user choice + idle).
     pub(crate) presence: StdMutex<crate::chat::PresenceState>,
     /// Latest presence of each connected device.
@@ -200,6 +202,8 @@ impl AppCore {
             local.employee_id.clone(),
         ));
 
+        let (relay_tx, relay_rx) = mpsc::unbounded_channel();
+
         let core = Arc::new(Self {
             paths,
             config: RwLock::new(config.clone()),
@@ -215,6 +219,7 @@ impl AppCore {
             book,
             peers,
             sync,
+            relay_tx,
             presence: StdMutex::new(Default::default()),
             peer_presence: StdMutex::new(HashMap::new()),
             has_org_key: AtomicBool::new(has_org_key),
@@ -238,6 +243,7 @@ impl AppCore {
         core.spawn_learned_consumer(learned_rx);
         core.spawn_restricted_consumer(restricted_rx);
         core.spawn_queue_ticker();
+        core.spawn_group_relay(relay_rx);
         core.spawn_auto_backup();
         core.refresh_unicast_targets().await;
         if let Err(e) = core.peers.start(config.discovery.messaging_port).await {
@@ -1806,6 +1812,243 @@ mod tests {
 
         a.shutdown().await;
         n.shutdown().await;
+    }
+
+    /// Enroll one more device into A's organization and wait until it is connected to A.
+    async fn join_org(
+        a: &Arc<AppCore>,
+        dir: &std::path::Path,
+        device: &str,
+        employee: &str,
+        display: &str,
+    ) -> Arc<AppCore> {
+        let ta = a.config().await.discovery.messaging_port;
+        let (n, _, _) = core_with(dir, device).await;
+        n.enroll_start(JoinRequest {
+            employee_id: employee.into(),
+            display_name: display.into(),
+            admin_host: Some("127.0.0.1".into()),
+            admin_port: Some(ta),
+            token: None,
+        })
+        .await
+        .unwrap();
+        let mut request_id = None;
+        for _ in 0..100 {
+            if let Some(p) = a
+                .pending_enrollments()
+                .await
+                .into_iter()
+                .find(|p| p.row.requested_employee.as_deref() == Some(employee))
+            {
+                request_id = Some(p.row.request_id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        a.admin_approve(
+            &request_id.expect("pending request"),
+            AuthorizationRequest {
+                employee_id: "".into(),
+                display_name: "".into(),
+                department_id: "DEV".into(),
+                designation: "Engineer".into(),
+                roles: vec![],
+                device_name: "".into(),
+                platform: "".into(),
+                expires_days: None,
+            },
+        )
+        .await
+        .unwrap();
+        let n2 = n.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let n = n2.clone();
+                    Box::pin(async move { n.connected_peers().await.len() == 1 })
+                },
+                20
+            )
+            .await,
+            "{employee} did not connect"
+        );
+        n
+    }
+
+    async fn until<F, Fut>(what: &str, secs: u64, mut f: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        for _ in 0..(secs * 10) {
+            if f().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timed out waiting for: {what}");
+    }
+
+    /// Phase 8 on one host with three devices in a star (B and C each connect only to
+    /// A): group creation, relay of a member's message through A, roles, rename,
+    /// change notices, a mention overriding mute, removal and leaving.
+    #[tokio::test]
+    async fn groups_relay_roles_mentions_and_removal() {
+        use crate::api::messaging::CreateGroupRequest;
+        let (da, db, dc) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        until("B knows Carol from the directory", 15, || async {
+            b.users().await.iter().any(|u| u.employee_id == "QT-0003")
+        })
+        .await;
+
+        let gid = a
+            .create_group(CreateGroupRequest {
+                name: "Design".into(),
+                description: "Screens and flows".into(),
+                members: vec!["QT-0002".into(), "QT-0003".into()],
+                permissions: None,
+            })
+            .await
+            .unwrap();
+        assert!(a
+            .create_group(CreateGroupRequest {
+                name: "  ".into(),
+                description: String::new(),
+                members: vec![],
+                permissions: None,
+            })
+            .await
+            .is_err());
+        assert!(a
+            .create_group(CreateGroupRequest {
+                name: "X".into(),
+                description: String::new(),
+                members: vec!["QT-9999".into()],
+                permissions: None,
+            })
+            .await
+            .is_err());
+        for (who, core) in [("B", &b), ("C", &c)] {
+            until(&format!("{who} has the group"), 10, || async {
+                core.conversations()
+                    .await
+                    .iter()
+                    .any(|v| v.row.kind == "group" && v.display_title == "Design" && v.i_am_member)
+            })
+            .await;
+        }
+        let info = c.group_info(&gid).await.unwrap();
+        assert_eq!(info.members.len(), 3);
+        assert_eq!(info.my_role.as_deref(), Some("member"));
+        assert_eq!(info.created_by, "QT-0001");
+        assert_eq!(info.description, "Screens and flows");
+
+        // B and C are not connected to each other: B's message reaches C through A.
+        assert_eq!(b.connected_peers().await.len(), 1);
+        assert_eq!(c.connected_peers().await.len(), 1);
+        b.send_message(&gid, "hello team", None).await.unwrap();
+        wait_texts(&a, &gid, &["hello team"], 10).await;
+        wait_texts(&c, &gid, &["hello team"], 15).await;
+        assert_eq!(
+            c.dump_events(&gid).await.unwrap(),
+            a.dump_events(&gid).await.unwrap()
+        );
+
+        // Members cannot administer; an administrator can hand the role on.
+        assert!(c.group_add_member(&gid, "QT-0002").await.is_err());
+        assert!(b
+            .group_update(&gid, Some("Mine".into()), None, None)
+            .await
+            .is_err());
+        a.group_set_admin(&gid, "QT-0002", true).await.unwrap();
+        until("B is an administrator", 10, || async {
+            b.group_info(&gid).await.unwrap().my_role.as_deref() == Some("admin")
+        })
+        .await;
+        b.group_update(&gid, Some("Design Team".into()), None, None)
+            .await
+            .unwrap();
+        until("C sees the new name (relayed)", 15, || async {
+            c.group_info(&gid).await.unwrap().name == "Design Team"
+        })
+        .await;
+        let kinds: Vec<String> = c
+            .group_notices(&gid)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.kind)
+            .collect();
+        assert_eq!(kinds, vec!["created", "admin_granted", "renamed"]);
+
+        // A mention notifies even in a muted conversation; other messages do not.
+        c.set_conversation_muted(&gid, true).await.unwrap();
+        b.set_conversation_muted(&gid, true).await.unwrap();
+        a.send_message_with(
+            &gid,
+            "@Carol please review",
+            None,
+            &["QT-0003".into(), "QT-7777".into()],
+        )
+        .await
+        .unwrap();
+        wait_texts(&c, &gid, &["hello team", "@Carol please review"], 10).await;
+        let note = c.notification_for(&gid).await.expect("mention notifies");
+        assert_eq!(note.title, "Admin mentioned you in Design Team");
+        assert!(
+            b.notification_for(&gid).await.is_none(),
+            "B is muted and not mentioned"
+        );
+        let last = c.messages(&gid, None, 10).await.unwrap().pop().unwrap();
+        assert_eq!(last.mentions, vec!["QT-0003".to_string()]);
+
+        // Carol is removed: she learns of it, keeps the history, receives nothing more.
+        a.group_remove_member(&gid, "QT-0003").await.unwrap();
+        until("C knows it was removed", 10, || async {
+            c.conversations()
+                .await
+                .iter()
+                .any(|v| v.row.conversation_id.to_string() == gid && !v.i_am_member)
+        })
+        .await;
+        assert!(c.send_message(&gid, "still here?", None).await.is_err());
+        a.send_message(&gid, "after Carol left", None)
+            .await
+            .unwrap();
+        wait_texts(
+            &b,
+            &gid,
+            &["hello team", "@Carol please review", "after Carol left"],
+            10,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(
+            texts(&c, &gid).await,
+            vec!["hello team", "@Carol please review"],
+            "nothing after the removal reaches the removed member"
+        );
+        assert_eq!(a.network_status().await.pending_messages, 0);
+
+        // Leaving: fine while another administrator remains; the last one out too.
+        b.group_leave(&gid).await.unwrap();
+        until("A sees B gone", 10, || async {
+            a.group_info(&gid).await.unwrap().members.len() == 1
+        })
+        .await;
+        a.group_leave(&gid).await.unwrap();
+        assert!(a.group_info(&gid).await.unwrap().my_role.is_none());
+
+        for core in [a, b, c] {
+            core.shutdown().await;
+        }
     }
 
     async fn presence_seen_by(core: &Arc<AppCore>, want: u8, secs: u64) -> bool {

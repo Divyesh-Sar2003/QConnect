@@ -24,8 +24,8 @@ use qtonz_proto::events::{
     AdminChange, Event, EventKind, GroupCreated, GroupPermissions, GroupUpdated, MemberChange,
 };
 use qtonz_proto::{ConversationId, EventId};
-use qtonz_store::repo::groups::{self, GroupMeta, MemberInterval};
 use qtonz_store::repo::events as ev;
+use qtonz_store::repo::groups::{self, GroupMeta, MemberInterval};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -351,7 +351,15 @@ pub fn apply_control(
     let new_perms = serde_json::to_string(&r.permissions).unwrap_or_else(|_| "{}".into());
     let history_changed = old_intervals != r.intervals || old_perms != new_perms;
     let accepted = r.verdicts.iter().filter(|(_, ok)| *ok).count() as u64;
-    groups::replace_state(conn, conv, &r.meta, &r.intervals, &new_perms, accepted, now_ms)?;
+    groups::replace_state(
+        conn,
+        conv,
+        &r.meta,
+        &r.intervals,
+        &new_perms,
+        accepted,
+        now_ms,
+    )?;
     for ((e, was), (_, ok)) in stored.iter().zip(r.verdicts.iter()) {
         let want = if *ok { ev::APPLIED } else { ev::REJECTED };
         if *was != want {
@@ -394,10 +402,21 @@ mod tests {
                 admins: vec![EmployeeId::new(creator)],
                 permissions: perms,
             };
-            l.push_with_id(EventId(conv.0), creator, EventKind::GroupCreated, cbor::encode(&body).unwrap());
+            l.push_with_id(
+                EventId(conv.0),
+                creator,
+                EventKind::GroupCreated,
+                cbor::encode(&body).unwrap(),
+            );
             l
         }
-        fn push_with_id(&mut self, id: EventId, author: &str, kind: EventKind, body: Vec<u8>) -> EventId {
+        fn push_with_id(
+            &mut self,
+            id: EventId,
+            author: &str,
+            kind: EventKind,
+            body: Vec<u8>,
+        ) -> EventId {
             self.lamport += 1;
             self.events.push(Event {
                 id,
@@ -454,7 +473,10 @@ mod tests {
         let r = l.run();
         assert!(r.created);
         assert_eq!(r.meta.name, "Design");
-        assert_eq!(current(&r), vec![pair("A", ROLE_ADMIN), pair("B", ROLE_MEMBER)]);
+        assert_eq!(
+            current(&r),
+            vec![pair("A", ROLE_ADMIN), pair("B", ROLE_MEMBER)]
+        );
 
         let add_c = l.member("A", EventKind::MemberAdded, "C");
         let b_adds = l.member("B", EventKind::MemberAdded, "D"); // B is not an admin
@@ -467,13 +489,25 @@ mod tests {
         assert!(ok(&r, b_adds_again) && !ok(&r, c_removes_d) && ok(&r, d_leaves));
         assert_eq!(
             current(&r),
-            vec![pair("A", ROLE_ADMIN), pair("B", ROLE_ADMIN), pair("C", ROLE_MEMBER)]
+            vec![
+                pair("A", ROLE_ADMIN),
+                pair("B", ROLE_ADMIN),
+                pair("C", ROLE_MEMBER)
+            ]
         );
         // B has two periods (member, then admin); D joined and left.
-        let b: Vec<_> = r.intervals.iter().filter(|i| i.employee_id == "B").collect();
+        let b: Vec<_> = r
+            .intervals
+            .iter()
+            .filter(|i| i.employee_id == "B")
+            .collect();
         assert_eq!(b.len(), 2);
         assert_eq!(b[0].left_lamport, Some(b[1].joined_lamport));
-        let d: Vec<_> = r.intervals.iter().filter(|i| i.employee_id == "D").collect();
+        let d: Vec<_> = r
+            .intervals
+            .iter()
+            .filter(|i| i.employee_id == "D")
+            .collect();
         assert_eq!(d.len(), 1);
         assert!(d[0].left_lamport.is_some());
     }
@@ -485,7 +519,10 @@ mod tests {
         let leave = l.member("A", EventKind::MemberRemoved, "A");
         let r = l.run();
         assert!(!ok(&r, revoke_self), "last admin cannot be revoked");
-        assert!(!ok(&r, leave), "last admin cannot leave while others remain");
+        assert!(
+            !ok(&r, leave),
+            "last admin cannot leave while others remain"
+        );
         // With a second admin both become possible, but not for both of them.
         let grant = l.admin("A", EventKind::AdminGranted, "B");
         let a_leaves = l.member("A", EventKind::MemberRemoved, "A");
@@ -515,7 +552,13 @@ mod tests {
         let r1 = l.run();
         // Exactly one wins, whichever sorts first; the loser was no longer a member.
         assert!(ok(&r1, x) != ok(&r1, y));
-        assert_eq!(current(&r1).iter().filter(|(_, role)| role == ROLE_ADMIN).count(), 1);
+        assert_eq!(
+            current(&r1)
+                .iter()
+                .filter(|(_, role)| role == ROLE_ADMIN)
+                .count(),
+            1
+        );
         // The result does not depend on anything but the set of events.
         let again = replay(&l.conv, &l.events);
         assert_eq!(r1, again);

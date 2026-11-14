@@ -34,6 +34,32 @@ Phase 5 coverage:
 | `qtonz-net::transport` | TLS: trusted pair with matching exporters, unknown client refused unless enrollment is open; handshake: mutual Established, unknown client Restricted, HELLO replayed under another exporter rejected; manager: two managers connect, exchange a frame, keep exactly one connection, observe BYE and reconnect; untrusted dialer refused at TLS |
 | `qtonz-core` | Authenticator: authorized HELLO round trip, learned authorization, replay, id mismatch, revocation, unenrolled → Restricted, foreign organization; **end to end**: create organization → join with SAS (same code on both sides) → approve → both sides connected over TLS → directory v2 on the new device → revoke → link dropped within 2 s, no reconnect, audit trail present |
 
+Phase 8 coverage:
+
+| Crate | What is tested |
+|---|---|
+| `qtonz-store` | Group state: membership periods, role at a Lamport value, member bounds (first joined, left for good), current members, ever-member lookup |
+| `qtonz-sync::group` | Replay: creation, add/remove/roles, non-admin changes rejected, leaving allowed, a group never loses its last administrator, the last person may leave, two administrators removing each other concurrently, member-invite permission and its history, forged or missing creation |
+| `qtonz-sync::engine` | Group delivery to every member device with delivered-some / delivered-all; refused changes not stored; history on join off (newcomer sees nothing earlier, also not from other members) and on; administrator deletes a member's message; nothing after removal reaches the removed member; relay through a third member including a rename; removal arriving after the removed member's messages rebuilds the view identically on all devices and keeps stars; an unknown group fetched by a partial offer, refused to a non-member; **four employees, 400 random steps × 3 seeds of messages, renames, additions, removals and role changes with link drops → identical members, name, log and view on every current member, always an administrator, nobody wrong about their own membership** |
+| `qtonz-core` | Three enrolled devices over TLS in a star: group creation with validation, message relayed between two members that are not connected to each other, logs equal, members cannot administer, role handed on, rename seen through relay, change notices, mention notifies in a muted group and non-members are dropped from mentions, removal (former member keeps history, cannot send, receives nothing more), leaving |
+
+## Manual verification (Phase 8) — desktop app and two CLI peers on one PC
+
+As for Phase 7, with a third data directory `Q` (ports 47720–47722) enrolled as QT-0003. Let P talk to the administrator once more after Q is enrolled (`peers --seconds 6`) so that it has Q in its directory, then with the app closed:
+
+```powershell
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P group create --name "Design Review" --member QT-0001 --member QT-0003 --share-history
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P group send <group-id> "Kickoff notes are ready."
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/P tail      # terminal 1
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/Q tail      # terminal 2
+$env:QTONZ_DATA_DIR = (Resolve-Path .qtonz-dev/D); npm run tauri dev   # terminal 3
+cargo run -p qtonz-cli -- --data-dir .qtonz-dev/Q group info <group-id>   # after changes in the app
+```
+
+Done on 2026-11-14: the group and its message appeared in the app on start; Q, which is connected only to the app, received the group through it; a message with `@Carol Design` picked from the suggestions reached both peers; after P made the app's user an administrator, the app renamed the group and removed QT-0003, and Q then reported "you are: not a member any more"; a second group created in the app reached both peers with its first message.
+
+Still owed: several PCs, larger groups, two desktop apps in one group (typing, read ticks, notices on both screens).
+
 Phase 7 coverage:
 
 | Crate | What is tested |

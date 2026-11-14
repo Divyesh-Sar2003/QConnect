@@ -231,7 +231,9 @@ pub fn control(conn: &Connection, conv: &ConversationId) -> Result<Vec<(Event, i
     let mut st = conn.prepare(&format!(
         "SELECT {COLS}, applied FROM events WHERE conversation_id = ?1 AND {CONTROL_KINDS} ORDER BY lamport, created_ms, id"
     ))?;
-    let rows = st.query_map(params![conv], |r| Ok((row_to_event(r)?, r.get::<_, i64>(10)?)))?;
+    let rows = st.query_map(params![conv], |r| {
+        Ok((row_to_event(r)?, r.get::<_, i64>(10)?))
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -267,14 +269,19 @@ pub fn has_content_from(
 /// Mark every content event of the conversation as unapplied (before a rebuild).
 pub fn reset_content(conn: &Connection, conv: &ConversationId) -> Result<usize, StoreError> {
     Ok(conn.execute(
-        &format!("UPDATE events SET applied = 0 WHERE conversation_id = ?1 AND NOT ({CONTROL_KINDS})"),
+        &format!(
+            "UPDATE events SET applied = 0 WHERE conversation_id = ?1 AND NOT ({CONTROL_KINDS})"
+        ),
         params![conv],
     )?)
 }
 
 /// Every event of a conversation, group-control events first, then display order.
 /// This is the order in which a device that has nothing yet should receive them.
-pub fn all_control_first(conn: &Connection, conv: &ConversationId) -> Result<Vec<Event>, StoreError> {
+pub fn all_control_first(
+    conn: &Connection,
+    conv: &ConversationId,
+) -> Result<Vec<Event>, StoreError> {
     let mut st = conn.prepare(&format!(
         "SELECT {COLS} FROM events WHERE conversation_id = ?1 ORDER BY ({CONTROL_KINDS}) DESC, lamport, created_ms, id"
     ))?;

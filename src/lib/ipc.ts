@@ -110,6 +110,31 @@ export const api = {
     setTyping: (conversationId: string, typing: boolean) => call<void>("typing_set", { conversationId, typing }),
   },
 
+  groups: {
+    /** Resolves to the new group's conversation id. */
+    create: (req: T.CreateGroupRequest) => call<string>("groups_create", { req }),
+    info: (conversationId: string) => call<T.GroupInfo>("groups_info", { conversationId }),
+    /** Administrators only. Pass only what changes. */
+    update: (
+      conversationId: string,
+      change: { name?: string; description?: string; permissions?: T.GroupPermissionsView },
+    ) =>
+      call<void>("groups_update", {
+        conversationId,
+        name: change.name ?? null,
+        description: change.description ?? null,
+        permissions: change.permissions ?? null,
+      }),
+    addMember: (conversationId: string, employeeId: string) =>
+      call<void>("groups_add_member", { conversationId, employeeId }),
+    /** Remove someone, or leave by passing your own employee id. */
+    removeMember: (conversationId: string, employeeId: string) =>
+      call<void>("groups_remove_member", { conversationId, employeeId }),
+    setAdmin: (conversationId: string, employeeId: string, admin: boolean) =>
+      call<void>("groups_set_admin", { conversationId, employeeId, admin }),
+    notices: (conversationId: string) => call<T.GroupNotice[]>("groups_notices", { conversationId }),
+  },
+
   presence: {
     get: () => call<T.OwnPresence>("presence_get"),
     set: (presence: T.PresenceName) => call<T.OwnPresence>("presence_set", { presence }),
@@ -119,8 +144,8 @@ export const api = {
     list: (conversationId: string, beforeLamport: number | null = null, limit = 100) =>
       call<T.MessageRow[]>("messages_list", { conversationId, beforeLamport, limit }),
     /** Resolves to the new message id. Offline recipients get it when they connect. */
-    send: (conversationId: string, text: string, replyTo: string | null = null) =>
-      call<string>("messages_send", { conversationId, text, replyTo }),
+    send: (conversationId: string, text: string, replyTo: string | null = null, mentions: string[] = []) =>
+      call<string>("messages_send", { conversationId, text, replyTo, mentions }),
     edit: (conversationId: string, messageId: string, text: string) =>
       call<void>("messages_edit", { conversationId, messageId, text }),
     delete: (conversationId: string, messageId: string) =>

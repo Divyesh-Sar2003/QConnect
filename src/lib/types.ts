@@ -556,8 +556,70 @@ export interface ConversationView {
   peer_employee: string | null;
   display_title: string;
   peer_connected: boolean;
-  /** The other side has read everything up to this Lamport value. */
+  /** DM: the other side has read up to this Lamport value. Group: every other member has. */
   read_by_others: number;
+  /** False for a group you left or were removed from: readable, but nothing can be sent. */
+  i_am_member: boolean;
+}
+
+/* ---- Phase 8: groups ---- */
+
+export interface GroupPermissionsView {
+  /** Members (not only administrators) may add people. */
+  allow_member_invite: boolean;
+  /** Members may post; when false only administrators can. */
+  allow_member_post: boolean;
+  /** People who join receive what was said before they joined. */
+  share_history_on_join: boolean;
+}
+
+export type GroupRole = "admin" | "member";
+
+export interface GroupMemberView {
+  employee_id: string;
+  display_name: string;
+  role: GroupRole;
+}
+
+export interface GroupInfo {
+  conversation_id: string;
+  name: string;
+  description: string;
+  created_by: string;
+  created_ms: number;
+  permissions: GroupPermissionsView;
+  members: GroupMemberView[];
+  /** null: you are no longer in the group. */
+  my_role: GroupRole | null;
+}
+
+export interface CreateGroupRequest {
+  name: string;
+  description: string;
+  /** Employee ids; you are added automatically. */
+  members: string[];
+  /** null: defaults, history sharing from the organization policy. */
+  permissions: GroupPermissionsView | null;
+}
+
+/** A change to a group, shown as a line between the messages. */
+export interface GroupNotice {
+  id: string;
+  lamport: number;
+  created_ms: number;
+  kind:
+    | "created"
+    | "renamed"
+    | "description"
+    | "permissions"
+    | "added"
+    | "removed"
+    | "left"
+    | "admin_granted"
+    | "admin_revoked";
+  actor: string;
+  target: string | null;
+  text: string | null;
 }
 
 export interface ReactionRow {
@@ -587,6 +649,8 @@ export interface MessageRow {
   /** Sender / text of the replied-to message (text is null if deleted or not here yet). */
   reply_sender: string | null;
   reply_text: string | null;
+  /** Employee ids mentioned in the text. */
+  mentions: string[];
 }
 
 export interface SyncStatus {

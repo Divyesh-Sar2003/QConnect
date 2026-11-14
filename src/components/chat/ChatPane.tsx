@@ -1,28 +1,63 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, BellOff, BellRing, Pin, PinOff } from "lucide-react";
+import { ArrowDown, BellOff, BellRing, Pin, PinOff, Users } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
-import { dayKey, formatDay } from "../../lib/format";
-import type { ConversationView, MessageRow } from "../../lib/types";
+import { dayKey, formatDay, plural } from "../../lib/format";
+import type { ConversationView, GroupNotice, MessageRow } from "../../lib/types";
 import { PRESENCE_LABEL, employeePresence, useChatStore } from "../../stores/chat";
 import { useIdentityStore } from "../../stores/identity";
 import { Button } from "../ui";
 import { Avatar } from "./Avatar";
 import { Composer } from "./Composer";
+import { GroupPanel } from "./GroupPanel";
 import { MessageBubble, type BubbleActions } from "./MessageBubble";
 
 /** Messages of one sender closer together than this are drawn as a group. */
 const GROUP_GAP_MS = 5 * 60_000;
 const NEAR_BOTTOM_PX = 120;
 const EMPTY: MessageRow[] = [];
+const NO_NOTICES: GroupNotice[] = [];
+
+type Item = { kind: "message"; m: MessageRow } | { kind: "notice"; n: GroupNotice };
+
+/** "Asha added Bob", "You renamed the group to …". */
+function noticeText(n: GroupNotice, nameOf: (id: string) => string): string {
+  const actor = nameOf(n.actor);
+  const target = n.target ? nameOf(n.target) : "";
+  // "You" as an object reads wrong: "Asha added you".
+  const object = target === "You" ? "you" : target;
+  switch (n.kind) {
+    case "created":
+      return `${actor} created the group “${n.text ?? ""}”`;
+    case "renamed":
+      return `${actor} renamed the group to “${n.text ?? ""}”`;
+    case "description":
+      return `${actor} changed the description`;
+    case "permissions":
+      return `${actor} changed the group permissions`;
+    case "added":
+      return `${actor} added ${object}`;
+    case "removed":
+      return `${actor} removed ${object}`;
+    case "left":
+      return `${actor} left the group`;
+    case "admin_granted":
+      return `${actor} made ${object} an administrator`;
+    case "admin_revoked":
+      return `${actor} removed ${object} as administrator`;
+  }
+}
 
 export function ChatPane({ conversation }: { conversation: ConversationView }) {
   const id = conversation.conversation_id;
+  const isGroup = conversation.kind === "group";
   const me = useIdentityStore((s) => s.status?.employee_id ?? "");
   const peers = useIdentityStore((s) => s.peers);
   const employees = useIdentityStore((s) => s.directory?.employees);
   const messages = useChatStore((s) => s.messages[id]) ?? EMPTY;
   const hasMore = useChatStore((s) => s.hasMore[id] ?? false);
   const typing = useChatStore((s) => s.typing[id]);
+  const group = useChatStore((s) => s.groups[id]);
+  const notices = useChatStore((s) => s.notices[id]) ?? NO_NOTICES;
   const focusMessageId = useChatStore((s) => s.focusMessageId);
   const loadOlder = useChatStore((s) => s.loadOlder);
   const clearFocus = useChatStore((s) => s.clearFocus);
@@ -34,18 +69,20 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
   const [confirmDelete, setConfirmDelete] = useState<MessageRow | null>(null);
   const [highlight, setHighlight] = useState<string | null>(null);
   const [atBottom, setAtBottom] = useState(true);
+  const [panel, setPanel] = useState(false);
 
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const restore = useRef<{ height: number; top: number } | null>(null);
   const loadingOlder = useRef(false);
 
+  const realNameOf = useCallback(
+    (employeeId: string) => employees?.find((e) => e.employee_id === employeeId)?.display_name ?? employeeId,
+    [employees],
+  );
   const nameOf = useCallback(
-    (employeeId: string) => {
-      if (employeeId === me) return "You";
-      return employees?.find((e) => e.employee_id === employeeId)?.display_name ?? employeeId;
-    },
-    [employees, me],
+    (employeeId: string) => (employeeId === me ? "You" : realNameOf(employeeId)),
+    [realNameOf, me],
   );
 
   // A different conversation: forget per-conversation UI state, start at the bottom.
@@ -53,9 +90,28 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
     setReplyTo(null);
     setEditing(null);
     setConfirmDelete(null);
+    setPanel(false);
     stick.current = true;
     setAtBottom(true);
   }, [id]);
+
+  // Messages and, in a group, the changes to it, in one timeline. While older
+  // messages are still to be loaded, notices older than the first loaded message
+  // are held back so they do not pile up at the top.
+  const items = useMemo<Item[]>(() => {
+    const out: Item[] = messages.map((m) => ({ kind: "message", m }));
+    if (isGroup) {
+      const floor = hasMore && messages.length ? messages[0].lamport : 0;
+      for (const n of notices) if (n.lamport >= floor) out.push({ kind: "notice", n });
+      const key = (i: Item) => (i.kind === "message" ? [i.m.lamport, i.m.created_ms] : [i.n.lamport, i.n.created_ms]);
+      out.sort((a, b) => {
+        const [la, ta] = key(a);
+        const [lb, tb] = key(b);
+        return la - lb || ta - tb;
+      });
+    }
+    return out;
+  }, [messages, notices, isGroup, hasMore]);
 
   // Keep the view pinned to the newest message, or exactly where it was after
   // older messages were added above.
@@ -68,7 +124,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
     } else if (stick.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages, id, typing]);
+  }, [items, id, typing]);
 
   const onScroll = () => {
     const el = scroller.current;
@@ -115,22 +171,20 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
 
   // Reading: the conversation is open and the window is in front.
   const unread = conversation.unread_count;
+  const member = conversation.i_am_member;
   useEffect(() => {
     const mark = () => {
-      if (unread > 0 && document.hasFocus() && document.visibilityState === "visible") {
+      if (member && unread > 0 && document.hasFocus() && document.visibilityState === "visible") {
         void api.conversations.markRead(id).catch((e) => setError(errorMessage(e)));
       }
     };
     mark();
     window.addEventListener("focus", mark);
     return () => window.removeEventListener("focus", mark);
-  }, [id, unread, setError]);
+  }, [id, unread, member, setError]);
 
   // Typing indicators expire on their own if the "stopped" signal is lost.
-  const typists = useMemo(
-    () => Object.keys(typing ?? {}).filter((e) => e !== me),
-    [typing, me],
-  );
+  const typists = useMemo(() => Object.keys(typing ?? {}).filter((e) => e !== me), [typing, me]);
   useEffect(() => {
     if (!typists.length) return;
     const t = window.setInterval(pruneTyping, 1000);
@@ -162,151 +216,256 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
   );
 
   const presence = employeePresence(peers, conversation.peer_employee);
-  const subtitle =
-    presence === "offline"
+  const iAmAdmin = group?.my_role === "admin";
+  // From the live connection list, so it changes the moment someone connects.
+  const othersReachable = conversation.members.some(
+    (m) => m !== me && peers.some((p) => p.info.employee_id === m),
+  );
+  const subtitle = isGroup
+    ? !member
+      ? "You are no longer a member"
+      : `${plural(group?.members.length ?? conversation.members.length, "member")}${
+          othersReachable ? "" : " · nobody else is reachable right now"
+        }`
+    : presence === "offline"
       ? "Offline: messages wait on this device until they are reachable"
       : PRESENCE_LABEL[presence];
 
+  // Why the composer is closed, if it is.
+  const closed = !member
+    ? "You are no longer a member of this group. Its earlier messages stay readable."
+    : isGroup && group && !group.permissions.allow_member_post && !iAmAdmin
+      ? "Only administrators can post in this group."
+      : null;
+
+  const mentionable = useMemo(
+    () => (isGroup ? (group?.members ?? []).filter((m) => m.employee_id !== me) : []),
+    [isGroup, group, me],
+  );
+
+  let prev: MessageRow | undefined;
+
   return (
-    <section className="flex-1 min-w-0 flex flex-col relative">
-      <header className="h-[64px] shrink-0 px-5 flex items-center gap-3 border-b border-base">
-        <Avatar
-          id={conversation.peer_employee ?? id}
-          name={conversation.display_title}
-          presence={conversation.kind === "dm" ? presence : undefined}
-        />
-        <div className="flex-1 min-w-0">
-          <div className="text-[15px] font-semibold truncate">{conversation.display_title}</div>
-          <div className="text-[12px] text-muted truncate">
-            {conversation.peer_employee && <span className="text-faint">{conversation.peer_employee} · </span>}
-            {subtitle}
-          </div>
-        </div>
-        <button
-          type="button"
-          title={conversation.is_pinned ? "Unpin" : "Pin to the top (this device)"}
-          onClick={() => void api.conversations.setPinned(id, !conversation.is_pinned).catch((e) => setError(errorMessage(e)))}
-          className="h-9 w-9 rounded-xl grid place-items-center text-muted hover:text-[var(--text)] hover:bg-[var(--surface-2)]"
-        >
-          {conversation.is_pinned ? <PinOff size={18} /> : <Pin size={18} />}
-        </button>
-        <button
-          type="button"
-          title={conversation.is_muted ? "Unmute notifications" : "Mute notifications (this device)"}
-          onClick={() => void api.conversations.setMuted(id, !conversation.is_muted).catch((e) => setError(errorMessage(e)))}
-          className="h-9 w-9 rounded-xl grid place-items-center text-muted hover:text-[var(--text)] hover:bg-[var(--surface-2)]"
-        >
-          {conversation.is_muted ? <BellOff size={18} /> : <BellRing size={18} />}
-        </button>
-      </header>
-
-      <div ref={scroller} onScroll={onScroll} className="flex-1 min-h-0 overflow-y-auto pb-3">
-        {hasMore ? (
-          <div className="py-3 text-center text-[12px] text-faint">Loading earlier messages…</div>
-        ) : (
-          <div className="py-4 text-center text-[12px] text-faint">
-            {messages.length ? "Beginning of the conversation" : `No messages yet. Say hello to ${conversation.display_title}.`}
-          </div>
-        )}
-        {messages.map((m, i) => {
-          const prev = messages[i - 1];
-          const newDay = !prev || dayKey(prev.created_ms) !== dayKey(m.created_ms);
-          const compact =
-            !newDay && !!prev && prev.sender_employee === m.sender_employee && m.created_ms - prev.created_ms < GROUP_GAP_MS;
-          return (
-            <div key={m.message_id}>
-              {newDay && (
-                <div className="mt-4 mb-1 flex justify-center">
-                  <span className="px-3 py-0.5 rounded-full glass-2 text-[11.5px] text-muted">{formatDay(m.created_ms)}</span>
-                </div>
-              )}
-              <MessageBubble
-                m={m}
-                mine={m.sender_employee === me}
-                me={me}
-                compact={compact}
-                highlight={highlight === m.message_id}
-                readByOthers={conversation.read_by_others}
-                nameOf={nameOf}
-                actions={actions}
-              />
-            </div>
-          );
-        })}
-        {typists.length > 0 && (
-          <div className="px-5 mt-3 flex items-center gap-2 text-[12.5px] text-muted">
-            <span className="flex gap-1">
-              {[0, 1, 2].map((d) => (
-                <span
-                  key={d}
-                  className="h-1.5 w-1.5 rounded-full bg-[var(--text-faint)] animate-bounce"
-                  style={{ animationDelay: `${d * 150}ms` }}
-                />
-              ))}
-            </span>
-            {typists.map(nameOf).join(", ")} {typists.length === 1 ? "is" : "are"} typing
-          </div>
-        )}
-      </div>
-
-      {!atBottom && (
-        <button
-          type="button"
-          title="Newest messages"
-          onClick={toBottom}
-          className="absolute right-6 bottom-[104px] h-9 w-9 rounded-full bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] grid place-items-center text-muted hover:text-[var(--text)]"
-        >
-          <ArrowDown size={17} />
-          {unread > 0 && (
-            <span className="absolute -top-1.5 -right-1.5 h-4 min-w-4 px-1 rounded-full bg-brand-500 text-white text-[10px] font-semibold grid place-items-center">
-              {unread}
-            </span>
-          )}
-        </button>
-      )}
-
-      <Composer
-        conversationId={id}
-        replyTo={replyTo}
-        editing={editing}
-        nameOf={nameOf}
-        onClearReply={() => setReplyTo(null)}
-        onClearEdit={() => setEditing(null)}
-        onSent={() => {
-          stick.current = true;
-        }}
-      />
-
-      {confirmDelete && (
-        <div className="absolute inset-0 z-40 grid place-items-center bg-black/30" onClick={() => setConfirmDelete(null)}>
-          <div
-            className="w-[380px] rounded-2xl bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] p-5"
-            onClick={(e) => e.stopPropagation()}
+    <div className="flex-1 min-w-0 flex">
+      <section className="flex-1 min-w-0 flex flex-col relative">
+        <header className="h-[64px] shrink-0 px-5 flex items-center gap-3 border-b border-base">
+          <button
+            type="button"
+            disabled={!isGroup}
+            onClick={() => setPanel((p) => !p)}
+            title={isGroup ? "Group details" : undefined}
+            className="flex-1 min-w-0 flex items-center gap-3 text-left rounded-xl disabled:cursor-default"
           >
-            <h3 className="text-[15px] font-semibold">Delete this message for everyone?</h3>
-            <p className="mt-1.5 text-[13px] text-muted">
-              Its text is removed on every device as each one receives the deletion. A device that is offline keeps showing
-              it until it reconnects.
-            </p>
-            <p className="mt-3 text-[13px] rounded-lg glass-2 px-3 py-2 truncate">{confirmDelete.text}</p>
-            <div className="mt-4 flex justify-end gap-2">
-              <Button variant="ghost" onClick={() => setConfirmDelete(null)}>
-                Cancel
-              </Button>
-              <Button
-                variant="danger"
-                onClick={() => {
-                  const m = confirmDelete;
-                  setConfirmDelete(null);
-                  void api.messages.delete(id, m.message_id).catch((e) => setError(errorMessage(e)));
-                }}
-              >
-                Delete
-              </Button>
+            <Avatar
+              id={conversation.peer_employee ?? id}
+              name={conversation.display_title}
+              presence={isGroup ? undefined : presence}
+            />
+            <span className="flex-1 min-w-0">
+              <span className="block text-[15px] font-semibold truncate">{conversation.display_title}</span>
+              <span className="block text-[12px] text-muted truncate">
+                {conversation.peer_employee && <span className="text-faint">{conversation.peer_employee} · </span>}
+                {subtitle}
+              </span>
+            </span>
+          </button>
+          {isGroup && (
+            <HeaderButton title="Members and group details" onClick={() => setPanel((p) => !p)} active={panel}>
+              <Users size={18} />
+            </HeaderButton>
+          )}
+          <HeaderButton
+            title={conversation.is_pinned ? "Unpin" : "Pin to the top (this device)"}
+            onClick={() =>
+              void api.conversations.setPinned(id, !conversation.is_pinned).catch((e) => setError(errorMessage(e)))
+            }
+          >
+            {conversation.is_pinned ? <PinOff size={18} /> : <Pin size={18} />}
+          </HeaderButton>
+          <HeaderButton
+            title={
+              conversation.is_muted
+                ? "Unmute notifications"
+                : isGroup
+                  ? "Mute notifications (this device; mentions still notify)"
+                  : "Mute notifications (this device)"
+            }
+            onClick={() =>
+              void api.conversations.setMuted(id, !conversation.is_muted).catch((e) => setError(errorMessage(e)))
+            }
+          >
+            {conversation.is_muted ? <BellOff size={18} /> : <BellRing size={18} />}
+          </HeaderButton>
+        </header>
+
+        <div ref={scroller} onScroll={onScroll} className="flex-1 min-h-0 overflow-y-auto pb-3">
+          {hasMore ? (
+            <div className="py-3 text-center text-[12px] text-faint">Loading earlier messages…</div>
+          ) : (
+            <div className="py-4 text-center text-[12px] text-faint">
+              {items.length
+                ? "Beginning of the conversation"
+                : `No messages yet. Say hello to ${conversation.display_title}.`}
+            </div>
+          )}
+          {items.map((item) => {
+            if (item.kind === "notice") {
+              prev = undefined; // a notice breaks a run of bubbles
+              return (
+                <div key={item.n.id} className="mt-3 flex justify-center px-5">
+                  <span
+                    className="px-3 py-0.5 rounded-full text-[11.5px] text-muted bg-[var(--surface-2)] border border-[var(--border)] text-center"
+                    title={new Date(item.n.created_ms).toLocaleString()}
+                  >
+                    {noticeText(item.n, nameOf)}
+                  </span>
+                </div>
+              );
+            }
+            const m = item.m;
+            const before = prev;
+            prev = m;
+            const newDay = !before || dayKey(before.created_ms) !== dayKey(m.created_ms);
+            const compact =
+              !newDay &&
+              !!before &&
+              before.sender_employee === m.sender_employee &&
+              m.created_ms - before.created_ms < GROUP_GAP_MS;
+            const mine = m.sender_employee === me;
+            return (
+              <div key={m.message_id}>
+                {newDay && (
+                  <div className="mt-4 mb-1 flex justify-center">
+                    <span className="px-3 py-0.5 rounded-full glass-2 text-[11.5px] text-muted">
+                      {formatDay(m.created_ms)}
+                    </span>
+                  </div>
+                )}
+                <MessageBubble
+                  m={m}
+                  mine={mine}
+                  me={me}
+                  compact={compact}
+                  highlight={highlight === m.message_id}
+                  readByOthers={conversation.read_by_others}
+                  nameOf={nameOf}
+                  realNameOf={realNameOf}
+                  senderName={isGroup && !mine && !compact ? realNameOf(m.sender_employee) : undefined}
+                  canModerate={isGroup && iAmAdmin && member}
+                  actions={actions}
+                />
+              </div>
+            );
+          })}
+          {typists.length > 0 && (
+            <div className="px-5 mt-3 flex items-center gap-2 text-[12.5px] text-muted">
+              <span className="flex gap-1">
+                {[0, 1, 2].map((d) => (
+                  <span
+                    key={d}
+                    className="h-1.5 w-1.5 rounded-full bg-[var(--text-faint)] animate-bounce"
+                    style={{ animationDelay: `${d * 150}ms` }}
+                  />
+                ))}
+              </span>
+              {typists.map(nameOf).join(", ")} {typists.length === 1 ? "is" : "are"} typing
+            </div>
+          )}
+        </div>
+
+        {!atBottom && (
+          <button
+            type="button"
+            title="Newest messages"
+            onClick={toBottom}
+            className="absolute right-6 bottom-[104px] h-9 w-9 rounded-full bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] grid place-items-center text-muted hover:text-[var(--text)]"
+          >
+            <ArrowDown size={17} />
+            {unread > 0 && (
+              <span className="absolute -top-1.5 -right-1.5 h-4 min-w-4 px-1 rounded-full bg-brand-500 text-white text-[10px] font-semibold grid place-items-center">
+                {unread}
+              </span>
+            )}
+          </button>
+        )}
+
+        {closed ? (
+          <div className="px-4 pb-4 pt-2">
+            <div className="rounded-2xl glass-2 px-4 py-3 text-center text-[13px] text-muted">{closed}</div>
+          </div>
+        ) : (
+          <Composer
+            conversationId={id}
+            replyTo={replyTo}
+            editing={editing}
+            nameOf={nameOf}
+            mentionable={mentionable}
+            onClearReply={() => setReplyTo(null)}
+            onClearEdit={() => setEditing(null)}
+            onSent={() => {
+              stick.current = true;
+            }}
+          />
+        )}
+
+        {confirmDelete && (
+          <div className="absolute inset-0 z-40 grid place-items-center bg-black/30" onClick={() => setConfirmDelete(null)}>
+            <div
+              className="w-[380px] rounded-2xl bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] p-5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h3 className="text-[15px] font-semibold">Delete this message for everyone?</h3>
+              <p className="mt-1.5 text-[13px] text-muted">
+                Its text is removed on every device as each one receives the deletion. A device that is offline keeps
+                showing it until it reconnects.
+              </p>
+              <p className="mt-3 text-[13px] rounded-lg glass-2 px-3 py-2 truncate">{confirmDelete.text}</p>
+              <div className="mt-4 flex justify-end gap-2">
+                <Button variant="ghost" onClick={() => setConfirmDelete(null)}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="danger"
+                  onClick={() => {
+                    const m = confirmDelete;
+                    setConfirmDelete(null);
+                    void api.messages.delete(id, m.message_id).catch((e) => setError(errorMessage(e)));
+                  }}
+                >
+                  Delete
+                </Button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
-    </section>
+        )}
+      </section>
+      {isGroup && panel && group && <GroupPanel info={group} onClose={() => setPanel(false)} />}
+    </div>
+  );
+}
+
+function HeaderButton({
+  title,
+  onClick,
+  active,
+  children,
+}: {
+  title: string;
+  onClick: () => void;
+  active?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      className={
+        "h-9 w-9 rounded-xl grid place-items-center hover:text-[var(--text)] hover:bg-[var(--surface-2)] " +
+        (active ? "text-brand-500 bg-brand-500/10" : "text-muted")
+      }
+    >
+      {children}
+    </button>
   );
 }

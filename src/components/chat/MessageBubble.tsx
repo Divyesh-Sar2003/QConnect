@@ -70,7 +70,16 @@ export const MessageBubble = memo(function MessageBubble({
   readByOthers,
   nameOf,
   actions,
+  senderName,
+  canModerate = false,
+  realNameOf,
 }: {
+  /** Directory name of an employee (never "You"): how mentions are written. */
+  realNameOf: (employeeId: string) => string;
+  /** Shown above the bubble: the sender, in a group, at the start of their run. */
+  senderName?: string;
+  /** Group administrator: may delete other people's messages. */
+  canModerate?: boolean;
   m: MessageRow;
   mine: boolean;
   me: string;
@@ -91,6 +100,7 @@ export const MessageBubble = memo(function MessageBubble({
       className={clsx("group flex px-5", mine ? "justify-end" : "justify-start", compact ? "mt-0.5" : "mt-3")}
     >
       <div className={clsx("relative max-w-[72%] min-w-0 flex flex-col", mine ? "items-end" : "items-start")}>
+        {senderName && <span className="ml-3 mb-0.5 text-[11.5px] font-medium text-muted">{senderName}</span>}
         {/* Hover actions */}
         {!deleted && (
           <div
@@ -127,14 +137,17 @@ export const MessageBubble = memo(function MessageBubble({
               <Star size={15} className={m.is_starred ? "fill-warning text-warning" : undefined} />
             </IconButton>
             {mine && (
-              <>
-                <IconButton title="Edit" onClick={() => actions.onEdit(m)}>
-                  <Pencil size={14} />
-                </IconButton>
-                <IconButton title="Delete for everyone" onClick={() => actions.onDelete(m)}>
-                  <Trash2 size={14} className="text-danger" />
-                </IconButton>
-              </>
+              <IconButton title="Edit" onClick={() => actions.onEdit(m)}>
+                <Pencil size={14} />
+              </IconButton>
+            )}
+            {(mine || canModerate) && (
+              <IconButton
+                title={mine ? "Delete for everyone" : "Delete for everyone (as group administrator)"}
+                onClick={() => actions.onDelete(m)}
+              >
+                <Trash2 size={14} className="text-danger" />
+              </IconButton>
             )}
             {picker && (
               <div className={clsx("absolute top-9 z-20", mine ? "right-0" : "left-0")}>
@@ -180,7 +193,9 @@ export const MessageBubble = memo(function MessageBubble({
           {deleted ? (
             <span className="italic">This message was deleted</span>
           ) : (
-            <span className="selectable whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{m.text}</span>
+            <span className="selectable whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+              <TextWithMentions text={m.text ?? ""} names={m.mentions.map(realNameOf)} mine={mine} />
+            </span>
           )}
           <span
             className={clsx(
@@ -223,6 +238,37 @@ export const MessageBubble = memo(function MessageBubble({
     </div>
   );
 });
+
+/** Message text with `@Name` of the mentioned people set apart. */
+function TextWithMentions({ text, names, mine }: { text: string; names: string[]; mine: boolean }) {
+  // Longest first, so "@Ann Lee" is not cut short by "@Ann".
+  const known = names.filter(Boolean).sort((a, b) => b.length - a.length);
+  if (!known.length) return <>{text}</>;
+  const out: React.ReactNode[] = [];
+  let rest = text;
+  let key = 0;
+  while (rest.length) {
+    let at = -1;
+    let hit = "";
+    for (const n of known) {
+      const i = rest.indexOf(`@${n}`);
+      if (i >= 0 && (at < 0 || i < at)) {
+        at = i;
+        hit = `@${n}`;
+      }
+    }
+    if (at < 0) break;
+    if (at > 0) out.push(rest.slice(0, at));
+    out.push(
+      <span key={key++} className={clsx("font-semibold rounded px-0.5", mine ? "bg-white/20" : "text-brand-500 bg-brand-500/10")}>
+        {hit}
+      </span>,
+    );
+    rest = rest.slice(at + hit.length);
+  }
+  if (rest) out.push(rest);
+  return <>{out}</>;
+}
 
 function IconButton({ title, onClick, children }: { title: string; onClick: () => void; children: React.ReactNode }) {
   return (

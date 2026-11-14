@@ -1,6 +1,7 @@
 use crate::state::CoreState;
 use qtonz_core::api::messaging::{
-    BackupInfo, ConversationView, MessageRow, OwnPresence, SearchHit, SyncStatus,
+    BackupInfo, ConversationView, CreateGroupRequest, GroupInfo, GroupNotice, GroupPermissionsView,
+    MessageRow, OwnPresence, SearchHit, SyncStatus,
 };
 use tauri::State;
 
@@ -44,10 +45,16 @@ pub async fn messages_send(
     conversation_id: String,
     text: String,
     reply_to: Option<String>,
+    mentions: Option<Vec<String>>,
 ) -> Result<String, String> {
     state
         .0
-        .send_message(&conversation_id, &text, reply_to.as_deref())
+        .send_message_with(
+            &conversation_id,
+            &text,
+            reply_to.as_deref(),
+            &mentions.unwrap_or_default(),
+        )
         .await
         .map_err(err)
 }
@@ -100,6 +107,91 @@ pub async fn conversations_mark_read(
     conversation_id: String,
 ) -> Result<(), String> {
     state.0.mark_read(&conversation_id).await.map_err(err)
+}
+
+/* ------------------------------------------------------------------ groups */
+
+/// Create a group; resolves to its conversation id.
+#[tauri::command]
+pub async fn groups_create(
+    state: State<'_, CoreState>,
+    req: CreateGroupRequest,
+) -> Result<String, String> {
+    state.0.create_group(req).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn groups_info(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+) -> Result<GroupInfo, String> {
+    state.0.group_info(&conversation_id).await.map_err(err)
+}
+
+/// Change name, description and/or permissions (administrators only).
+#[tauri::command]
+pub async fn groups_update(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    name: Option<String>,
+    description: Option<String>,
+    permissions: Option<GroupPermissionsView>,
+) -> Result<(), String> {
+    state
+        .0
+        .group_update(&conversation_id, name, description, permissions)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn groups_add_member(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    employee_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .group_add_member(&conversation_id, &employee_id)
+        .await
+        .map_err(err)
+}
+
+/// Remove a member, or leave when `employee_id` is this employee.
+#[tauri::command]
+pub async fn groups_remove_member(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    employee_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .group_remove_member(&conversation_id, &employee_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn groups_set_admin(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    employee_id: String,
+    admin: bool,
+) -> Result<(), String> {
+    state
+        .0
+        .group_set_admin(&conversation_id, &employee_id, admin)
+        .await
+        .map_err(err)
+}
+
+/// Accepted changes to the group, for display between the messages.
+#[tauri::command]
+pub async fn groups_notices(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+) -> Result<Vec<GroupNotice>, String> {
+    state.0.group_notices(&conversation_id).await.map_err(err)
 }
 
 /// Star a message on this device only.

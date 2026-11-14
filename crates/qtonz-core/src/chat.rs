@@ -281,27 +281,38 @@ impl AppCore {
         }
         let conv = ConversationId::parse(conversation_id).ok()?;
         let me = self.employee_id()?.to_string();
-        let (muted, last, users) = self
+        let (muted, last, users, group) = self
             .store
             .run(move |c| {
                 Ok((
                     conversations::is_muted(c, &conv)?,
                     messages::list(c, &conv, None, 1)?.pop(),
                     directory::list_users(c)?,
+                    qtonz_store::repo::groups::meta(c, &conv)?,
                 ))
             })
             .await
             .ok()?;
         let last = last?;
-        if muted || last.sender_employee == me {
+        if last.sender_employee == me {
+            return None;
+        }
+        // A muted conversation stays quiet, except when this employee is mentioned.
+        let mentioned = last.mentions.contains(&me);
+        if muted && !mentioned {
             return None;
         }
         let text = last.text?;
-        let title = users
+        let sender = users
             .iter()
             .find(|u| u.employee_id == last.sender_employee)
             .map(|u| u.display_name.clone())
             .unwrap_or(last.sender_employee);
+        let title = match group {
+            Some(g) if mentioned => format!("{sender} mentioned you in {}", g.name),
+            Some(g) => format!("{sender} in {}", g.name),
+            None => sender,
+        };
         let mut body: String = text.chars().take(NOTIFICATION_BODY_CHARS).collect();
         if text.chars().count() > NOTIFICATION_BODY_CHARS {
             body.push('…');

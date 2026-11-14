@@ -1,12 +1,12 @@
 import { clsx } from "clsx";
 import { useEffect, useMemo, useState } from "react";
-import { BellOff, Pin, Search, SquarePen, Star, X } from "lucide-react";
+import { BellOff, Check, Pin, Search, SquarePen, Star, Users, X } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
 import { formatListTime } from "../../lib/format";
 import type { ConversationView, MessageRow, SearchHit } from "../../lib/types";
 import { employeePresence, useChatStore } from "../../stores/chat";
 import { useIdentityStore } from "../../stores/identity";
-import { Input } from "../ui";
+import { Button, Input } from "../ui";
 import { Avatar, PresenceMenu } from "./Avatar";
 
 const TITLES: Record<string, string> = {
@@ -22,7 +22,7 @@ const EMPTY_TEXT: Record<string, string> = {
   unread: "Nothing unread.",
   starred: "No starred messages. Stars stay on this device.",
   dm: "No direct messages yet.",
-  groups: "Group conversations arrive in Phase 8.",
+  groups: "No groups yet. Create one with the pencil button.",
 };
 
 /** Render an FTS snippet: matched words sit between U+0001 and U+0002. */
@@ -60,6 +60,13 @@ export function ConversationList({ filter }: { filter: string }) {
   const [hits, setHits] = useState<SearchHit[] | null>(null);
   const [picking, setPicking] = useState(false);
   const [personFilter, setPersonFilter] = useState("");
+  const [groupMode, setGroupMode] = useState(false);
+  const [groupName, setGroupName] = useState("");
+  const [groupDesc, setGroupDesc] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [shareHistory, setShareHistory] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const createGroup = useChatStore((s) => s.createGroup);
 
   useEffect(() => {
     if (filter === "starred") void loadStarred();
@@ -141,10 +148,80 @@ export function ConversationList({ filter }: { filter: string }) {
 
       {picking ? (
         <>
+          <div className="px-4 pb-2 flex gap-1.5">
+            {(["Direct message", "Group"] as const).map((label, i) => (
+              <button
+                key={label}
+                type="button"
+                onClick={() => setGroupMode(i === 1)}
+                className={clsx(
+                  "flex-1 h-8 rounded-lg text-[12.5px] font-medium border",
+                  groupMode === (i === 1)
+                    ? "border-brand-500 bg-brand-500/10 text-brand-500"
+                    : "border-[var(--border-strong)] text-muted hover:bg-[var(--surface-2)]",
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {groupMode && (
+            <div className="px-4 pb-2 flex flex-col gap-2">
+              <Input placeholder="Group name" maxLength={80} value={groupName} onChange={(e) => setGroupName(e.target.value)} />
+              <Input
+                placeholder="Description (optional)"
+                maxLength={500}
+                value={groupDesc}
+                onChange={(e) => setGroupDesc(e.target.value)}
+              />
+              <label className="flex items-center gap-2 text-[12.5px] text-muted">
+                <input type="checkbox" checked={shareHistory} onChange={(e) => setShareHistory(e.target.checked)} />
+                People added later see earlier messages
+              </label>
+            </div>
+          )}
           <div className="px-4 pb-2">
-            <Input autoFocus placeholder="Name, employee ID or department" value={personFilter} onChange={(e) => setPersonFilter(e.target.value)} />
+            <Input
+              autoFocus={!groupMode}
+              placeholder="Name, employee ID or department"
+              value={personFilter}
+              onChange={(e) => setPersonFilter(e.target.value)}
+            />
           </div>
           <div className="flex-1 overflow-y-auto px-2 pb-2">
+            {groupMode &&
+              people.map((e) => {
+                const on = selected.includes(e.employee_id);
+                return (
+                  <button
+                    key={e.employee_id}
+                    type="button"
+                    onClick={() =>
+                      setSelected((s) => (on ? s.filter((x) => x !== e.employee_id) : [...s, e.employee_id]))
+                    }
+                    className={clsx(
+                      "w-full flex items-center gap-3 px-2.5 py-2 rounded-xl text-left",
+                      on ? "bg-brand-500/10" : "hover:bg-[var(--surface-2)]",
+                    )}
+                  >
+                    <Avatar id={e.employee_id} name={e.display_name} size={36} />
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-[13.5px] font-medium truncate">{e.display_name}</span>
+                      <span className="block text-[12px] text-muted truncate">{e.employee_id}</span>
+                    </span>
+                    <span
+                      className={clsx(
+                        "h-5 w-5 rounded-md border grid place-items-center shrink-0",
+                        on ? "bg-brand-500 border-brand-500 text-white" : "border-[var(--border-strong)]",
+                      )}
+                    >
+                      {on && <Check size={13} />}
+                    </span>
+                  </button>
+                );
+              })}
+            {!groupMode && (
+              <>
             {people.length === 0 && (
               <div className="px-4 py-8 text-center text-[12.5px] text-muted">
                 {employees?.length
@@ -172,7 +249,40 @@ export function ConversationList({ filter }: { filter: string }) {
                 </span>
               </button>
             ))}
+              </>
+            )}
           </div>
+          {groupMode && (
+            <div className="px-4 py-3 border-t border-base">
+              <Button
+                variant="primary"
+                className="w-full"
+                disabled={!groupName.trim() || creating}
+                onClick={() => {
+                  setCreating(true);
+                  void createGroup({
+                    name: groupName.trim(),
+                    description: groupDesc.trim(),
+                    members: selected,
+                    permissions: { allow_member_invite: false, allow_member_post: true, share_history_on_join: shareHistory },
+                  }).then((ok) => {
+                    setCreating(false);
+                    if (!ok) return;
+                    setPicking(false);
+                    setGroupMode(false);
+                    setGroupName("");
+                    setGroupDesc("");
+                    setSelected([]);
+                  });
+                }}
+              >
+                <Users size={15} /> Create group{selected.length ? ` with ${selected.length + 1} members` : ""}
+              </Button>
+              {selected.length === 0 && (
+                <p className="mt-1.5 text-[11.5px] text-faint text-center">You can also add people after creating it.</p>
+              )}
+            </div>
+          )}
         </>
       ) : (
         <>
@@ -236,6 +346,7 @@ export function ConversationList({ filter }: { filter: string }) {
                     me={me}
                     typing={Object.keys(typing[c.conversation_id] ?? {}).some((e) => e !== me)}
                     presence={employeePresence(peers, c.peer_employee)}
+                    lastSenderName={c.kind === "group" && c.last_sender ? nameOf(c.last_sender) : undefined}
                     onClick={() => void open(c.conversation_id)}
                   />
                 ))}
@@ -259,7 +370,10 @@ function ConversationItem({
   typing,
   presence,
   onClick,
+  lastSenderName,
 }: {
+  /** In a group: who wrote the last message. */
+  lastSenderName?: string;
   c: ConversationView;
   active: boolean;
   me: string;
@@ -270,8 +384,12 @@ function ConversationItem({
   const preview = typing
     ? "typing…"
     : c.last_sender
-      ? `${c.last_sender === me ? "You: " : ""}${c.last_text ?? "This message was deleted"}`
-      : "No messages yet";
+      ? `${c.last_sender === me ? "You: " : lastSenderName ? `${lastSenderName.split(" ")[0]}: ` : ""}${
+          c.last_text ?? "This message was deleted"
+        }`
+      : c.kind === "group" && !c.i_am_member
+        ? "You are no longer a member"
+        : "No messages yet";
   return (
     <button
       type="button"

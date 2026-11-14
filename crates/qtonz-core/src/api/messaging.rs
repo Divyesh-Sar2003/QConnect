@@ -24,6 +24,77 @@ pub struct ConversationView {
     /// The other side has read everything up to this Lamport value.
     #[ts(type = "number")]
     pub read_by_others: u64,
+    /// False for a group this employee has left or been removed from: its history
+    /// stays readable, nothing can be sent.
+    pub i_am_member: bool,
+}
+
+pub use qtonz_store::repo::groups::GroupMember;
+
+/// What members may do in a group (administrators may always do everything).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[ts(export)]
+pub struct GroupPermissionsView {
+    /// Members (not only administrators) may add people.
+    pub allow_member_invite: bool,
+    /// Members may post; when false only administrators can.
+    pub allow_member_post: bool,
+    /// People who join receive what was said before they joined.
+    pub share_history_on_join: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GroupMemberView {
+    pub employee_id: String,
+    pub display_name: String,
+    /// `admin` | `member`
+    pub role: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GroupInfo {
+    pub conversation_id: String,
+    pub name: String,
+    pub description: String,
+    pub created_by: String,
+    #[ts(type = "number")]
+    pub created_ms: u64,
+    pub permissions: GroupPermissionsView,
+    pub members: Vec<GroupMemberView>,
+    /// `admin` | `member`, or `None` if this employee is no longer in the group.
+    pub my_role: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateGroupRequest {
+    pub name: String,
+    pub description: String,
+    /// Employee ids; the creator is added automatically.
+    pub members: Vec<String>,
+    /// `None`: defaults, with history sharing taken from the organization policy.
+    pub permissions: Option<GroupPermissionsView>,
+}
+
+/// A change to a group, shown as a line in the conversation ("Asha added Bob").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GroupNotice {
+    pub id: String,
+    #[ts(type = "number")]
+    pub lamport: u64,
+    #[ts(type = "number")]
+    pub created_ms: u64,
+    /// `created` | `renamed` | `description` | `permissions` | `added` | `removed` |
+    /// `left` | `admin_granted` | `admin_revoked`
+    pub kind: String,
+    pub actor: String,
+    /// The employee the change is about, if any.
+    pub target: Option<String>,
+    /// The new name, for `renamed` and `created`.
+    pub text: Option<String>,
 }
 
 pub use qtonz_store::repo::messages::SearchHit;

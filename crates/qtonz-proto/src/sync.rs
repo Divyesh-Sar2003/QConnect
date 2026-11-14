@@ -30,6 +30,14 @@ pub struct ConversationFrontier {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncOffer {
     pub conversations: Vec<ConversationFrontier>,
+    /// Only the listed conversations are covered; say nothing about the others.
+    /// (A full offer means "for any shared conversation not listed, I hold nothing".)
+    #[serde(default)]
+    pub partial: bool,
+    /// Sent in answer to an offer that showed the peer is missing something we hold.
+    /// A reply is never answered with another offer.
+    #[serde(default)]
+    pub reply: bool,
 }
 
 /// Explicit request for a range (used for gap filling).

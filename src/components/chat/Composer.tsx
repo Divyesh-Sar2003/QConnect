@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CornerUpLeft, Paperclip, Pencil, SendHorizontal, Smile, X } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
-import type { MessageRow } from "../../lib/types";
+import type { GroupMemberView, MessageRow } from "../../lib/types";
+import { Avatar } from "./Avatar";
 import { useChatStore } from "../../stores/chat";
 import { EmojiPicker } from "./EmojiPicker";
 
@@ -10,16 +11,27 @@ const MAX_CHARS = 8000;
 const TYPING_REFRESH_MS = 3000;
 /** No keystroke for this long ends the signal. */
 const TYPING_IDLE_MS = 4000;
+const NOBODY: GroupMemberView[] = [];
+
+/** The "@word" being typed just before the caret, if any. */
+function mentionQuery(text: string, caret: number): { start: number; query: string } | null {
+  const m = /(^|\s)@([^\s@]{0,30})$/.exec(text.slice(0, caret));
+  if (!m) return null;
+  return { start: caret - m[2].length - 1, query: m[2].toLowerCase() };
+}
 
 export function Composer({
   conversationId,
   replyTo,
   editing,
   nameOf,
+  mentionable = NOBODY,
   onClearReply,
   onClearEdit,
   onSent,
 }: {
+  /** Group members that can be mentioned with "@" (empty in a direct conversation). */
+  mentionable?: GroupMemberView[];
   conversationId: string;
   replyTo: MessageRow | null;
   editing: MessageRow | null;
@@ -32,7 +44,36 @@ export function Composer({
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [picker, setPicker] = useState(false);
+  const [caret, setCaret] = useState(0);
+  const [choice, setChoice] = useState(0);
+  const [dismissed, setDismissed] = useState(false);
   const area = useRef<HTMLTextAreaElement>(null);
+
+  // "@" suggestions: members whose name or id matches what follows the "@".
+  const query = mentionable.length && !dismissed ? mentionQuery(text, caret) : null;
+  const suggestions = query
+    ? mentionable
+        .filter(
+          (m) =>
+            m.display_name.toLowerCase().includes(query.query) || m.employee_id.toLowerCase().includes(query.query),
+        )
+        .slice(0, 6)
+    : [];
+  const picking = suggestions.length > 0;
+
+  const pickMention = (m: GroupMemberView) => {
+    if (!query) return;
+    const insertText = `@${m.display_name} `;
+    const next = text.slice(0, query.start) + insertText + text.slice(caret);
+    const pos = query.start + insertText.length;
+    setText(next);
+    setCaret(pos);
+    setChoice(0);
+    requestAnimationFrame(() => {
+      area.current?.focus();
+      area.current?.setSelectionRange(pos, pos);
+    });
+  };
   const typingSince = useRef(0);
   const idleTimer = useRef<number | undefined>(undefined);
 
@@ -94,7 +135,9 @@ export function Composer({
         if (value !== (editing.text ?? "")) await api.messages.edit(conversationId, editing.message_id, value);
         onClearEdit();
       } else {
-        await api.messages.send(conversationId, value, replyTo?.message_id ?? null);
+        // Whoever is still named with "@" in the final text is mentioned.
+        const mentions = mentionable.filter((m) => value.includes(`@${m.display_name}`)).map((m) => m.employee_id);
+        await api.messages.send(conversationId, value, replyTo?.message_id ?? null, mentions);
         onClearReply();
         onSent();
       }
@@ -164,10 +207,32 @@ export function Composer({
           placeholder="Write a message"
           onChange={(e) => {
             setText(e.target.value);
+            setCaret(e.target.selectionStart ?? e.target.value.length);
+            setDismissed(false);
+            setChoice(0);
             noteTyping(e.target.value);
           }}
+          onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
           onBlur={stopTyping}
           onKeyDown={(e) => {
+            if (picking) {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                const d = e.key === "ArrowDown" ? 1 : -1;
+                setChoice((c) => (c + d + suggestions.length) % suggestions.length);
+                return;
+              }
+              if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+                e.preventDefault();
+                pickMention(suggestions[Math.min(choice, suggestions.length - 1)]);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setDismissed(true);
+                return;
+              }
+            }
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               void submit();
@@ -199,6 +264,29 @@ export function Composer({
         >
           <SendHorizontal size={17} />
         </button>
+        {picking && (
+          <div className="absolute bottom-12 left-10 z-20 w-64 rounded-xl bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] p-1">
+            {suggestions.map((m, i) => (
+              <button
+                key={m.employee_id}
+                type="button"
+                // Keep the caret in the text box while choosing with the mouse.
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  pickMention(m);
+                }}
+                className={
+                  "w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left " +
+                  (i === choice ? "bg-brand-500/12" : "hover:bg-[var(--surface-2)]")
+                }
+              >
+                <Avatar id={m.employee_id} name={m.display_name} size={24} />
+                <span className="flex-1 min-w-0 text-[13px] truncate">{m.display_name}</span>
+                <span className="text-[11px] text-faint">{m.employee_id}</span>
+              </button>
+            ))}
+          </div>
+        )}
         {picker && (
           <div className="absolute bottom-12 right-2 z-20">
             <EmojiPicker onClose={() => setPicker(false)} onPick={insert} />
@@ -206,7 +294,9 @@ export function Composer({
         )}
       </div>
       <div className="mt-1 px-2 flex justify-between text-[11px] text-faint">
-        <span>Enter to send · Shift+Enter for a new line</span>
+        <span>
+          Enter to send · Shift+Enter for a new line{mentionable.length > 0 && " · @ to mention someone"}
+        </span>
         {text.length > MAX_CHARS - 500 && (
           <span className={over ? "text-danger" : undefined}>
             {text.length} / {MAX_CHARS}

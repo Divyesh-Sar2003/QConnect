@@ -159,6 +159,62 @@ enum Cmd {
         #[command(subcommand)]
         cmd: BackupCmd,
     },
+    /// Group conversations.
+    Group {
+        #[command(subcommand)]
+        cmd: GroupCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum GroupCmd {
+    /// Create a group; you become its first administrator.
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Employee id of a member (repeat for several).
+        #[arg(long = "member")]
+        members: Vec<String>,
+        /// People who join later receive the earlier messages.
+        #[arg(long)]
+        share_history: bool,
+    },
+    /// Name, members, roles and permissions.
+    Info {
+        conversation_id: String,
+    },
+    /// Post a message in a group.
+    Send {
+        conversation_id: String,
+        text: String,
+        /// Seconds to keep running so the message can be delivered.
+        #[arg(long, default_value_t = 5)]
+        wait: u64,
+    },
+    Add {
+        conversation_id: String,
+        employee: String,
+    },
+    Remove {
+        conversation_id: String,
+        employee: String,
+    },
+    Leave {
+        conversation_id: String,
+    },
+    /// Make a member an administrator (or take the role away with --revoke).
+    Admin {
+        conversation_id: String,
+        employee: String,
+        #[arg(long)]
+        revoke: bool,
+    },
+    Rename {
+        conversation_id: String,
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -889,6 +945,112 @@ async fn main() -> Result<()> {
                         file.display()
                     );
                 }
+            }
+            core.shutdown().await;
+        }
+        Cmd::Group { cmd } => {
+            let core = AppCore::start(paths).await?;
+            // Changes are stored and queued at once; stay up briefly so that devices
+            // that are reachable receive them now rather than at the next start.
+            let mut linger = Duration::from_secs(3);
+            match cmd {
+                GroupCmd::Create {
+                    name,
+                    description,
+                    members,
+                    share_history,
+                } => {
+                    let id = core
+                        .create_group(qtonz_core::api::messaging::CreateGroupRequest {
+                            name,
+                            description,
+                            members,
+                            permissions: share_history.then_some(
+                                qtonz_core::api::messaging::GroupPermissionsView {
+                                    allow_member_invite: false,
+                                    allow_member_post: true,
+                                    share_history_on_join: true,
+                                },
+                            ),
+                        })
+                        .await?;
+                    println!("group created: {id}");
+                }
+                GroupCmd::Info { conversation_id } => {
+                    let g = core.group_info(&conversation_id).await?;
+                    println!("{}  ({})", g.name, g.conversation_id);
+                    if !g.description.is_empty() {
+                        println!("{}", g.description);
+                    }
+                    println!(
+                        "created by {} · members may invite: {} · members may post: {} · history for newcomers: {}",
+                        g.created_by,
+                        g.permissions.allow_member_invite,
+                        g.permissions.allow_member_post,
+                        g.permissions.share_history_on_join
+                    );
+                    for m in &g.members {
+                        println!("  {:<10} {:<24} {}", m.employee_id, m.display_name, m.role);
+                    }
+                    println!(
+                        "you are: {}",
+                        g.my_role.as_deref().unwrap_or("not a member any more")
+                    );
+                    linger = Duration::ZERO;
+                }
+                GroupCmd::Send {
+                    conversation_id,
+                    text,
+                    wait,
+                } => {
+                    let id = core.send_message(&conversation_id, &text, None).await?;
+                    println!("stored  message {id}");
+                    linger = Duration::from_secs(wait);
+                }
+                GroupCmd::Add {
+                    conversation_id,
+                    employee,
+                } => {
+                    core.group_add_member(&conversation_id, &employee).await?;
+                    println!("{employee} added");
+                }
+                GroupCmd::Remove {
+                    conversation_id,
+                    employee,
+                } => {
+                    core.group_remove_member(&conversation_id, &employee)
+                        .await?;
+                    println!("{employee} removed");
+                }
+                GroupCmd::Leave { conversation_id } => {
+                    core.group_leave(&conversation_id).await?;
+                    println!("you left the group");
+                }
+                GroupCmd::Admin {
+                    conversation_id,
+                    employee,
+                    revoke,
+                } => {
+                    core.group_set_admin(&conversation_id, &employee, !revoke)
+                        .await?;
+                    println!(
+                        "{employee} is {} an administrator",
+                        if revoke { "no longer" } else { "now" }
+                    );
+                }
+                GroupCmd::Rename {
+                    conversation_id,
+                    name,
+                } => {
+                    core.group_update(&conversation_id, Some(name), None, None)
+                        .await?;
+                    println!("renamed");
+                }
+            }
+            tokio::time::sleep(linger).await;
+            let pending = core.network_status().await.pending_messages;
+            if pending > 0 {
+                println!("{pending} event(s) still waiting for devices that are not reachable");
             }
             core.shutdown().await;
         }

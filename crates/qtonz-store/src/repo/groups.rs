@@ -33,7 +33,11 @@ pub struct GroupMeta {
 }
 
 /// Create the conversation row of a group before any of its events are applied.
-pub fn create_shell(conn: &Connection, conv: &ConversationId, now_ms: i64) -> Result<(), StoreError> {
+pub fn create_shell(
+    conn: &Connection,
+    conv: &ConversationId,
+    now_ms: i64,
+) -> Result<(), StoreError> {
     conn.execute(
         "INSERT OR IGNORE INTO conversations (conversation_id, kind, created_ms, updated_ms) VALUES (?1, 'group', ?2, ?2)",
         params![conv, now_ms],
@@ -56,7 +60,10 @@ pub fn kind(conn: &Connection, conv: &ConversationId) -> Result<Option<String>, 
         .optional()?)
 }
 
-pub fn intervals(conn: &Connection, conv: &ConversationId) -> Result<Vec<MemberInterval>, StoreError> {
+pub fn intervals(
+    conn: &Connection,
+    conv: &ConversationId,
+) -> Result<Vec<MemberInterval>, StoreError> {
     let mut st = conn.prepare(
         "SELECT employee_id, role, joined_lamport, joined_ms, left_lamport, left_ms FROM conversation_members
          WHERE conversation_id = ?1 ORDER BY employee_id, joined_lamport",
@@ -174,8 +181,13 @@ pub fn member_bounds(
 }
 
 /// Conversations in which `employee` is or ever was a member.
-pub fn with_member_ever(conn: &Connection, employee: &str) -> Result<Vec<ConversationId>, StoreError> {
-    let mut st = conn.prepare("SELECT DISTINCT conversation_id FROM conversation_members WHERE employee_id = ?1")?;
+pub fn with_member_ever(
+    conn: &Connection,
+    employee: &str,
+) -> Result<Vec<ConversationId>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT DISTINCT conversation_id FROM conversation_members WHERE employee_id = ?1",
+    )?;
     let rows = st.query_map(params![employee], |r| r.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -188,7 +200,10 @@ pub struct GroupMember {
     pub role: String,
 }
 
-pub fn current_members(conn: &Connection, conv: &ConversationId) -> Result<Vec<GroupMember>, StoreError> {
+pub fn current_members(
+    conn: &Connection,
+    conv: &ConversationId,
+) -> Result<Vec<GroupMember>, StoreError> {
     let mut st = conn.prepare(
         "SELECT employee_id, role FROM conversation_members WHERE conversation_id = ?1 AND left_lamport IS NULL
          ORDER BY (role = 'admin') DESC, employee_id",

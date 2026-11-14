@@ -2,7 +2,9 @@
 
 Decentralized, peer-to-peer internal messenger for Qtonz Infosoft Pvt Ltd. No central server, no cloud, no internet. Every employee computer is both server and client. Windows 10/11, macOS (Intel & Apple Silicon), Ubuntu.
 
-**Current status: Phase 7 complete — direct messaging.** Phases 2–4 (foundation, discovery, multi-VLAN support) were built on 2026-10-31; Phase 5 (organization key, device authorizations, TLS 1.3 with pinned keys, SAS enrollment, revocation, admin UI), Phase 6 (signed event log, store-and-forward queue, frontier sync, backups) and Phase 7 (chat UI, replies, reactions, edit/delete, receipts, typing, presence, search, notifications) on 2026-11-13. Group messaging (Phase 8) is next.
+**Current status: Phase 8 complete — group messaging** (built 2026-11-14: groups with administrators, permissions, history-on-join, relay between members, mentions). File transfer (Phase 9) is next.
+
+Earlier: **Phase 7 — direct messaging.** Phases 2–4 (foundation, discovery, multi-VLAN support) were built on 2026-10-31; Phase 5 (organization key, device authorizations, TLS 1.3 with pinned keys, SAS enrollment, revocation, admin UI), Phase 6 (signed event log, store-and-forward queue, frontier sync, backups) and Phase 7 (chat UI, replies, reactions, edit/delete, receipts, typing, presence, search, notifications) on 2026-11-13. Group messaging (Phase 8) is next.
 
 Messages for a device that is offline stay queued on the sender until that device confirms it stored them. There is no server holding them: if the sender is switched off too, delivery waits until both are on the network at the same time.
 
@@ -52,6 +54,9 @@ cargo run -p qtonz-cli -- send QT-0002 "hello"      # direct message; queued if 
 cargo run -p qtonz-cli -- tail                      # run the peer and print messages and delivery state as they change
 cargo run -p qtonz-cli -- dump                      # conversations; `dump <conversation-id>` prints the event log
 cargo run -p qtonz-cli -- backup now                # also: backup list, backup restore <file>
+cargo run -p qtonz-cli -- group create --name "Design" --member QT-0002 --member QT-0003   # prints the group id
+cargo run -p qtonz-cli -- group send <group-id> "hello team"
+cargo run -p qtonz-cli -- group info <group-id>     # also: group add|remove|leave|admin|rename
 ```
 
 Set `QTONZ_NO_KEYCHAIN=1` to keep key-wrapping keys in files instead of the OS keychain (CI, containers). Set `QTONZ_DATA_DIR=<folder>` to run the desktop app on another data directory (the CLI uses `--data-dir`); this is how the app is tested against a CLI peer on one PC, see [tests/README.md](tests/README.md).

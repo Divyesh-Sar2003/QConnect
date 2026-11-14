@@ -283,13 +283,17 @@ pub fn wipe_view(conn: &Connection, conv: &ConversationId) -> Result<LocalState,
         let mut st = conn.prepare(
             "SELECT message_id, is_starred, send_state, received_ms FROM messages WHERE conversation_id = ?1",
         )?;
-        let rows = st.query_map(params![conv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let rows = st.query_map(params![conv], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
         local.rows = rows.collect::<Result<_, _>>()?;
         let mut st = conn.prepare(
             "SELECT r.message_id, r.device_id, r.employee_id, r.delivered_ms FROM message_receipts r
              JOIN messages m ON m.message_id = r.message_id WHERE m.conversation_id = ?1",
         )?;
-        let rows = st.query_map(params![conv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let rows = st.query_map(params![conv], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
         local.receipts = rows.collect::<Result<_, _>>()?;
     }
     conn.execute(
@@ -300,8 +304,14 @@ pub fn wipe_view(conn: &Connection, conv: &ConversationId) -> Result<LocalState,
         "DELETE FROM message_receipts WHERE message_id IN (SELECT message_id FROM messages WHERE conversation_id = ?1)",
         params![conv],
     )?;
-    conn.execute("DELETE FROM messages WHERE conversation_id = ?1", params![conv])?;
-    conn.execute("DELETE FROM read_markers WHERE conversation_id = ?1", params![conv])?;
+    conn.execute(
+        "DELETE FROM messages WHERE conversation_id = ?1",
+        params![conv],
+    )?;
+    conn.execute(
+        "DELETE FROM read_markers WHERE conversation_id = ?1",
+        params![conv],
+    )?;
     Ok(local)
 }
 

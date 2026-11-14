@@ -1,6 +1,16 @@
 import { create } from "zustand";
 import { api, errorMessage } from "../lib/ipc";
-import type { ConnectedPeer, ConversationView, MessageRow, OwnPresence, PresenceName, PresenceShown } from "../lib/types";
+import type {
+  ConnectedPeer,
+  ConversationView,
+  CreateGroupRequest,
+  GroupInfo,
+  GroupNotice,
+  MessageRow,
+  OwnPresence,
+  PresenceName,
+  PresenceShown,
+} from "../lib/types";
 
 /** Messages fetched per page. */
 export const PAGE = 80;
@@ -21,7 +31,12 @@ interface ChatState {
   starred: MessageRow[];
   presence: OwnPresence | null;
   error: string | null;
+  /** Group details and change notices for the groups that have been opened. */
+  groups: Record<string, GroupInfo>;
+  notices: Record<string, GroupNotice[]>;
 
+  refreshGroup: (conversationId: string) => Promise<void>;
+  createGroup: (req: CreateGroupRequest) => Promise<boolean>;
   load: () => Promise<void>;
   open: (conversationId: string, focusMessageId?: string | null) => Promise<void>;
   openDm: (employeeId: string) => Promise<void>;
@@ -50,6 +65,32 @@ export const useChatStore = create<ChatState>((set, get) => ({
   starred: [],
   presence: null,
   error: null,
+  groups: {},
+  notices: {},
+
+  refreshGroup: async (conversationId) => {
+    try {
+      const [info, notices] = await Promise.all([api.groups.info(conversationId), api.groups.notices(conversationId)]);
+      set((s) => ({
+        groups: { ...s.groups, [conversationId]: info },
+        notices: { ...s.notices, [conversationId]: notices },
+      }));
+    } catch {
+      // Not a group, or its creating event has not arrived yet.
+    }
+  },
+
+  createGroup: async (req) => {
+    try {
+      const id = await api.groups.create(req);
+      set({ conversations: await api.conversations.list() });
+      await get().open(id);
+      return true;
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      return false;
+    }
+  },
 
   load: async () => {
     try {
@@ -83,6 +124,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const have = get().messages[conversationId]?.length ?? 0;
       const limit = Math.min(500, Math.max(PAGE, have + 20));
       const rows = await api.messages.list(conversationId, null, limit);
+      const known = get().conversations.find((c) => c.conversation_id === conversationId);
+      if (!known || known.kind === "group") void get().refreshGroup(conversationId);
       set((s) => ({
         messages: { ...s.messages, [conversationId]: rows },
         hasMore: { ...s.hasMore, [conversationId]: rows.length >= limit },

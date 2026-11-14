@@ -28,6 +28,10 @@ pub const BACKUPS_KEPT: usize = 7;
 const BACKUP_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 /// How often the queue is re-examined for connected peers (covers a lost ACK).
 const QUEUE_TICK: Duration = Duration::from_secs(10);
+/// Frontiers are re-sent to connected peers every this many ticks (60 s).
+const REOFFER_EVERY_TICKS: u32 = 6;
+/// How long after receiving group events the relay offer goes out.
+const GROUP_RELAY_DELAY: Duration = Duration::from_millis(1000);
 
 impl AppCore {
     /// The engine, with the current employee id (it changes on enrollment/reset).
@@ -36,7 +40,7 @@ impl AppCore {
         self.sync.clone()
     }
 
-    async fn sync_run<T, F>(&self, f: F) -> Result<T, SyncError>
+    pub(crate) async fn sync_run<T, F>(&self, f: F) -> Result<T, SyncError>
     where
         T: Send + 'static,
         F: FnOnce(&SyncEngine) -> Result<T, SyncError> + Send + 'static,
@@ -70,13 +74,32 @@ impl AppCore {
     }
 
     pub(crate) async fn on_sync_offer(&self, from: DeviceId, offer: SyncOffer) {
-        match self.sync_run(move |s| s.on_offer(from, &offer)).await {
-            Ok(batches) => {
-                let n: usize = batches.iter().map(|b| b.events.len()).sum();
+        let is_reply = offer.reply;
+        let scope: Option<Vec<ConversationId>> = offer.partial.then(|| {
+            offer
+                .conversations
+                .iter()
+                .map(|c| c.conversation_id)
+                .collect()
+        });
+        match self.sync_run(move |s| s.on_offer_full(from, &offer)).await {
+            Ok(reply) => {
+                let n: usize = reply.batches.iter().map(|b| b.events.len()).sum();
                 if n > 0 {
                     info!(peer = %from.short(), events = n, "sync: sending events the peer lacks");
                 }
-                self.send_batches(from, batches).await;
+                self.send_batches(from, reply.batches).await;
+                // The peer holds something we do not: show it our side, once.
+                if reply.peer_ahead && !is_reply {
+                    let back = self
+                        .sync_run(move |s| s.offer_for(from, scope.as_deref(), true))
+                        .await;
+                    if let Ok(Some(o)) = back {
+                        if let Ok(f) = Frame::new(FrameType::SyncOffer, &o) {
+                            self.peers.send(&from, f).await;
+                        }
+                    }
+                }
                 self.emit_pending().await;
             }
             Err(e) => warn!(peer = %from.short(), "sync offer failed: {e}"),
@@ -143,6 +166,48 @@ impl AppCore {
         for d in out.relay_targets {
             self.drain_queue(d).await;
         }
+        // Other members of these groups may not be connected to whoever sent this.
+        for g in out.groups {
+            let _ = self.relay_tx.send(g);
+        }
+    }
+
+    /// Group relay: shortly after new group events were stored, tell the other
+    /// connected members what this device now holds for those groups. A member that
+    /// is missing something answers with its own frontier and is sent the events.
+    /// In a fully connected office this costs one small frame per member and finds
+    /// nothing to send; where two members cannot reach each other it is what
+    /// carries their messages across.
+    pub(crate) fn spawn_group_relay(
+        self: &Arc<Self>,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<ConversationId>,
+    ) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(first) = rx.recv().await {
+                // Let the burst finish, and give the author the first chance.
+                tokio::time::sleep(GROUP_RELAY_DELAY).await;
+                let mut convs = vec![first];
+                while let Ok(c) = rx.try_recv() {
+                    if !convs.contains(&c) {
+                        convs.push(c);
+                    }
+                }
+                let Some(core) = weak.upgrade() else { break };
+                for peer in core.peers.connected().await {
+                    let device = peer.device_id();
+                    let scope = convs.clone();
+                    let offer = core
+                        .sync_run(move |s| s.offer_for(device, Some(&scope), false))
+                        .await;
+                    if let Ok(Some(o)) = offer {
+                        if let Ok(f) = Frame::new(FrameType::SyncOffer, &o) {
+                            core.peers.send(&device, f).await;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub(crate) async fn on_ack(&self, from: DeviceId, ack: Ack) {
@@ -185,7 +250,29 @@ impl AppCore {
         }
     }
 
-    async fn emit_pending(&self) {
+    async fn holds_groups(&self) -> bool {
+        self.store
+            .run(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM conversations WHERE kind = 'group')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Tell `device` what we hold; it answers with whatever we lack.
+    pub(crate) async fn send_offer(&self, device: DeviceId) {
+        if let Ok(Some(o)) = self.sync_run(move |s| s.offer(device)).await {
+            if let Ok(f) = Frame::new(FrameType::SyncOffer, &o) {
+                self.peers.send(&device, f).await;
+            }
+        }
+    }
+
+    pub(crate) async fn emit_pending(&self) {
         let status = self.network_status().await;
         self.bus.emit(CoreEvent::NetworkStatus(status));
     }
@@ -195,9 +282,20 @@ impl AppCore {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(QUEUE_TICK);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut n: u32 = 0;
             loop {
                 tick.tick().await;
+                n = n.wrapping_add(1);
                 let Some(core) = weak.upgrade() else { break };
+                // Groups: an event reaches a member through whoever has it, not only
+                // from its author. Devices that stay connected for hours exchange
+                // frontiers once a minute so that this also happens without a
+                // reconnect. Only frontiers travel unless something is missing.
+                if n.is_multiple_of(REOFFER_EVERY_TICKS) && core.holds_groups().await {
+                    for c in core.peers.connected().await {
+                        core.send_offer(c.device_id()).await;
+                    }
+                }
                 if core.sync.pending_count() == 0 {
                     continue;
                 }
@@ -210,7 +308,7 @@ impl AppCore {
 
     /* --------------------------------------------------------- operations */
 
-    fn parse_conv(id: &str) -> anyhow::Result<ConversationId> {
+    pub(crate) fn parse_conv(id: &str) -> anyhow::Result<ConversationId> {
         ConversationId::parse(id).map_err(|_| anyhow!("invalid conversation id"))
     }
     fn parse_msg(id: &str) -> anyhow::Result<EventId> {
@@ -229,7 +327,7 @@ impl AppCore {
 
     /// Author an event and push it to the connected member devices. Offline devices
     /// receive it from the queue when they connect.
-    async fn author(
+    pub(crate) async fn author(
         &self,
         conv: ConversationId,
         kind: EventKind,
@@ -287,10 +385,38 @@ impl AppCore {
         text: &str,
         reply_to: Option<&str>,
     ) -> anyhow::Result<String> {
+        self.send_message_with(conversation_id, text, reply_to, &[])
+            .await
+    }
+
+    /// Like [`Self::send_message`], naming the members the text mentions. Mentions of
+    /// people who are not members of the conversation are dropped.
+    pub async fn send_message_with(
+        &self,
+        conversation_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        mentions: &[String],
+    ) -> anyhow::Result<String> {
         let conv = Self::parse_conv(conversation_id)?;
+        let mentions: Vec<EmployeeId> = if mentions.is_empty() {
+            vec![]
+        } else {
+            let members = self
+                .store
+                .run(move |c| conversations::members(c, &conv))
+                .await?;
+            let mut out: Vec<EmployeeId> = Vec::new();
+            for m in mentions {
+                if members.contains(m) && !out.iter().any(|x| x.as_str() == m) {
+                    out.push(EmployeeId::new(m.as_str()));
+                }
+            }
+            out
+        };
         let body = MessageCreated {
             text: Self::check_text(text)?,
-            mentions: vec![],
+            mentions,
             reply_to: reply_to.map(Self::parse_msg).transpose()?,
             attachments: vec![],
         };
@@ -412,13 +538,20 @@ impl AppCore {
         let (rows, users, read) = self
             .store
             .run(move |c| {
-                let rows = conversations::list(c)?;
+                // A group shows up once its creating event has been applied.
+                let rows: Vec<_> = conversations::list(c)?
+                    .into_iter()
+                    .filter(|r| r.kind != "group" || r.title.is_some())
+                    .collect();
                 let mut read = std::collections::HashMap::new();
                 for r in &rows {
-                    read.insert(
-                        r.conversation_id,
-                        messages::read_by_others(c, &r.conversation_id, &me_q)?,
-                    );
+                    // "Read" in a group means read by every other member.
+                    let v = if r.kind == "group" {
+                        messages::read_by_all_others(c, &r.conversation_id, &me_q)?
+                    } else {
+                        messages::read_by_others(c, &r.conversation_id, &me_q)?
+                    };
+                    read.insert(r.conversation_id, v);
                 }
                 Ok((rows, directory::list_users(c)?, read))
             })
@@ -450,17 +583,26 @@ impl AppCore {
                     (None, Some(t)) => t.clone(),
                     (None, None) => "Conversation".into(),
                 };
-                let peer_connected = peer
-                    .as_ref()
-                    .map(|p| connected.contains(p))
-                    .unwrap_or(false);
+                let peer_connected = match &peer {
+                    Some(p) => connected.contains(p),
+                    // Group: at least one other member is connected.
+                    None => row
+                        .members
+                        .iter()
+                        .any(|m| Some(m.as_str()) != me.as_deref() && connected.contains(m)),
+                };
                 let read_by_others = read.get(&row.conversation_id).copied().unwrap_or(0);
+                let i_am_member = me
+                    .as_deref()
+                    .map(|m| row.members.iter().any(|x| x == m))
+                    .unwrap_or(false);
                 ConversationView {
                     row,
                     peer_employee: peer,
                     display_title,
                     peer_connected,
                     read_by_others,
+                    i_am_member,
                 }
             })
             .collect()

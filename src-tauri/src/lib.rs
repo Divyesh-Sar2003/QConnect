@@ -118,6 +118,13 @@ pub fn run() {
             commands::messaging::typing_set,
             commands::messaging::presence_get,
             commands::messaging::presence_set,
+            commands::messaging::groups_create,
+            commands::messaging::groups_info,
+            commands::messaging::groups_update,
+            commands::messaging::groups_add_member,
+            commands::messaging::groups_remove_member,
+            commands::messaging::groups_set_admin,
+            commands::messaging::groups_notices,
         ])
         .build(tauri::generate_context!())
         .expect("error while building QTONZ CONNECT")

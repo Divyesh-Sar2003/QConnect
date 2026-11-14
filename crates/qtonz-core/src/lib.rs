@@ -12,6 +12,7 @@ pub mod bus;
 pub mod chat;
 pub mod config;
 pub mod enrollment;
+pub mod groups;
 pub mod logging;
 pub mod messaging;
 pub mod paths;

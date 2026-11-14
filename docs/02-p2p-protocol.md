@@ -283,14 +283,38 @@ The engine lives in `crates/qtonz-sync`; `qtonz-core/src/messaging.rs` moves its
 | Frontier contents | Only author devices the sender holds events from are listed; an author absent from the offer means "I have nothing from it", so the peer sends everything. |
 | ACK | Sent after the SQLite transaction that stored the batch has committed. Duplicates are acknowledged again. Events that fail validation (bad signature, author not in the directory, author not a member, sequence conflict) are neither stored nor acknowledged and are written to the audit log as `events_rejected`. |
 | Retry | A queued event sent to a connected device is not re-sent for 30 s; a reconnect makes everything due at once. A 10 s ticker drains the queue for connected devices, which covers a lost ACK without a reconnect. |
-| Relay | A received event is queued for this employee's **other devices** only. Relaying group events between members arrives with groups in Phase 8. |
+| Relay | A received event is queued for this employee's **other devices** only. Group events travel between members as described in §6.8. |
 | Unknown DM | The first valid event of a DM we do not have yet creates the conversation, provided its id equals the deterministic DM id of the author and this employee. |
 | Authoring | An event that would not apply locally (editing or deleting someone else's message, reacting to a message that does not exist) is refused and nothing is stored. |
 | Edit tie-break | `(lamport, created_ms)`, then the lexicographically greater text. The result is the same on every device, as with the event id in §6.5. |
 | Reactions | Removals are kept as tombstones (migration `0002`) so that an older "add" arriving later cannot resurrect a removed reaction. |
-| Group kinds | Stored and synchronized, but left unapplied until the membership state machine exists (Phase 8). |
+| Group kinds | Applied by replay since Phase 8, see §6.8. In a direct conversation they are rejected. |
 | Restore from an old backup | Both directions repair the counter: the peer's offer shows how far it has seen this device's events, and this device's own events coming back in `EVENTS` advance it too. `backup restore` re-offers to every connected peer immediately. A database can only be restored on the device it came from. |
 | Revoked devices | Queue rows for a revoked device are removed when the revocation is applied, since nothing will ever be delivered to it. This is the only case in which queue rows are removed without an ACK; age never removes them. |
+
+### 6.8 Groups as built in Phase 8
+
+Code: `crates/qtonz-sync/src/group.rs` (rules), `apply.rs` (membership checks on content, view rebuild), `engine.rs` (who receives what), `crates/qtonz-core/src/groups.rs` (operations).
+
+**Membership is a replay, never an incremental update.** Whenever a control event (kinds 10–15) arrives, all control events of the group are replayed in `(lamport, created_ms, id)` order. An event that is not allowed in the state it meets is rejected and everything after it is evaluated without it. Two devices that hold the same control events therefore compute the same members, roles, name and permission history.
+
+| Rule | As built |
+|---|---|
+| Creation | The group exists from the `GroupCreated` event whose id equals the conversation id; its author must list themselves as an administrator. Any other `GroupCreated` in that conversation is rejected, so a group cannot be re-created or taken over. |
+| Who may change what | Only someone who is a member at that point. `GroupUpdated`, `AdminGranted`, `AdminRevoked`: administrators. `MemberAdded`: administrators, or any member while `allow_member_invite` is in force. `MemberRemoved`: administrators, or a member removing themselves. The `by` field must equal the author. |
+| Last administrator | A removal or revocation that would leave a non-empty group without an administrator is rejected. The last person may leave an otherwise empty group. |
+| Concurrent changes | Two administrators removing each other at the same Lamport value: the event that sorts first wins, the other author is no longer a member when their event is reached. Same outcome on every device. |
+| Membership history | `conversation_members` holds one row per period with one role, `[joined_lamport, left_lamport)`. A role change closes one period and opens the next. |
+| Content events | A message, edit, delete, reaction or read marker counts only if its author was a member at the event's Lamport value. With `allow_member_post` off (at that Lamport value) only administrators' messages count. A message may be deleted by its author or by someone who is an administrator at that point. Events that do not count stay in the log, marked rejected, so sequence numbers stay contiguous. |
+| Late control events | If a control event changes the history at a point where content events already exist (for example a removal that was made while this device was offline), the conversation view is rebuilt from the log. Stars, delivery state and receipts are kept. The result is what it would have been had the event arrived first. |
+| Acceptance into the log | For a group this device holds, any correctly signed event from an organization device is stored; whether it counts is decided at apply time, because the events that make its author a member may still be on the way. An unknown group is accepted when the batch carries its creating event and this employee is named in it, is added in the same batch, or the sender is a founding member or another device of this employee. |
+| Who is sent what | Control events: all of them to current members; to someone who left, up to and including their removal. Content: the periods in which the employee was a member; if `share_history_on_join` is set, also everything before they joined; never anything after they left. Someone who is added is queued everything they may see, control events first. |
+| Relay between members | (1) On every connect, the usual full `SYNC_OFFER` exchange: each side sends whatever the other lacks, from any author. (2) One second after storing new group events, a device sends a *partial* offer for those groups to its connected peers; a peer that is missing something answers with its own (reply) offer and is sent the events. (3) Once a minute, connected devices that hold groups exchange full offers as a safety net. In a fully connected office (2) costs one small frame per member and finds nothing to send. |
+| `SYNC_OFFER` fields | `partial`: only the listed conversations are covered. `reply`: sent in answer to an offer; never answered with another offer, which is what ends the exchange. A conversation offered with an empty frontier means "I hold nothing of it". |
+| Read state | In a group a message shows as read when **every** other current member has read it. |
+| Mentions | Carried in `MessageCreated.mentions`; mentions of non-members are dropped when the message is authored. A mention notifies even if the conversation is muted on that device. |
+
+Limits to be aware of: a member who was removed while offline can keep writing until their device learns of the removal; those messages are rejected everywhere once the removal is known. An organization member who is not in a group can make members' devices store (never show) events for it by sending correctly signed ones. Lamport values are chosen by the author, so a removed member could backdate a message to before their removal; the organization's audit of who wrote what still applies, since every event is signed.
 
 ---
 

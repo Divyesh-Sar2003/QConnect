@@ -3,17 +3,17 @@
 use crate::apply::{apply_pending, note_lamport};
 use crate::error::SyncError;
 use crate::group::PermissionHistory;
-use qtonz_proto::events::{GroupCreated, GroupPermissions, MemberChange};
-use qtonz_store::repo::groups;
 use qtonz_identity::device_key::verify_signature;
 use qtonz_identity::DeviceKey;
 use qtonz_proto::consts::MAX_EVENTS_PER_FRAME;
 use qtonz_proto::events::{Event, EventKind};
+use qtonz_proto::events::{GroupCreated, GroupPermissions, MemberChange};
 use qtonz_proto::sync::{
     ConversationFrontier, EventsBatch, FrontierEntry, MissingRange, SyncOffer,
 };
 use qtonz_proto::{ConversationId, DeviceId, EmployeeId, EventId};
 use qtonz_store::repo::events::InsertOutcome;
+use qtonz_store::repo::groups;
 use qtonz_store::repo::{conversations, events as ev, messages, sync_queue};
 use qtonz_store::Store;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -53,6 +53,16 @@ pub struct ReceiveOutcome {
     pub conversations: Vec<ConversationId>,
     /// Our own other devices that now have these events queued.
     pub relay_targets: Vec<DeviceId>,
+    /// Groups that received new events: other members may be missing them too.
+    pub groups: Vec<ConversationId>,
+}
+
+/// Answer to a `SYNC_OFFER`.
+#[derive(Debug, Default)]
+pub struct OfferReply {
+    pub batches: Vec<EventsBatch>,
+    /// The peer holds events we lack.
+    pub peer_ahead: bool,
 }
 
 fn now_ms() -> i64 {
@@ -337,6 +347,11 @@ impl SyncEngine {
                         }
                     }
                 }
+                for conv in &touched {
+                    if groups::kind(tx, conv)?.as_deref() == Some("group") {
+                        out.groups.push(*conv);
+                    }
+                }
                 out.conversations = touched.into_iter().collect();
                 Ok(out)
             })();
@@ -350,6 +365,17 @@ impl SyncEngine {
     /// Our frontiers for every conversation we share with `peer`'s employee.
     /// `None` if the device is not in the directory.
     pub fn offer(&self, peer: DeviceId) -> Result<Option<SyncOffer>, SyncError> {
+        self.offer_for(peer, None, false)
+    }
+
+    /// Like [`Self::offer`], limited to `only` (a partial offer) when given. `None`
+    /// also when nothing in `only` is shared with the peer.
+    pub fn offer_for(
+        &self,
+        peer: DeviceId,
+        only: Option<&[ConversationId]>,
+        reply: bool,
+    ) -> Result<Option<SyncOffer>, SyncError> {
         let me = self.me();
         let out = self.store.with_conn(|c| {
             let Some(peer_emp) = employee_of(c, &peer)? else {
@@ -357,6 +383,9 @@ impl SyncEngine {
             };
             let mut conversations_out = Vec::new();
             for conv in shared_conversations(c, &peer_emp, me.as_ref())? {
+                if only.is_some_and(|o| !o.contains(&conv)) {
+                    continue;
+                }
                 let fr = ev::frontier(c, &conv)?;
                 conversations_out.push(ConversationFrontier {
                     conversation_id: conv,
@@ -379,28 +408,71 @@ impl SyncEngine {
                         .collect(),
                 });
             }
+            // A conversation named in `only` that this device has never heard of is
+            // offered with an empty frontier: "I hold nothing of it". If the peer
+            // counts this employee as a member, it answers with the whole of it.
+            for conv in only.unwrap_or_default() {
+                if !conversations::exists(c, conv)? {
+                    conversations_out.push(ConversationFrontier {
+                        conversation_id: *conv,
+                        frontier: vec![],
+                        missing: vec![],
+                    });
+                }
+            }
+            if only.is_some() && conversations_out.is_empty() {
+                return Ok(None);
+            }
             Ok(Some(SyncOffer {
                 conversations: conversations_out,
+                partial: only.is_some(),
+                reply,
             }))
         })?;
         Ok(out)
     }
 
-    /// The peer told us what it holds: compute what it lacks, drop queue rows it no
-    /// longer needs, and fast-forward our own sequence counters if the peer has seen
-    /// more of our events than we remember (restore from an old backup).
+    /// See [`Self::on_offer_full`]; returns only the events to send.
     pub fn on_offer(
         &self,
         from: DeviceId,
         offer: &SyncOffer,
     ) -> Result<Vec<EventsBatch>, SyncError> {
+        Ok(self.on_offer_full(from, offer)?.batches)
+    }
+
+    /// The peer told us what it holds: compute what it lacks, drop queue rows it no
+    /// longer needs, and fast-forward our own sequence counters if the peer has seen
+    /// more of our events than we remember (restore from an old backup).
+    ///
+    /// `peer_ahead` reports that the offer shows events we do not hold; the caller
+    /// then sends its own offer back (unless this one was already a reply) so that the
+    /// peer fills us in.
+    pub fn on_offer_full(
+        &self,
+        from: DeviceId,
+        offer: &SyncOffer,
+    ) -> Result<OfferReply, SyncError> {
         let me = self.me();
         let ours = self.key.device_id();
         let out = self.store.with_tx(|tx| {
-            let r: Result<Vec<EventsBatch>, SyncError> = (|| {
+            let r: Result<OfferReply, SyncError> = (|| {
                 let Some(from_emp) = employee_of(tx, &from)? else {
-                    return Ok(vec![]);
+                    return Ok(OfferReply::default());
                 };
+                let mut peer_ahead = false;
+                for t in &offer.conversations {
+                    if !conversations::exists(tx, &t.conversation_id)? {
+                        peer_ahead = true;
+                        continue;
+                    }
+                    for f in &t.frontier {
+                        if f.max_seq > ev::max_contiguous(tx, &t.conversation_id, &f.author_device)?
+                        {
+                            peer_ahead = true;
+                        }
+                    }
+                }
                 let theirs: HashMap<ConversationId, &ConversationFrontier> = offer
                     .conversations
                     .iter()
@@ -409,6 +481,10 @@ impl SyncEngine {
                 let mut to_send: Vec<Event> = Vec::new();
                 for conv in shared_conversations(tx, &from_emp, me.as_ref())? {
                     let their = theirs.get(&conv);
+                    // A partial offer says nothing about conversations it leaves out.
+                    if offer.partial && their.is_none() {
+                        continue;
+                    }
                     let their_max = |dev: &DeviceId| {
                         their
                             .and_then(|t| t.frontier.iter().find(|f| f.author_device == *dev))
@@ -471,7 +547,10 @@ impl SyncEngine {
                         e.id,
                     )
                 });
-                Ok(batches(to_send))
+                Ok(OfferReply {
+                    batches: batches(to_send),
+                    peer_ahead,
+                })
             })();
             r.map_err(Into::into)
         })?;
@@ -665,7 +744,7 @@ impl Visibility {
             return Ok(false);
         };
         if is_control(e.kind) {
-            return Ok(left.map_or(true, |l| e.lamport <= l));
+            return Ok(left.is_none_or(|l| e.lamport <= l));
         }
         if left.is_some_and(|l| e.lamport >= l) {
             return Ok(false);
@@ -1469,14 +1548,24 @@ mod tests {
 
     use qtonz_proto::events::{AdminChange, GroupUpdated};
 
-    fn member_change(n: &Node, conv: ConversationId, kind: EventKind, target: &str) -> Result<Authored, SyncError> {
+    fn member_change(
+        n: &Node,
+        conv: ConversationId,
+        kind: EventKind,
+        target: &str,
+    ) -> Result<Authored, SyncError> {
         let b = MemberChange {
             employee_id: EmployeeId::new(target),
             by: n.emp.clone(),
         };
         n.engine.author(conv, kind, cbor::encode(&b).unwrap())
     }
-    fn admin_change(n: &Node, conv: ConversationId, kind: EventKind, target: &str) -> Result<Authored, SyncError> {
+    fn admin_change(
+        n: &Node,
+        conv: ConversationId,
+        kind: EventKind,
+        target: &str,
+    ) -> Result<Authored, SyncError> {
         let b = AdminChange {
             employee_id: EmployeeId::new(target),
         };
@@ -1541,7 +1630,13 @@ mod tests {
         let m = say(b, conv, "hello team").unwrap();
         assert_eq!(m.targets.len(), 2);
         flush(b, a, true);
-        let state = |n: &Node| n.store.with_conn(|c| messages::list(c, &conv, None, 10)).unwrap()[0].send_state.clone();
+        let state = |n: &Node| {
+            n.store
+                .with_conn(|c| messages::list(c, &conv, None, 10))
+                .unwrap()[0]
+                .send_state
+                .clone()
+        };
         assert_eq!(state(b), "delivered_some");
         flush(b, c, true);
         assert_eq!(state(b), "delivered_all");
@@ -1580,9 +1675,20 @@ mod tests {
         // An administrator may delete a member's message; a member may not delete
         // someone else's.
         let hello = m.event.id;
-        assert!(d.engine.author(conv, EventKind::MessageDeleted, cbor::encode(&MessageDeleted { message_id: hello }).unwrap()).is_err());
+        assert!(d
+            .engine
+            .author(
+                conv,
+                EventKind::MessageDeleted,
+                cbor::encode(&MessageDeleted { message_id: hello }).unwrap()
+            )
+            .is_err());
         a.engine
-            .author(conv, EventKind::MessageDeleted, cbor::encode(&MessageDeleted { message_id: hello }).unwrap())
+            .author(
+                conv,
+                EventKind::MessageDeleted,
+                cbor::encode(&MessageDeleted { message_id: hello }).unwrap(),
+            )
             .unwrap();
         flush(a, b, true);
         assert!(view(b, &conv)[0].2, "deleted for everyone");
@@ -1600,7 +1706,10 @@ mod tests {
         say(a, conv, "after B left").unwrap();
         connect(a, b);
         connect(c, b);
-        assert!(!texts(b, &conv).contains(&"after B left".to_string()), "nothing after removal reaches B");
+        assert!(
+            !texts(b, &conv).contains(&"after B left".to_string()),
+            "nothing after removal reaches B"
+        );
     }
 
     #[test]
@@ -1661,21 +1770,37 @@ mod tests {
         say(b, conv, "and one more").unwrap();
         connect(b, c);
         assert_eq!(texts(c, &conv).len(), 3, "C has no reason to doubt B yet");
-        c.store.with_conn(|x| messages::set_starred(x, &star, true)).unwrap();
+        c.store
+            .with_conn(|x| messages::set_starred(x, &star, true))
+            .unwrap();
         // C's own message, and a star on a message that stays, survive the rebuild.
         let keep = say(c, conv, "from C").unwrap().event.id;
-        c.store.with_conn(|x| messages::set_starred(x, &keep, true)).unwrap();
+        c.store
+            .with_conn(|x| messages::set_starred(x, &keep, true))
+            .unwrap();
 
         // The removal arrives: B's messages at or after it no longer count.
         connect(a, c);
         assert_eq!(texts(c, &conv), vec!["before", "from C"]);
         assert_eq!(texts(a, &conv), vec!["before", "from C"]);
         assert_eq!(members(c, &conv).len(), 2);
-        assert!(c.store.with_conn(|x| messages::get(x, &keep)).unwrap().unwrap().is_starred);
+        assert!(
+            c.store
+                .with_conn(|x| messages::get(x, &keep))
+                .unwrap()
+                .unwrap()
+                .is_starred
+        );
         // B's events are still in the log (the sequence stays contiguous), rejected.
         let rejected: i64 = c
             .store
-            .with_conn(|x| Ok(x.query_row("SELECT COUNT(*) FROM events WHERE applied = 2", [], |r| r.get(0))?))
+            .with_conn(|x| {
+                Ok(
+                    x.query_row("SELECT COUNT(*) FROM events WHERE applied = 2", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
             .unwrap();
         assert_eq!(rejected, 2);
         // B learns it was removed and ends with the same view of what counted.
@@ -1685,6 +1810,61 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("not a member"));
+    }
+
+    /// The relay path used between devices that are already connected: a partial
+    /// offer for one group, answered by a member that has never heard of that group.
+    #[test]
+    fn partial_offer_brings_an_unknown_group_to_a_member() {
+        let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
+        let (a, b, c, d) = (&n[0], &n[1], &n[2], &n[3]);
+        let conv = group(a, &[b, c], false);
+        say(a, conv, "kickoff").unwrap();
+        flush(a, b, true); // only B hears from A
+        assert!(texts(c, &conv).is_empty());
+
+        // B tells C what it holds for that group.
+        let offer = b
+            .engine
+            .offer_for(c.dev(), Some(&[conv]), false)
+            .unwrap()
+            .unwrap();
+        assert!(offer.partial && !offer.reply);
+        let reply = c.engine.on_offer_full(b.dev(), &offer).unwrap();
+        assert!(reply.peer_ahead && reply.batches.is_empty());
+        // C answers "I have nothing of it"; B sends the group and its messages.
+        let back = c
+            .engine
+            .offer_for(b.dev(), Some(&[conv]), true)
+            .unwrap()
+            .unwrap();
+        assert!(back.partial && back.reply);
+        assert!(back.conversations[0].frontier.is_empty());
+        deliver(b, c, b.engine.on_offer(c.dev(), &back).unwrap(), true);
+        assert_eq!(texts(c, &conv), vec!["kickoff"]);
+        assert_eq!(members(c, &conv).len(), 3);
+
+        // Someone who is not a member gets nothing by asking the same way.
+        let ask = d
+            .engine
+            .offer_for(b.dev(), Some(&[conv]), true)
+            .unwrap()
+            .unwrap();
+        assert!(b.engine.on_offer(d.dev(), &ask).unwrap().is_empty());
+        // A partial offer leaves every other conversation alone.
+        let dm = a.engine.ensure_dm(&b.emp).unwrap();
+        a.engine
+            .author(dm, EventKind::MessageCreated, msg("private"))
+            .unwrap();
+        let only_group = b
+            .engine
+            .offer_for(a.dev(), Some(&[conv]), false)
+            .unwrap()
+            .unwrap();
+        let sent = a.engine.on_offer(b.dev(), &only_group).unwrap();
+        assert!(sent
+            .iter()
+            .all(|b| b.events.iter().all(|e| e.conversation_id == conv)));
     }
 
     /// Four employees, random messages, renames, additions, removals and role changes
@@ -1697,7 +1877,9 @@ mod tests {
             let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
             let conv = group(&n[0], &[&n[1], &n[2]], true);
             let names = ["QT-A", "QT-B", "QT-C", "QT-D"];
-            let pairs: Vec<(usize, usize)> = (0..4).flat_map(|i| ((i + 1)..4).map(move |j| (i, j))).collect();
+            let pairs: Vec<(usize, usize)> = (0..4)
+                .flat_map(|i| ((i + 1)..4).map(move |j| (i, j)))
+                .collect();
             let mut up = vec![true; pairs.len()];
             for step in 0..400 {
                 if rng.gen_ratio(1, 10) {
@@ -1757,10 +1939,25 @@ mod tests {
                     .unwrap()
             };
             for x in &inside {
-                assert_eq!(members(x, &conv), members(first, &conv), "seed {seed}: members differ on {}", x.emp);
+                assert_eq!(
+                    members(x, &conv),
+                    members(first, &conv),
+                    "seed {seed}: members differ on {}",
+                    x.emp
+                );
                 assert_eq!(title(x), title(first), "seed {seed}: name differs");
-                assert_eq!(log(x, &conv), log(first, &conv), "seed {seed}: logs differ on {}", x.emp);
-                assert_eq!(view(x, &conv), view(first, &conv), "seed {seed}: views differ on {}", x.emp);
+                assert_eq!(
+                    log(x, &conv),
+                    log(first, &conv),
+                    "seed {seed}: logs differ on {}",
+                    x.emp
+                );
+                assert_eq!(
+                    view(x, &conv),
+                    view(first, &conv),
+                    "seed {seed}: views differ on {}",
+                    x.emp
+                );
             }
             assert!(
                 members(first, &conv).iter().any(|(_, r)| r == "admin"),
@@ -1769,8 +1966,14 @@ mod tests {
             // Nobody who is outside by the members' state believes to be inside.
             for x in &n {
                 let believes = members(x, &conv).iter().any(|(e, _)| e == x.emp.as_str());
-                let is = members(first, &conv).iter().any(|(e, _)| e == x.emp.as_str());
-                assert_eq!(believes, is, "seed {seed}: {} disagrees about its own membership", x.emp);
+                let is = members(first, &conv)
+                    .iter()
+                    .any(|(e, _)| e == x.emp.as_str());
+                assert_eq!(
+                    believes, is,
+                    "seed {seed}: {} disagrees about its own membership",
+                    x.emp
+                );
             }
         }
     }
