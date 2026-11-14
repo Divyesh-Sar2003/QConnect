@@ -598,6 +598,29 @@ impl AppCore {
         Ok(())
     }
 
+    /// Remove a department that no employee belongs to.
+    pub async fn admin_remove_department(&self, department_id: &str) -> anyhow::Result<()> {
+        let org = self.load_org_key()?;
+        let mut dir = self.current_directory().await;
+        let users = dir
+            .employees
+            .iter()
+            .filter(|e| e.department_id == department_id)
+            .count();
+        if users > 0 {
+            bail!("{users} employee(s) are still in this department; move them first");
+        }
+        let before = dir.departments.len();
+        dir.departments.retain(|d| d.department_id != department_id);
+        if dir.departments.len() == before {
+            bail!("unknown department");
+        }
+        self.publish_directory(&org, dir).await?;
+        self.audit_admin("department_removed", Some(department_id.into()), None)
+            .await;
+        Ok(())
+    }
+
     /// Create a single-use pre-authorization token for an employee (`docs/05` §4.2).
     pub async fn admin_create_preauth(
         &self,

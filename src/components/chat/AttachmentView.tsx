@@ -227,6 +227,7 @@ function Action({
     <button
       type="button"
       title={title}
+      aria-label={title}
       onClick={onClick}
       className={clsx(
         "h-8 w-8 shrink-0 rounded-lg grid place-items-center",

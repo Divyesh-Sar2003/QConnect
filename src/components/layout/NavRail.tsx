@@ -48,6 +48,7 @@ export function NavRail() {
           key={to}
           to={to}
           title={label}
+          aria-label={to === "/messages/unread" && unread > 0 ? `${label}, ${unread} unread` : label}
           className={({ isActive }) =>
             clsx(
               "group relative h-11 w-11 rounded-xl grid place-items-center transition-all duration-150",

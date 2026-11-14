@@ -459,6 +459,8 @@ function HeaderButton({
     <button
       type="button"
       title={title}
+      aria-label={title}
+      aria-pressed={active}
       onClick={onClick}
       className={
         "h-9 w-9 rounded-xl grid place-items-center hover:text-[var(--text)] hover:bg-[var(--surface-2)] " +

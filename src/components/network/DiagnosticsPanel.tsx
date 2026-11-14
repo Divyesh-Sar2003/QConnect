@@ -6,6 +6,7 @@ import { formatClock } from "../../lib/format";
 import type { BroadcastTestResult, LoopbackTestResult, PortSelfTest } from "../../lib/types";
 import { useNetworkStore } from "../../stores/network";
 import { Badge, Button, Section } from "../ui";
+import { DiagnosticsReport } from "../../views/AdminExtras";
 
 function Counter({ label, value, tone }: { label: string; value: number; tone?: "warn" }) {
   return (
@@ -300,12 +301,7 @@ export function DiagnosticsPanel() {
         )}
       </Section>
 
-      <Section title="Not yet available" description="Arrive with authenticated connections in Phase 5.">
-        <ul className="text-sm text-muted list-disc pl-5 space-y-1">
-          <li>Port accessibility test from a peer (asks a connected device to connect back)</li>
-          <li>Peer connectivity test through TLS (TCP → TLS → signed HELLO)</li>
-        </ul>
-      </Section>
+      <DiagnosticsReport />
     </div>
   );
 }

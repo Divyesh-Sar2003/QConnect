@@ -277,6 +277,7 @@ function IconButton({ title, onClick, children }: { title: string; onClick: () =
     <button
       type="button"
       title={title}
+      aria-label={title}
       onClick={onClick}
       className="h-7 w-7 rounded-md grid place-items-center text-muted hover:text-[var(--text)] hover:bg-[var(--surface-2)]"
     >

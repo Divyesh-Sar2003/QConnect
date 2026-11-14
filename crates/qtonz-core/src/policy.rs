@@ -18,6 +18,53 @@ use qtonz_store::repo::{
 use std::collections::HashSet;
 use tracing::{info, warn};
 
+/// What a policy bundle adds to discovery: one item per valid entry, either a
+/// broadcast target or a manual peer. Entries that do not parse are skipped.
+pub(crate) fn policy_additions(
+    policy: &PolicyBundle,
+) -> Vec<(
+    Option<qtonz_net::BroadcastTarget>,
+    Option<qtonz_net::ManualPeer>,
+)> {
+    let mut out = Vec::new();
+    for cidr in &policy.broadcast_targets {
+        if let Ok(net) = cidr.trim().parse::<ipnet::Ipv4Net>() {
+            out.push((
+                Some(qtonz_net::BroadcastTarget {
+                    label: "Organization policy".into(),
+                    network: net.trunc().to_string(),
+                    broadcast: net.broadcast(),
+                    enabled: true,
+                }),
+                None,
+            ));
+        }
+    }
+    for seed in &policy.seed_peers {
+        let seed = seed.trim();
+        if seed.is_empty() {
+            continue;
+        }
+        // "host" or "host:messaging-port".
+        let (host, port) = match seed.rsplit_once(':') {
+            Some((h, p)) if p.parse::<u16>().is_ok() && !h.is_empty() => {
+                (h.to_string(), p.parse::<u16>().ok())
+            }
+            _ => (seed.to_string(), None),
+        };
+        let mut peer = qtonz_net::ManualPeer {
+            label: "Organization policy".into(),
+            host,
+            ..Default::default()
+        };
+        if let Some(p) = port {
+            peer.msg_port = p;
+        }
+        out.push((None, Some(peer)));
+    }
+    out
+}
+
 impl AppCore {
     pub(crate) fn our_versions(&self) -> DocumentVersions {
         let l = self.trust.local();
@@ -292,8 +339,23 @@ impl AppCore {
             }
         });
         self.load_trust_from_store().await;
+        self.drop_untrusted_connections().await;
         self.peers.kick();
         Ok(())
+    }
+
+    /// Close every live connection to a device the trust table no longer accepts
+    /// (its employee was deactivated, its authorization left the directory). New
+    /// connections are refused by the TLS layer; this ends the ones already open.
+    pub(crate) async fn drop_untrusted_connections(&self) {
+        use qtonz_net::transport::{TrustDecision, TrustOracle};
+        for c in self.peers.connected().await {
+            let id = c.device_id();
+            if self.trust.check(&id) != TrustDecision::Trusted {
+                info!(device = %id.short(), "closing the connection to a device that is no longer authorized");
+                self.peers.disconnect(&id, ByeReason::RevokedYou).await;
+            }
+        }
     }
 
     async fn apply_revocations(&self, list: &RevocationList, version: u64) -> anyhow::Result<()> {
@@ -369,7 +431,43 @@ impl AppCore {
             .run(move |c| settings::set(c, "policy_bundle", &b, "policy", now))
             .await?;
         self.trust.update_local(|l| l.policy_version = version);
+        // Networks and peers named by the organization take effect at once, on top
+        // of what this device has configured itself.
+        self.apply_effective_discovery().await;
         Ok(())
+    }
+
+    /// This device's discovery settings plus what the organization policy adds:
+    /// broadcast networks (CIDR) and seed peers (`host` or `host:port`). The user's
+    /// own entries are never removed or changed by policy. Ports in the policy are
+    /// not applied (see `docs/05` §10a).
+    pub(crate) async fn effective_discovery(&self) -> qtonz_net::DiscoveryConfig {
+        let mut d = self.config.read().await.discovery.clone();
+        let policy = self.current_policy().await;
+        for (target, peer) in policy_additions(&policy) {
+            if let Some(t) = target {
+                if !d
+                    .broadcast_targets
+                    .iter()
+                    .any(|x| x.broadcast == t.broadcast)
+                {
+                    d.broadcast_targets.push(t);
+                }
+            }
+            if let Some(p) = peer {
+                if !d.manual_peers.iter().any(|x| x.host == p.host) {
+                    d.manual_peers.push(p);
+                }
+            }
+        }
+        d
+    }
+
+    /// Push the effective discovery settings to the running engine.
+    pub(crate) async fn apply_effective_discovery(&self) {
+        let d = self.effective_discovery().await;
+        self.apply_discovery_config(&d).await;
+        self.refresh_unicast_targets().await;
     }
 
     /// Rebuild the in-memory trust table from the store.

@@ -656,6 +656,39 @@ export interface MessageRow {
   attachments: AttachmentRow[];
 }
 
+/* ---- Phase 10: organization policy, key import ---- */
+
+/** The organization's policy, signed by the organization key and sent to every device. */
+export interface PolicyBundle {
+  /** Stored but not applied: ports are set per device. */
+  discovery_port: number | null;
+  messaging_port: number | null;
+  file_port: number | null;
+  /** Networks every device also announces to, as CIDR. */
+  broadcast_targets: string[];
+  /** Peers every device also probes, `host` or `host:port`. */
+  seed_peers: string[];
+  /** Ignored: files have no size limit. */
+  max_file_mb: number;
+  /** Images up to this size are fetched without asking (0 = never). */
+  auto_download_mb: number;
+  /** Default for new groups: people who join see earlier messages. */
+  share_history_on_join: boolean;
+  /** Minutes a message stays editable (0 = always). */
+  message_edit_window_min: number;
+  require_admin_passphrase: boolean;
+  enrollment_requires_admin_online: boolean;
+}
+
+export interface ImportOrgKeyRequest {
+  path: string;
+  passphrase: string;
+  employee_id: string | null;
+  display_name: string | null;
+  department_id: string | null;
+  designation: string | null;
+}
+
 /* ---- Phase 9: files ---- */
 
 /** `remote`: only the description is here · `downloading` · `local`: on this computer, verified · `failed`. */

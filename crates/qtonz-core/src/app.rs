@@ -77,6 +77,8 @@ pub struct AppCore {
     /// Downloads in progress, by attachment.
     pub(crate) transfers: StdMutex<HashMap<qtonz_proto::ContentHash, crate::files::Transfer>>,
     pub(crate) download_slots: Arc<tokio::sync::Semaphore>,
+    /// Audit-log requests sent to other devices that are waiting for their answer.
+    pub(crate) audit_waiters: StdMutex<HashMap<uuid::Uuid, tokio::sync::oneshot::Sender<String>>>,
     /// Our own presence (user choice + idle).
     pub(crate) presence: StdMutex<crate::chat::PresenceState>,
     /// Latest presence of each connected device.
@@ -245,6 +247,7 @@ impl AppCore {
             file_server: tokio::sync::Mutex::new(None),
             transfers: StdMutex::new(HashMap::new()),
             download_slots: Arc::new(tokio::sync::Semaphore::new(crate::files::MAX_DOWNLOADS)),
+            audit_waiters: StdMutex::new(HashMap::new()),
             presence: StdMutex::new(Default::default()),
             peer_presence: StdMutex::new(HashMap::new()),
             has_org_key: AtomicBool::new(has_org_key),
@@ -278,6 +281,13 @@ impl AppCore {
                 port = config.discovery.messaging_port,
                 "peer manager could not bind: {e}"
             );
+        }
+        // Networks and seed peers from the organization policy, if one is stored.
+        let effective = core.effective_discovery().await;
+        if effective != config.discovery {
+            if let Err(e) = core.discovery.apply_config(effective).await {
+                warn!("could not apply the organization's discovery policy: {e}");
+            }
         }
         if config.discovery.auto_discovery || config.discovery.manual_discovery {
             if let Err(e) = core.discovery.start().await {
@@ -527,8 +537,7 @@ impl AppCore {
                 l.file_port = new.discovery.file_port;
                 l.pex_enabled = new.discovery.relay_enabled;
             });
-            self.apply_discovery_config(&new.discovery).await;
-            self.refresh_unicast_targets().await;
+            self.apply_effective_discovery().await;
             if port_changed {
                 self.peers.stop().await;
                 self.start_file_server(new.discovery.file_port).await;
@@ -547,7 +556,7 @@ impl AppCore {
         Ok(new)
     }
 
-    async fn apply_discovery_config(&self, d: &DiscoveryConfig) {
+    pub(crate) async fn apply_discovery_config(&self, d: &DiscoveryConfig) {
         let want_running = d.auto_discovery || d.manual_discovery;
         if let Err(e) = self.discovery.apply_config(d.clone()).await {
             warn!("could not apply discovery config: {e}");
@@ -562,8 +571,9 @@ impl AppCore {
     }
 
     /// Manual peers (resolved) + cached addresses + peer-exchange hints → unicast targets.
-    async fn refresh_unicast_targets(&self) {
-        let cfg = self.config.read().await.discovery.clone();
+    pub(crate) async fn refresh_unicast_targets(&self) {
+        // Including the seed peers the organization policy adds.
+        let cfg = self.effective_discovery().await;
         let mut targets: Vec<SocketAddrV4> = Vec::new();
         for p in cfg
             .manual_peers
@@ -1090,7 +1100,7 @@ impl AppCore {
     }
 
     async fn current_unicast_targets(&self) -> Vec<SocketAddrV4> {
-        let cfg = self.config.read().await.discovery.clone();
+        let cfg = self.effective_discovery().await;
         let mut targets = Vec::new();
         for p in cfg.manual_peers.iter().filter(|p| p.enabled) {
             let port = p.discovery_port.unwrap_or(cfg.discovery_port);
@@ -1509,6 +1519,20 @@ impl AppCore {
                         FrameType::Peers => {
                             if let Ok(p) = frame.decode_payload::<Peers>() {
                                 core.apply_pex(&p, Some(device_id)).await;
+                            }
+                        }
+                        FrameType::DiagAuditPull => {
+                            if let Ok(r) =
+                                frame.decode_payload::<qtonz_proto::diag::DiagAuditPull>()
+                            {
+                                core.on_audit_pull(device_id, r).await;
+                            }
+                        }
+                        FrameType::DiagAuditResult => {
+                            if let Ok(r) =
+                                frame.decode_payload::<qtonz_proto::diag::DiagAuditResult>()
+                            {
+                                core.on_audit_result(device_id, r);
                             }
                         }
                         FrameType::Ephemeral => {
@@ -2439,6 +2463,192 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(got).unwrap(), big_bytes);
         assert!(a.send_file(&dm, "Z:/no/such/file.txt", "").await.is_err());
+
+        for core in [a, b, c] {
+            core.shutdown().await;
+        }
+    }
+
+    /// Phase 10 on one host with three devices: a policy published while one device
+    /// is off (the propagation view shows who has it, before and after the device
+    /// returns), the policy taking effect on discovery, an administrator reading a
+    /// device's security log while a non-administrator is refused, removing a
+    /// department, deactivating an employee, and the diagnostics report.
+    #[tokio::test]
+    async fn policy_propagation_audit_pull_and_deactivation() {
+        let (da, db, dc) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let (b_id, c_id) = (b.device_id().to_hex(), c.device_id().to_hex());
+        until("everyone has directory v3", 15, || async {
+            b.identity_status().await.versions.directory == 3
+                && c.identity_status().await.versions.directory == 3
+        })
+        .await;
+
+        // Carol's PC is switched off; the administrator publishes a policy.
+        let c_paths = c.paths.clone();
+        c.shutdown().await;
+        drop(c);
+        until("A sees Carol gone", 10, || async {
+            a.connected_peers().await.len() == 1
+        })
+        .await;
+        let v = a
+            .admin_publish_policy(qtonz_identity::documents::PolicyBundle {
+                broadcast_targets: vec!["10.20.30.0/24".into(), "not a network".into()],
+                seed_peers: vec!["10.9.9.9".into(), "relay.office.example:47021".into()],
+                auto_download_mb: 0,
+                message_edit_window_min: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(v, 2, "creating the organization published policy v1");
+
+        // Bob has it and uses it; the view shows Carol's device behind.
+        until("B applied the policy", 10, || async {
+            b.identity_status().await.versions.policy == v
+        })
+        .await;
+        assert_eq!(b.current_policy().await.message_edit_window_min, 5);
+        let eff = b.effective_discovery().await;
+        let targets: Vec<String> = eff
+            .broadcast_targets
+            .iter()
+            .map(|t| format!("{} -> {}", t.network, t.broadcast))
+            .collect();
+        assert_eq!(targets, vec!["10.20.30.0/24 -> 10.20.30.255"]);
+        let seeds: Vec<(String, u16)> = eff
+            .manual_peers
+            .iter()
+            .map(|p| (p.host.clone(), p.msg_port))
+            .collect();
+        assert_eq!(
+            seeds,
+            vec![
+                ("10.9.9.9".to_string(), 37021),
+                ("relay.office.example".to_string(), 47021)
+            ]
+        );
+        assert!(
+            b.config().await.discovery.broadcast_targets.is_empty(),
+            "the device's own settings are not rewritten"
+        );
+        let row = |view: &crate::api::identity::PropagationView, id: &str| {
+            view.rows
+                .iter()
+                .find(|r| r.device_id == id)
+                .map(|r| (r.connected, r.acked.policy))
+        };
+        until("A has B's acknowledgement", 10, || async {
+            row(&a.propagation_view().await, &b_id) == Some((true, v))
+        })
+        .await;
+        let view = a.propagation_view().await;
+        assert_eq!(view.current.policy, v);
+        assert_eq!(
+            row(&view, &c_id),
+            Some((false, v - 1)),
+            "Carol's device is off and behind"
+        );
+
+        // Carol's PC comes back: it receives the policy and the view catches up.
+        let c = AppCore::start(c_paths).await.unwrap();
+        until("C applied the policy", 30, || async {
+            c.identity_status().await.versions.policy == v
+        })
+        .await;
+        until("A has C's acknowledgement", 15, || async {
+            row(&a.propagation_view().await, &c_id) == Some((true, v))
+        })
+        .await;
+
+        // The administrator reads Bob's log; Bob cannot read the administrator's.
+        let rows = a.admin_pull_audit(&b_id, 0, 100).await.unwrap();
+        assert!(
+            rows.iter().any(|r| r.action == "policy_applied"),
+            "{rows:?}"
+        );
+        let err = b
+            .admin_pull_audit(&a.device_id().to_hex(), 0, 100)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only an administrator"), "{err}");
+        // Bob's log now also says that it was read, and by whom.
+        let rows = a.admin_pull_audit(&b_id, 0, 100).await.unwrap();
+        let read = rows
+            .iter()
+            .find(|r| r.action == "audit_read_by_admin")
+            .expect("the read is logged on the device that was read");
+        assert_eq!(read.actor_employee.as_deref(), Some("QT-0001"));
+
+        // Departments: one in use cannot be removed, an empty one can.
+        a.admin_upsert_department(qtonz_identity::documents::DepartmentRecord {
+            department_id: "OPS".into(),
+            name: "Operations".into(),
+            description: String::new(),
+        })
+        .await
+        .unwrap();
+        assert!(a.admin_remove_department("DEV").await.is_err());
+        a.admin_remove_department("OPS").await.unwrap();
+        assert!(a.admin_remove_department("OPS").await.is_err());
+
+        // Deactivating Carol disconnects her device everywhere and keeps it out.
+        a.admin_set_employee_status("QT-0003", false).await.unwrap();
+        until(
+            "Carol's device is disconnected from A and B",
+            10,
+            || async {
+                a.connected_peers().await.len() == 1
+                    && !b
+                        .connected_peers()
+                        .await
+                        .iter()
+                        .any(|p| p.info.employee_id.as_str() == "QT-0003")
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(
+            !a.connected_peers()
+                .await
+                .iter()
+                .any(|p| p.info.employee_id.as_str() == "QT-0003"),
+            "a deactivated employee's device must not reconnect"
+        );
+        assert!(a.open_dm("QT-0003").await.is_err());
+
+        // The diagnostics report is one file with the expected sections and no secrets.
+        let path = a.diagnostics_export().await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for key in [
+            "app",
+            "identity",
+            "network",
+            "interfaces",
+            "discovery",
+            "connected_peers",
+            "port_self_test",
+            "sync",
+            "storage",
+            "policy",
+            "propagation",
+            "security_log",
+        ] {
+            assert!(!report[key].is_null(), "report lacks {key}");
+        }
+        assert_eq!(report["policy"]["message_edit_window_min"], 5);
+        assert!(report["storage"]["database_bytes"].as_u64().unwrap() > 0);
+        assert!(!text.contains("lab-passphrase"), "no secrets in the report");
+        assert!(std::path::Path::new(&path).starts_with(&a.paths.data_dir));
 
         for core in [a, b, c] {
             core.shutdown().await;

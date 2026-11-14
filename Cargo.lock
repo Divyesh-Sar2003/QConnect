@@ -3535,6 +3535,7 @@ dependencies = [
  "qtonz-identity",
  "qtonz-net",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -3569,6 +3570,7 @@ dependencies = [
  "dirs",
  "hostname",
  "image",
+ "ipnet",
  "qtonz-files",
  "qtonz-identity",
  "qtonz-net",

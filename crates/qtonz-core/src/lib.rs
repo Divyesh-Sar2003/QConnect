@@ -11,6 +11,7 @@ pub mod app;
 pub mod bus;
 pub mod chat;
 pub mod config;
+pub mod diag;
 pub mod enrollment;
 pub mod files;
 pub mod groups;

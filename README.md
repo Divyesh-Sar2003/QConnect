@@ -2,7 +2,9 @@
 
 Decentralized, peer-to-peer internal messenger for Qtonz Infosoft Pvt Ltd. No central server, no cloud, no internet. Every employee computer is both server and client. Windows 10/11, macOS (Intel & Apple Silicon), Ubuntu.
 
-**Current status: Phase 9 complete — file sharing** (built 2026-11-14: files sent with messages, fetched directly from a device that has them over TLS, verified by SHA-256, resumable). Phase 8 (groups) was built the same day. Administration and diagnostics (Phase 10) is next.
+**Current status: Phase 10 complete — administration and diagnostics** (built 2026-11-14: organization policy that takes effect on every device, departments, remote reading of a device's security log by an administrator, diagnostics report). Packaging (Phase 11) is next.
+
+Earlier: **Phase 9 — file sharing** (built 2026-11-14: files sent with messages, fetched directly from a device that has them over TLS, verified by SHA-256, resumable). Phase 8 (groups) was built the same day. Administration and diagnostics (Phase 10) is next.
 
 Files are never stored on a server: a file can be downloaded while at least one device that has it (the sender's, or another member's that already fetched it) is reachable. Programs and scripts are not downloaded automatically and are never opened from the app. There is no file size limit and no speed limit: a transfer runs as fast as the network and the disks allow. Files can be attached with the paperclip or by dropping them on a conversation.
 
@@ -62,6 +64,10 @@ cargo run -p qtonz-cli -- group info <group-id>     # also: group add|remove|lea
 cargo run -p qtonz-cli -- send-file QT-0002 ./plan.pdf --caption "Draft"   # or a conversation id; keeps serving the file for 30 s
 cargo run -p qtonz-cli -- files <conversation-id>   # files and whether they are on this device
 cargo run -p qtonz-cli -- fetch <message-id> <attachment-id>
+cargo run -p qtonz-cli -- admin policy                              # show the organization policy
+cargo run -p qtonz-cli -- admin policy --network 192.168.20.0/24 --seed 10.0.5.20   # publish a changed one
+cargo run -p qtonz-cli -- admin pull-audit <device-id>              # read a connected device's security log
+cargo run -p qtonz-cli -- diag report                               # one file for support: no messages, no keys
 ```
 
 Set `QTONZ_NO_KEYCHAIN=1` to keep key-wrapping keys in files instead of the OS keychain (CI, containers). Set `QTONZ_DATA_DIR=<folder>` to run the desktop app on another data directory (the CLI uses `--data-dir`); this is how the app is tested against a CLI peer on one PC, see [tests/README.md](tests/README.md).

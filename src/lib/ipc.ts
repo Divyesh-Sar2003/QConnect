@@ -93,6 +93,18 @@ export const api = {
       call<T.PreAuthResult>("admin_create_preauth", { rec, validDays }),
     setAcceptEnrollment: (accept: boolean) => call<void>("admin_set_accept_enrollment", { accept }),
     propagation: () => call<T.PropagationView>("propagation_view"),
+    upsertEmployee: (rec: T.EmployeeRecord) => call<void>("admin_upsert_employee", { rec }),
+    upsertDepartment: (rec: T.DepartmentRecord) => call<void>("admin_upsert_department", { rec }),
+    /** Only a department nobody belongs to can be removed. */
+    removeDepartment: (departmentId: string) => call<void>("admin_remove_department", { departmentId }),
+    policy: () => call<T.PolicyBundle>("policy_current"),
+    /** Signs and publishes; resolves to the new version. */
+    publishPolicy: (bundle: T.PolicyBundle) => call<number>("admin_publish_policy", { bundle }),
+    /** Read a connected device's security log. That device records the read. */
+    pullAudit: (deviceId: string, limit = 200) => call<T.AuditRow[]>("admin_pull_audit", { deviceId, limit }),
+    importOrgKey: (req: T.ImportOrgKeyRequest) => call<void>("org_import_key", { req }),
+    /** Writes the diagnostics report; resolves to its path. */
+    diagnosticsExport: () => call<string>("diagnostics_export"),
     audit: (category: string | null = null, limit = 200) => call<T.AuditRow[]>("audit_recent", { category, limit }),
   },
 

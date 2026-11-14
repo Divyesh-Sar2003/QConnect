@@ -344,6 +344,34 @@ enum AdminCmd {
     },
     /// Which device acknowledged which document version.
     Propagation,
+    /// Show the organization policy, or publish a changed one. Only what is given
+    /// changes; lists are replaced as a whole.
+    Policy {
+        /// Network to announce to, as CIDR (repeat; replaces the list). `none` clears it.
+        #[arg(long = "network")]
+        networks: Vec<String>,
+        /// Peer every device should probe, `host` or `host:port` (repeat; replaces the list). `none` clears it.
+        #[arg(long = "seed")]
+        seeds: Vec<String>,
+        /// Images up to this many MB are downloaded without asking (0 = never).
+        #[arg(long)]
+        auto_download_mb: Option<u32>,
+        /// Minutes a message stays editable (0 = always).
+        #[arg(long)]
+        edit_window_min: Option<u32>,
+        /// New groups share earlier messages with people who join (true/false).
+        #[arg(long)]
+        share_history: Option<bool>,
+    },
+    /// Read the security log of a connected device.
+    PullAudit {
+        device_id: String,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+        /// Seconds to wait for the device to connect.
+        #[arg(long, default_value_t = 15)]
+        wait: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -398,10 +426,29 @@ enum DiagCmd {
     Broadcast,
     /// Check that our TCP/UDP listeners are bound and reachable locally.
     Ports,
+    /// Write one file with everything support needs about this device (no message
+    /// text, no keys) and print where it is.
+    Report,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// The command dispatcher is one large async function. Its state is big enough to
+/// overflow the 1 MB main-thread stack on Windows in a debug build, so it runs on a
+/// thread with a generous stack instead of the main thread.
+fn main() -> Result<()> {
+    std::thread::Builder::new()
+        .name("qtonz-cli".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(run())
+        })?
+        .join()
+        .map_err(|_| anyhow::anyhow!("the command stopped unexpectedly"))?
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     let paths = match &cli.data_dir {
         Some(d) => AppPaths::from_data_dir(d.clone()),
@@ -595,6 +642,11 @@ async fn main() -> Result<()> {
                         std::process::exit(2);
                     }
                 },
+                DiagCmd::Report => {
+                    // Let discovery and connections settle so the report shows them.
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    println!("{}", core.diagnostics_export().await?);
+                }
                 DiagCmd::Ports => {
                     let r = core.port_self_test().await;
                     for c in &r.checks {
@@ -1483,6 +1535,120 @@ async fn admin_cmd(paths: AppPaths, cmd: AdminCmd) -> Result<()> {
                 "pre-authorization token for {}: {}   (valid {} days, single use)",
                 r.employee_id, r.token, days
             );
+        }
+        AdminCmd::Policy {
+            networks,
+            seeds,
+            auto_download_mb,
+            edit_window_min,
+            share_history,
+        } => {
+            let mut p = core.current_policy().await;
+            let list =
+                |v: Vec<String>| -> Vec<String> { v.into_iter().filter(|x| x != "none").collect() };
+            let changing = !networks.is_empty()
+                || !seeds.is_empty()
+                || auto_download_mb.is_some()
+                || edit_window_min.is_some()
+                || share_history.is_some();
+            if !networks.is_empty() {
+                p.broadcast_targets = list(networks);
+            }
+            if !seeds.is_empty() {
+                p.seed_peers = list(seeds);
+            }
+            if let Some(v) = auto_download_mb {
+                p.auto_download_mb = v;
+            }
+            if let Some(v) = edit_window_min {
+                p.message_edit_window_min = v;
+            }
+            if let Some(v) = share_history {
+                p.share_history_on_join = v;
+            }
+            if changing {
+                let v = core.admin_publish_policy(p.clone()).await?;
+                println!("policy v{v} published; connected devices receive it now, the others when they connect");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            println!(
+                "announce to networks : {}",
+                if p.broadcast_targets.is_empty() {
+                    "(none added)".into()
+                } else {
+                    p.broadcast_targets.join(", ")
+                }
+            );
+            println!(
+                "seed peers           : {}",
+                if p.seed_peers.is_empty() {
+                    "(none)".into()
+                } else {
+                    p.seed_peers.join(", ")
+                }
+            );
+            println!("auto-download images : up to {} MB", p.auto_download_mb);
+            println!(
+                "message edit window  : {}",
+                if p.message_edit_window_min == 0 {
+                    "no limit".into()
+                } else {
+                    format!("{} min", p.message_edit_window_min)
+                }
+            );
+            println!(
+                "new groups share history with newcomers: {}",
+                p.share_history_on_join
+            );
+        }
+        AdminCmd::PullAudit {
+            device_id,
+            limit,
+            wait,
+        } => {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
+            let rows = loop {
+                match core.admin_pull_audit(&device_id, 0, limit).await {
+                    Ok(rows) => break rows,
+                    Err(e)
+                        if e.to_string().contains("not connected")
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    Err(e) => {
+                        core.shutdown().await;
+                        return Err(e);
+                    }
+                }
+            };
+            let mut t = Table::new();
+            t.load_style(UTF8_FULL_CONDENSED);
+            t.set_header(["Time", "Category", "Action", "Actor", "Subject", "Detail"]);
+            for r in &rows {
+                let when = chrono::DateTime::from_timestamp_millis(r.ts_ms)
+                    .map(|d| {
+                        d.with_timezone(&chrono::Local)
+                            .format("%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                t.add_row(vec![
+                    Cell::new(when),
+                    Cell::new(&r.category),
+                    Cell::new(&r.action),
+                    Cell::new(
+                        r.actor_employee
+                            .clone()
+                            .or_else(|| r.actor_device.map(|d| d.short()))
+                            .unwrap_or_default(),
+                    ),
+                    Cell::new(r.subject.clone().unwrap_or_default()),
+                    Cell::new(r.detail.clone().unwrap_or_default()),
+                ]);
+            }
+            println!("{t}");
+            println!("{} row(s) from that device's log", rows.len());
         }
         AdminCmd::Propagation => {
             let p = core.propagation_view().await;

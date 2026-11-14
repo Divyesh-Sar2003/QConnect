@@ -175,6 +175,40 @@ pub async fn admin_publish_policy(
     state.0.admin_publish_policy(bundle).await.map_err(err)
 }
 
+/// Remove a department that no employee belongs to.
+#[tauri::command]
+pub async fn admin_remove_department(
+    state: State<'_, CoreState>,
+    department_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .admin_remove_department(&department_id)
+        .await
+        .map_err(err)
+}
+
+/// Read the security log of a connected device (administrators only; the other
+/// device checks the role and records the read).
+#[tauri::command]
+pub async fn admin_pull_audit(
+    state: State<'_, CoreState>,
+    device_id: String,
+    limit: Option<u32>,
+) -> Result<Vec<AuditRow>, String> {
+    state
+        .0
+        .admin_pull_audit(&device_id, 0, limit.unwrap_or(200))
+        .await
+        .map_err(err)
+}
+
+/// Write the diagnostics report to the exports folder; resolves to its path.
+#[tauri::command]
+pub async fn diagnostics_export(state: State<'_, CoreState>) -> Result<String, String> {
+    state.0.diagnostics_export().await.map_err(err)
+}
+
 #[tauri::command]
 pub async fn policy_current(state: State<'_, CoreState>) -> Result<PolicyBundle, String> {
     Ok(state.0.current_policy().await)

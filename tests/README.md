@@ -34,6 +34,23 @@ Phase 5 coverage:
 | `qtonz-net::transport` | TLS: trusted pair with matching exporters, unknown client refused unless enrollment is open; handshake: mutual Established, unknown client Restricted, HELLO replayed under another exporter rejected; manager: two managers connect, exchange a frame, keep exactly one connection, observe BYE and reconnect; untrusted dialer refused at TLS |
 | `qtonz-core` | Authenticator: authorized HELLO round trip, learned authorization, replay, id mismatch, revocation, unenrolled → Restricted, foreign organization; **end to end**: create organization → join with SAS (same code on both sides) → approve → both sides connected over TLS → directory v2 on the new device → revoke → link dropped within 2 s, no reconnect, audit trail present |
 
+Phase 10 coverage:
+
+| Crate | What is tested |
+|---|---|
+| `qtonz-core` | Three devices: policy published with one device off → propagation view shows it behind, then current after it restarts; policy networks (invalid entries skipped) and seed peers (`host`, `host:port`) in the effective discovery settings while the device's own configuration is unchanged; application policy values readable on a member; administrator reads a member's log; a member asking for the administrator's log is refused; the read is recorded on the device that was read, with the reader's employee id; department in use not removable, empty one removable; deactivated employee disconnected from the administrator and from another member and kept out; diagnostics report has every section, a non-zero database size and no passphrase |
+| `qtonz-cli` | The built binary starts, reads and writes configuration, refuses an invalid port without crashing, and lists every command group |
+
+## Manual verification (Phase 10) — desktop app and a CLI peer on one PC
+
+With the Phase 7 setup and the peer running (`tail`):
+
+1. Administration ▸ Policy: enter two networks and two peers, Publish. Administration ▸ Propagation shows the peer at the new policy version.
+2. On the peer: `qtonz-cli --data-dir .qtonz-dev/P diag report`, then look at `discovery.effective` in the file: the networks and peers are there.
+3. Administration ▸ Devices: the peer shows "connected"; Log shows its security log, including `policy_applied` and, on a second read, `audit_read_by_admin`.
+
+Done on 2026-11-14 as described. Still owed: five devices with one offline, the key import screen, more than one PC.
+
 Phase 9 coverage:
 
 | Crate | What is tested |

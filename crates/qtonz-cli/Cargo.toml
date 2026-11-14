@@ -22,3 +22,6 @@ anyhow = { workspace = true }
 comfy-table = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

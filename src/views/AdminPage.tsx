@@ -4,15 +4,19 @@ import { Check, KeyRound, RefreshCw, ShieldOff, Ticket, X } from "lucide-react";
 import { PageHeader } from "../components/layout/PageHeader";
 import { Badge, Button, EmptyState, Field, Input, Section, Toggle } from "../components/ui";
 import { api, errorMessage } from "../lib/ipc";
-import { formatClock, timeAgo } from "../lib/format";
+import { timeAgo } from "../lib/format";
 import type { AuditRow, PendingEnrollment, PreAuthResult, PropagationView } from "../lib/types";
 import { useIdentityStore } from "../stores/identity";
+import { type Act, Departments, DeviceLog, EmployeeEditor, ImportKey, LogTable, PolicyEditor } from "./AdminExtras";
+import type { DeviceView, EmployeeRecord } from "../lib/types";
 
-type Tab = "pending" | "devices" | "employees" | "propagation" | "security" | "organization";
+type Tab = "pending" | "devices" | "employees" | "departments" | "policy" | "propagation" | "security" | "organization";
 const tabs: { id: Tab; label: string }[] = [
   { id: "pending", label: "Pending devices" },
   { id: "devices", label: "Devices" },
   { id: "employees", label: "Employees" },
+  { id: "departments", label: "Departments" },
+  { id: "policy", label: "Policy" },
   { id: "propagation", label: "Propagation" },
   { id: "security", label: "Security log" },
   { id: "organization", label: "Organization" },
@@ -20,9 +24,17 @@ const tabs: { id: Tab; label: string }[] = [
 
 export function AdminPage() {
   const { status, pending, directory, load } = useIdentityStore();
+  // Live connections: the directory snapshot's "connected" flag is only as fresh as
+  // the last time the page loaded it.
+  const peers = useIdentityStore((s) => s.peers);
+  const isConnected = (deviceId: string) => peers.some((p) => p.info.device_id === deviceId);
   const [tab, setTab] = useState<Tab>("pending");
   const [err, setErr] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  /** Device whose revocation is being confirmed, with the reason typed so far. */
+  const [revoking, setRevoking] = useState<{ device: DeviceView; reason: string } | null>(null);
+  /** Device whose security log is shown. */
+  const [logOf, setLogOf] = useState<DeviceView | null>(null);
 
   useEffect(() => {
     void load();
@@ -63,13 +75,15 @@ export function AdminPage() {
           </Button>
         }
       />
-      <div className="px-6 pt-3 flex gap-1 border-b border-base">
+      <div className="px-6 pt-3 flex gap-1 border-b border-base overflow-x-auto" role="tablist" aria-label="Administration sections">
         {tabs.map((t) => (
           <button
             key={t.id}
+            role="tab"
+            aria-selected={tab === t.id}
             onClick={() => setTab(t.id)}
             className={clsx(
-              "px-3 py-2 text-[13px] font-medium border-b-2 -mb-px transition-colors",
+              "px-3 py-2 text-[13px] font-medium border-b-2 -mb-px transition-colors whitespace-nowrap",
               tab === t.id ? "border-brand-500 text-brand-500" : "border-transparent text-[var(--text-muted)] hover:text-[var(--text)]",
             )}
           >
@@ -127,24 +141,45 @@ export function AdminPage() {
                     <td>
                       {d.device_id === status.device_id ? (
                         <span className="text-faint">this device</span>
-                      ) : d.connected ? (
+                      ) : isConnected(d.device_id) ? (
                         <Badge tone="success">connected</Badge>
                       ) : (
                         <span className="text-faint">{d.last_seen_ms ? `seen ${timeAgo(d.last_seen_ms)}` : "offline"}</span>
                       )}
                     </td>
-                    <td className="text-right">
-                      {d.status === "active" && d.device_id !== status.device_id && (
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          onClick={() => {
-                            const reason = window.prompt(`Revoke ${d.device_name} of ${d.display_name}? Reason:`, "device lost");
-                            if (reason !== null) void act(() => api.admin.revokeDevice(d.device_id, reason), "Device revoked and revocation published.");
-                          }}
-                        >
-                          <ShieldOff size={14} /> Revoke
-                        </Button>
+                    <td className="text-right whitespace-nowrap">
+                      {d.device_id !== status.device_id && (
+                        <>
+                          {isConnected(d.device_id) && (
+                            <Button size="sm" variant="ghost" title="Read this device's security log" onClick={() => setLogOf(d)}>
+                              Log
+                            </Button>
+                          )}
+                          {d.status === "active" && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              title={
+                                d.trust === "blocked_local"
+                                  ? "Allow this device to connect to this computer again"
+                                  : "Refuse this device on this computer only (not published)"
+                              }
+                              onClick={() =>
+                                void act(
+                                  () => api.admin.blockDevice(d.device_id, d.trust !== "blocked_local"),
+                                  d.trust === "blocked_local" ? "Device allowed on this computer again." : "Device blocked on this computer only.",
+                                )
+                              }
+                            >
+                              {d.trust === "blocked_local" ? "Unblock" : "Block here"}
+                            </Button>
+                          )}
+                          {d.status === "active" && (
+                            <Button size="sm" variant="danger" onClick={() => setRevoking({ device: d, reason: "device lost" })}>
+                              <ShieldOff size={14} /> Revoke
+                            </Button>
+                          )}
+                        </>
                       )}
                     </td>
                   </tr>
@@ -154,7 +189,36 @@ export function AdminPage() {
           </Section>
         )}
 
+        {tab === "devices" && revoking && (
+          <Section
+            title={`Revoke ${revoking.device.device_name} of ${revoking.device.display_name}?`}
+            description="The revocation is signed and published. Every device that receives it refuses this device from then on; devices that are offline learn of it when they reconnect. It cannot be undone: the device would have to be enrolled again."
+          >
+            <div className="flex items-end gap-3">
+              <Field label="Reason (recorded in the log and shown in the directory)" className="flex-1">
+                <Input autoFocus value={revoking.reason} onChange={(e) => setRevoking({ ...revoking, reason: e.target.value })} />
+              </Field>
+              <Button variant="ghost" onClick={() => setRevoking(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  const { device, reason } = revoking;
+                  setRevoking(null);
+                  void act(() => api.admin.revokeDevice(device.device_id, reason), "Device revoked and revocation published.");
+                }}
+              >
+                <ShieldOff size={14} /> Revoke device
+              </Button>
+            </div>
+          </Section>
+        )}
+        {tab === "devices" && logOf && <DeviceLog device={logOf} onClose={() => setLogOf(null)} />}
+
         {tab === "employees" && <Employees act={act} />}
+        {tab === "departments" && <Departments act={act} />}
+        {tab === "policy" && <PolicyEditor act={act} />}
         {tab === "propagation" && <Propagation />}
         {tab === "security" && <SecurityLog />}
 
@@ -169,6 +233,7 @@ export function AdminPage() {
               />
             </Section>
             <ExportKey act={act} />
+            <ImportKey act={act} />
             <Section title="Local vs published" description="How to read the administration pages.">
               <ul className="text-sm text-muted list-disc pl-5 space-y-1">
                 <li>
@@ -185,8 +250,6 @@ export function AdminPage() {
     </div>
   );
 }
-
-type Act = (f: () => Promise<unknown>, done?: string) => Promise<void>;
 
 function PendingCard({ p, act }: { p: PendingEnrollment; act: Act }) {
   const [dept, setDept] = useState("");
@@ -257,8 +320,10 @@ function Employees({ act }: { act: Act }) {
   const { directory, status } = useIdentityStore();
   const [f, setF] = useState({ employee_id: "", display_name: "", department_id: "", designation: "" });
   const [tok, setTok] = useState<PreAuthResult | null>(null);
+  const [editing, setEditing] = useState<EmployeeRecord | null>(null);
   return (
     <>
+      {editing && <EmployeeEditor key={editing.employee_id} employee={editing} act={act} onClose={() => setEditing(null)} />}
       <Section title="Employees" description="Deactivating an employee disconnects all of their devices everywhere the directory reaches.">
         <table className="w-full text-[13px]">
           <thead className="text-[12px] text-muted text-left">
@@ -283,7 +348,10 @@ function Employees({ act }: { act: Act }) {
                 <td>
                   <Badge tone={e.status === "active" ? "success" : "danger"}>{e.status}</Badge>
                 </td>
-                <td className="text-right">
+                <td className="text-right whitespace-nowrap">
+                  <Button size="sm" variant="ghost" onClick={() => setEditing(e)}>
+                    Edit
+                  </Button>
                   {e.employee_id !== status?.employee_id && (
                     <Button size="sm" variant="ghost" onClick={() => void act(() => api.admin.setEmployeeStatus(e.employee_id, e.status !== "active"))}>
                       {e.status === "active" ? "Deactivate" : "Reactivate"}
@@ -391,27 +459,14 @@ function SecurityLog() {
     api.admin.audit(null, 300).then(setRows, () => {});
   }, []);
   return (
-    <Section title="Security & administration log" description="Recorded on this device only.">
+    <Section
+      title="Security & administration log"
+      description="Recorded on this device. To read another device's log, use Log next to it on the Devices tab while it is connected."
+    >
       {rows.length === 0 ? (
         <p className="text-sm text-muted">Nothing recorded yet.</p>
       ) : (
-        <table className="w-full text-[12.5px]">
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.id} className="[&>td]:py-1 [&>td]:pr-3 border-t border-base">
-                <td className="whitespace-nowrap text-muted">{formatClock(r.ts_ms)}</td>
-                <td>
-                  <Badge tone={r.severity === "warn" ? "warning" : r.severity === "critical" ? "danger" : "neutral"}>{r.category}</Badge>
-                </td>
-                <td className="font-medium">{r.action}</td>
-                <td className="text-muted">{r.actor_employee ?? ""}</td>
-                <td className="text-muted truncate max-w-[420px]" title={`${r.subject ?? ""} ${r.detail ?? ""}`}>
-                  {r.subject} {r.detail}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <LogTable rows={rows} />
       )}
     </Section>
   );

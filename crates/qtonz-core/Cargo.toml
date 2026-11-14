@@ -14,6 +14,7 @@ qtonz-identity = { path = "../qtonz-identity" }
 qtonz-store = { path = "../qtonz-store" }
 qtonz-sync = { path = "../qtonz-sync" }
 qtonz-files = { path = "../qtonz-files" }
+ipnet = { workspace = true }
 # Previews of images sent as attachments. Only these formats are decoded.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 tokio = { workspace = true }
