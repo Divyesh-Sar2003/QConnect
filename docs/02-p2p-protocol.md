@@ -2,7 +2,7 @@
 
 **Document:** 02 of 07 (Phase 1 deliverable)
 **Protocol name:** QCP — Qtonz Connect Protocol
-**Protocol version:** 1
+**Protocol version:** 3 (since enhancement E4b, 2026-11-21; see §13)
 **Status:** DRAFT — awaiting approval
 
 ---
@@ -180,6 +180,8 @@ Validation on receipt (all must pass or the event is rejected and audited):
 | 13 | `MemberRemoved` | `{employee_id, removed_by}` | admin only; a member may remove themselves |
 | 14 | `AdminGranted` / 15 `AdminRevoked` | `{employee_id}` | admin only; cannot revoke the last admin |
 | 20 | `ConversationMeta` | `{muted?, pinned?}` | local-only |
+| 30 | `BroadcastCreated` | `{audience (1 everyone, 2 departments, 3 selected), departments[], recipients[], text, attachments[], directory_version}` | protocol version 2. Creates its own conversation: the event id is the conversation id and its Lamport value is 1. The author must be an active employee; any enrolled employee may broadcast (doc 08, decision D1). `recipients` is fixed. In that conversation no `MessageCreated` is accepted from anyone; the author may edit or delete the broadcast, members may react and send a `ReadMarker`. |
+| 31 | `ChannelCreated` | `{department_id, name, description}` | protocol version 3. Creates a department channel: the event id is the conversation id and its Lamport value is 1. The author must hold a channel grant in the signed directory that was in force at the event's `created_ms` (grants are never deleted, only marked revoked, so the verdict does not change later). The channel has no member events: its members are the active employees of the department in each device's directory. Content events count only if their author is a member by the applying device's directory; otherwise they stay unapplied and are tried again when the directory changes. A device accepts channel events only while its own employee is in the department. |
 
 Delivery receipts are **not** events; they are derived from `ACK` frames (device-level) and stored in `message_receipts`.
 
@@ -414,4 +416,11 @@ Each device stores the highest valid version of each kind and forwards it to eve
 
 ## 13. Version negotiation
 
-`HELLO.protocol_version` is a single integer. v1 peers reject anything ≠ 1 with `AUTH_FAIL{incompatible_version}`. Future minor extensions use `capabilities[]` strings and CBOR unknown-key tolerance, so a protocol bump is reserved for incompatible framing changes.
+`HELLO.protocol_version` is a single integer; a peer rejects any other value with `AUTH_FAIL{incompatible_version}`, and discovery ignores announcements that carry another value.
+
+| Version | Change |
+|---|---|
+| 1 | Phases 1-12. |
+| 2 | Event kind 30 (`BroadcastCreated`). The version had to change because an event kind is not an unknown key: a version 1 build cannot decode an `EVENTS` frame that contains kind 30, stores nothing from it and never acknowledges it (test `a_batch_with_an_unknown_event_kind_is_refused_whole`). All devices of an organization are therefore updated together. |
+| 3 | Event kind 31 (`ChannelCreated`), for the same reason. No version 2 build was installed outside development. The directory snapshot gained the optional field `channel_grants`; that alone would not have needed a new version (a missing field means nobody is granted). |
+ Future minor extensions use `capabilities[]` strings and CBOR unknown-key tolerance, so a protocol bump is reserved for incompatible framing changes.

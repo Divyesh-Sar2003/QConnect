@@ -49,7 +49,7 @@ pub fn create_shell(
     Ok(())
 }
 
-/// `dm` | `group`, or `None` if the conversation is unknown.
+/// `dm`, `group` or one of the broadcast kinds; `None` if the conversation is unknown.
 pub fn kind(conn: &Connection, conv: &ConversationId) -> Result<Option<String>, StoreError> {
     Ok(conn
         .query_row(

@@ -22,6 +22,12 @@ pub enum EventKind {
     AdminGranted = 14,
     AdminRevoked = 15,
     ConversationMeta = 20,
+    /// A broadcast: creates its own conversation and carries its one message.
+    /// Added with protocol version 2.
+    BroadcastCreated = 30,
+    /// A department channel: creates its own conversation. Added with protocol
+    /// version 3.
+    ChannelCreated = 31,
 }
 
 impl EventKind {
@@ -43,6 +49,8 @@ impl EventKind {
             14 => AdminGranted,
             15 => AdminRevoked,
             20 => ConversationMeta,
+            30 => BroadcastCreated,
+            31 => ChannelCreated,
             _ => return None,
         })
     }
@@ -201,4 +209,47 @@ pub struct ConversationMeta {
     pub muted: Option<bool>,
     #[serde(default)]
     pub pinned: Option<bool>,
+}
+
+/// Who a broadcast is addressed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
+#[repr(u8)]
+pub enum BroadcastAudience {
+    /// Every active employee of the organization at the time of sending.
+    Everyone = 1,
+    /// The employees of the named departments at the time of sending.
+    Departments = 2,
+    /// People chosen one by one.
+    Selected = 3,
+}
+
+/// The one event that makes a broadcast (kind 30). Its id is the id of the
+/// conversation it creates. `recipients` is the audience as the sender's device
+/// resolved it when sending; it never changes afterwards, so everybody who holds the
+/// broadcast agrees on who received it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastCreated {
+    pub audience: BroadcastAudience,
+    /// Department ids, for [`BroadcastAudience::Departments`] only.
+    #[serde(default)]
+    pub departments: Vec<String>,
+    /// Everyone addressed, without the sender.
+    pub recipients: Vec<EmployeeId>,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentMeta>,
+    /// Version of the directory the recipient list was taken from (informational).
+    #[serde(default)]
+    pub directory_version: u64,
+}
+
+/// The one event that makes a department channel (kind 31). Its id is the id of the
+/// conversation it creates. It names a department, not people: who is in the channel
+/// is whoever the signed directory lists in that department, now and later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelCreated {
+    pub department_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
 }

@@ -100,6 +100,33 @@ impl AppCore {
     /// Load config, open the database, load/create keys, start services.
     /// Must be called inside a tokio runtime.
     pub async fn start(paths: AppPaths) -> anyhow::Result<Arc<Self>> {
+        Self::start_with(paths, crate::startup::StartupOptions::default()).await
+    }
+
+    /// Start, reporting each step to `opts.progress` and giving other computers at
+    /// most the time `opts` allows (see [`crate::startup`]). If a step fails, it is
+    /// reported as failed with the reason, and the error is returned.
+    pub async fn start_with(
+        paths: AppPaths,
+        opts: crate::startup::StartupOptions,
+    ) -> anyhow::Result<Arc<Self>> {
+        let reporter = crate::startup::Reporter::new(opts.progress.clone());
+        match Self::start_steps(paths, &opts, &reporter).await {
+            Ok(core) => Ok(core),
+            Err(e) => {
+                reporter.fail(format!("{e:#}"));
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_steps(
+        paths: AppPaths,
+        opts: &crate::startup::StartupOptions,
+        r: &crate::startup::Reporter,
+    ) -> anyhow::Result<Arc<Self>> {
+        use crate::startup::StartupStep as Step;
+        r.begin(Step::Config);
         paths.ensure()?;
         let config = AppConfig::load_or_create(&paths.config_path)?;
         for i in config.validate() {
@@ -123,6 +150,19 @@ impl AppCore {
         if created {
             info!(fingerprint = %key.device_id().fingerprint(), ?key_protection, "new device identity created");
         }
+        r.done(
+            Step::Config,
+            format!(
+                "Settings read; device {}{}",
+                key.device_id().short(),
+                if created {
+                    " (new identity created)"
+                } else {
+                    ""
+                }
+            ),
+        );
+        r.begin(Step::Database);
         let store = Arc::new(Store::open(&paths.db_path)?);
         let now = qtonz_store::now_ms();
         let local_row = store.with_conn(|c| {
@@ -142,6 +182,14 @@ impl AppCore {
             .unwrap_or(None)
             .unwrap_or_default();
         let has_org_key = OrgKey::load(&keystore).ok().flatten().is_some();
+        r.done(
+            Step::Database,
+            format!(
+                "Opened, schema version {}",
+                store.user_version().unwrap_or_default()
+            ),
+        );
+        r.begin(Step::Networking);
 
         // Local state from the persisted membership.
         let mut local = LocalState {
@@ -271,15 +319,25 @@ impl AppCore {
             started: Instant::now(),
         });
 
+        r.done(
+            Step::Networking,
+            "TLS 1.3 identity, connection manager and sync engine ready",
+        );
+        let online = core.startup_interfaces(r).await;
+        r.begin(Step::TrustedPeers);
         core.load_trust_from_store().await;
         core.load_presence().await;
         core.load_address_cache().await;
+        core.startup_trusted(r).await;
+        r.begin(Step::Discovery);
         core.spawn_iface_forwarder();
         core.spawn_discovery_consumer();
         core.spawn_peer_consumer();
         core.spawn_learned_consumer(learned_rx);
         core.spawn_restricted_consumer(restricted_rx);
         core.spawn_queue_ticker();
+        // Files of messages that were deleted while this device could not remove them.
+        core.purge_deleted_files().await;
         core.spawn_group_relay(relay_rx);
         core.spawn_auto_download(auto_rx);
         core.start_file_server(config.discovery.file_port).await;
@@ -305,6 +363,11 @@ impl AppCore {
         } else {
             info!("discovery disabled by configuration");
         }
+        core.startup_discovery(
+            r,
+            config.discovery.auto_discovery || config.discovery.manual_discovery,
+        )
+        .await;
         // Resume a pending enrollment is intentionally not automatic: the user re-enters
         // the request so the display name / admin address can be corrected.
         if local_row.enrollment_state == "pending" {
@@ -314,14 +377,19 @@ impl AppCore {
                 .await;
         }
 
+        // Taken before the log line: a value awaited inside it would keep the start
+        // from running on a background task.
+        let identity_state = core.identity_state().await;
         info!(
             version = crate::APP_VERSION,
             data_dir = %core.paths.data_dir.display(),
             device = %core.key.device_id().short(),
-            state = %core.identity_state().await,
+            state = %identity_state,
             admin = has_org_key,
             "AppCore started"
         );
+        // Connections and queued messages: a short look, never a long wait.
+        core.startup_wait(r, opts, online).await;
         Ok(core)
     }
 
@@ -1356,6 +1424,11 @@ impl AppCore {
         }
         self.stop_file_server().await;
         self.discovery.stop().await;
+        // Everyone connected right now was last seen now, as far as this device can
+        // tell after it stops.
+        for c in self.peers.connected().await {
+            self.note_seen(c.device_id(), None).await;
+        }
         self.peers.stop().await;
         self.ifaces.stop();
         info!("AppCore stopped");
@@ -1486,6 +1559,7 @@ impl AppCore {
                             .store
                             .run(move |c| devices_repo::touch_last_seen(c, &id, now))
                             .await;
+                        core.note_connected(id, info.presence).await;
                         core.bus
                             .emit(CoreEvent::PeersChanged(core.connected_peers().await));
                         core.bus
@@ -1493,27 +1567,29 @@ impl AppCore {
                         let status = core.network_status().await;
                         core.bus.emit(CoreEvent::NetworkStatus(status));
                     }
-                    PeerEvent::Disconnected { device_id, reason } => {
-                        if reason.starts_with(qtonz_net::transport::connection::RATE_LIMIT_REASON) {
-                            warn!(peer = %device_id.short(), "{reason}");
-                            let now = qtonz_store::now_ms();
-                            let _ = core
-                                .store
-                                .run(move |c| {
-                                    qtonz_store::repo::audit::log(
-                                        c,
-                                        now,
-                                        "security",
-                                        "rate_limited",
-                                        Some(&device_id),
-                                        None,
-                                        Some("connection closed"),
-                                        Some(&reason),
-                                        "warn",
-                                    )
-                                })
-                                .await;
-                        }
+                    PeerEvent::RateLimited { device_id, reason } => {
+                        warn!(peer = %device_id.short(), "{reason}");
+                        let now = qtonz_store::now_ms();
+                        let _ = core
+                            .store
+                            .run(move |c| {
+                                qtonz_store::repo::audit::log(
+                                    c,
+                                    now,
+                                    "security",
+                                    "rate_limited",
+                                    Some(&device_id),
+                                    None,
+                                    Some("connection closed"),
+                                    Some(&reason),
+                                    "warn",
+                                )
+                            })
+                            .await;
+                    }
+                    PeerEvent::Disconnected { device_id, .. } => {
+                        // The connection was alive until now: that is its last seen.
+                        core.note_seen(device_id, None).await;
                         {
                             let connected: std::collections::HashSet<DeviceId> = core
                                 .peers
@@ -1597,10 +1673,15 @@ impl AppCore {
                         device_id,
                         presence,
                     } => {
-                        core.peer_presence
+                        let before = core
+                            .peer_presence
                             .lock()
                             .unwrap()
                             .insert(device_id, presence);
+                        // Heartbeats repeat the same presence; only a change is stored.
+                        if before != Some(presence) {
+                            core.note_seen(device_id, Some(presence)).await;
+                        }
                         core.bus
                             .emit(CoreEvent::PeersChanged(core.connected_peers().await));
                     }
@@ -2174,12 +2255,31 @@ mod tests {
         wait_texts(&c, &gid, &["hello team", "@Carol please review"], 10).await;
         let note = c.notification_for(&gid).await.expect("mention notifies");
         assert_eq!(note.title, "Admin mentioned you in Design Team");
+        assert_eq!(note.source, "group");
         assert!(
             b.notification_for(&gid).await.is_none(),
             "B is muted and not mentioned"
         );
         let last = c.messages(&gid, None, 10).await.unwrap().pop().unwrap();
         assert_eq!(last.mentions, vec!["QT-0003".to_string()]);
+        // Without a mention the title names the group and the body names the sender:
+        // neither can be mistaken for a direct message.
+        b.set_conversation_muted(&gid, false).await.unwrap();
+        let note = b.notification_for(&gid).await.expect("group message");
+        assert_eq!(note.source, "group");
+        assert_eq!(note.title, "New message in Design Team");
+        assert_eq!(note.body, "Admin: @Carol please review");
+        b.set_conversation_muted(&gid, true).await.unwrap();
+        let listed = c.conversations().await;
+        let row = listed
+            .iter()
+            .find(|v| v.row.conversation_id.to_string() == gid)
+            .unwrap();
+        assert_eq!((row.source.as_str(), &row.peer_employee), ("group", &None));
+        let hits = c.search_messages("review", None, 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].conversation_kind, "group");
+        assert_eq!(hits[0].conversation_title.as_deref(), Some("Design Team"));
 
         // Carol is removed: she learns of it, keeps the history, receives nothing more.
         a.group_remove_member(&gid, "QT-0003").await.unwrap();
@@ -2700,6 +2800,101 @@ mod tests {
     /// Phase 7 on one host: notification content and its suppression rules, presence
     /// (manual, idle, persisted), typing signals, search, local stars, read receipts.
     #[tokio::test]
+    async fn active_employees_follow_live_connections_and_remember_last_seen() {
+        let (da, db, dc) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let find = |list: &[crate::api::identity::EmployeeStatus], id: &str| {
+            list.iter()
+                .find(|e| e.employee_id == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} is not listed"))
+        };
+
+        until("A sees both colleagues online", 15, || async {
+            let l = a.employees_active().await;
+            l.len() == 3
+                && l.iter()
+                    .filter(|e| !e.is_self)
+                    .all(|e| e.presence == "online")
+        })
+        .await;
+        let list = a.employees_active().await;
+        // Everyone in the directory is listed, sorted by name, with their details.
+        let names: Vec<&str> = list.iter().map(|e| e.display_name.as_str()).collect();
+        assert_eq!(names, vec!["Admin", "Carol", "Newbie"]);
+        let me = find(&list, "QT-0001");
+        assert!(me.is_self && me.is_admin);
+        assert_eq!(me.presence, "online");
+        assert_eq!(me.department_name, "IT");
+        assert_eq!(me.designation, "Administrator");
+        assert!(me.devices.iter().any(|d| d.this_device && d.connected));
+        let carol = find(&list, "QT-0003");
+        assert_eq!(carol.devices.len(), 1);
+        assert_eq!(carol.devices[0].device_name, "third-pc");
+        assert!(carol.devices[0].connected && !carol.devices[0].this_device);
+        assert!(carol.devices[0].connected_since_ms.is_some());
+
+        // A status change is the one the device itself reports on its connection.
+        b.set_presence("busy").await.unwrap();
+        until("A sees Newbie busy", 5, || async {
+            find(&a.employees_active().await, "QT-0002").presence == "busy"
+        })
+        .await;
+
+        // Carol's computer goes away: offline, never a remembered "online".
+        let before = qtonz_store::now_ms();
+        c.shutdown().await;
+        drop(c);
+        until("A sees Carol offline", 10, || async {
+            find(&a.employees_active().await, "QT-0003").presence == "offline"
+        })
+        .await;
+        let carol = find(&a.employees_active().await, "QT-0003");
+        assert!(!carol.devices[0].connected);
+        assert_eq!(carol.devices[0].presence, "offline");
+        assert_eq!(carol.devices[0].connected_since_ms, None);
+        let seen = carol.last_seen_ms.expect("a last seen time");
+        assert!(
+            seen >= before - 1_000 && seen <= qtonz_store::now_ms(),
+            "last seen {seen} is not about when she left ({before})"
+        );
+        // Newbie is still there and still busy.
+        assert_eq!(
+            find(&a.employees_active().await, "QT-0002").presence,
+            "busy"
+        );
+
+        // Last seen survives a restart of this device; presence does not.
+        let paths = a.paths.clone();
+        a.shutdown().await;
+        drop(a);
+        let a = AppCore::start(paths).await.unwrap();
+        let list = a.employees_active().await;
+        let carol = find(&list, "QT-0003");
+        assert_eq!(carol.presence, "offline");
+        assert_eq!(carol.last_seen_ms, Some(seen));
+        // Nobody is shown as present merely because they were before the restart.
+        let newbie = find(&list, "QT-0002");
+        if newbie.presence != "offline" {
+            assert!(
+                a.connected_peers().await.len() == 1,
+                "a status other than offline needs a live connection"
+            );
+        }
+        until("Newbie is back after the restart", 15, || async {
+            find(&a.employees_active().await, "QT-0002").presence == "busy"
+        })
+        .await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn typing_presence_search_stars_and_notifications() {
         let da = tempfile::tempdir().unwrap();
         let dn = tempfile::tempdir().unwrap();
@@ -2713,8 +2908,10 @@ mod tests {
 
         // Notification content, and the three reasons not to show one.
         let note = n.notification_for(&conv).await.expect("a notification");
-        assert_eq!(note.title, "Admin");
+        assert_eq!(note.title, "Direct message from Admin");
+        assert_eq!(note.source, "direct");
         assert_eq!(note.body, "budget meeting at 3");
+        assert_eq!(n.conversations().await[0].source, "direct");
         assert!(
             a.notification_for(&conv).await.is_none(),
             "never for our own message"
@@ -2766,6 +2963,7 @@ mod tests {
         let hits = n.search_messages("budg", None, 10).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].message.message_id.to_string(), m1);
+        assert_eq!(hits[0].conversation_kind, "dm");
         assert!(n
             .search_messages("payroll", None, 10)
             .await
@@ -3003,5 +3201,1363 @@ mod tests {
         }
         a.shutdown().await;
         n.shutdown().await;
+    }
+
+    /// Module E3 on one host, three real devices over TLS: a company broadcast reaches
+    /// the employee who is on, waits for the one who is off, is shown as a broadcast
+    /// and never as a conversation, and reports delivery and reading only as far as
+    /// the sender has been told.
+    #[tokio::test]
+    async fn company_broadcast_is_delivered_queued_read_and_never_a_conversation() {
+        let (da, db, dc) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        until("everyone is connected to A", 15, || async {
+            a.connected_peers().await.len() == 2
+        })
+        .await;
+
+        // Carol's computer is switched off before the broadcast is sent.
+        let carol_paths = c.paths.clone();
+        c.shutdown().await;
+        drop(c);
+        until("A sees Carol gone", 10, || async {
+            a.connected_peers().await.len() == 1
+        })
+        .await;
+
+        assert!(a.broadcast_everyone("   ").await.is_err(), "empty text");
+        let id = a
+            .broadcast_everyone("Office closed on Friday")
+            .await
+            .unwrap();
+
+        // Newbie has it, as a broadcast from Admin.
+        until("B has the broadcast", 10, || async {
+            b.broadcasts().await.len() == 1
+        })
+        .await;
+        let got = b.broadcasts().await.remove(0);
+        assert_eq!(got.row.conversation_id.to_string(), id);
+        assert_eq!(got.source, "everyone");
+        assert_eq!(got.sender_name, "Admin");
+        assert!(!got.mine);
+        assert_eq!(got.row.text.as_deref(), Some("Office closed on Friday"));
+        assert_eq!(got.row.recipient_count, 2);
+        assert_eq!(got.row.unread_count, 1);
+        // It is not a conversation one can write in, on either side.
+        for core in [&a, &b] {
+            assert!(
+                core.conversations()
+                    .await
+                    .iter()
+                    .all(|c| c.row.conversation_id.to_string() != id),
+                "a broadcast must not be listed as a conversation"
+            );
+        }
+        assert!(b.send_message(&id, "Reply to all", None).await.is_err());
+        let note = b.notification_for(&id).await.expect("a notification");
+        assert_eq!(note.title, "New company broadcast from Admin");
+        assert_eq!(note.body, "Office closed on Friday");
+        assert_eq!(note.source, "everyone");
+        let hits = b.search_messages("closed", None, 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].conversation_kind, "broadcast_all");
+
+        // The sender is told about Newbie and about nobody else; Carol's copy waits.
+        until("A knows B has it", 10, || async {
+            a.broadcast_status(&id)
+                .await
+                .unwrap()
+                .broadcast
+                .row
+                .delivered_count
+                == 1
+        })
+        .await;
+        let st = a.broadcast_status(&id).await.unwrap();
+        assert!(st.broadcast.mine);
+        assert_eq!(st.recipients.len(), 2);
+        let who = |st: &crate::api::messaging::BroadcastStatus, id: &str| {
+            st.recipients
+                .iter()
+                .find(|r| r.employee_id == id)
+                .cloned()
+                .unwrap()
+        };
+        assert!(who(&st, "QT-0002").delivered_ms.is_some() && who(&st, "QT-0002").connected);
+        assert_eq!(who(&st, "QT-0002").read_ms, None);
+        assert_eq!(who(&st, "QT-0003").delivered_ms, None);
+        assert!(!who(&st, "QT-0003").connected);
+        assert_eq!(who(&st, "QT-0003").display_name, "Carol");
+        assert!(
+            a.network_status().await.pending_messages >= 1,
+            "Carol's copy must stay queued"
+        );
+
+        // Newbie reads it and reacts.
+        b.mark_read(&id).await.unwrap();
+        b.react(&id, &id, "👍", false).await.unwrap();
+        assert_eq!(b.broadcasts().await[0].row.unread_count, 0);
+        until("A sees the read marker and the reaction", 10, || async {
+            let st = a.broadcast_status(&id).await.unwrap();
+            st.broadcast.row.read_count == 1 && st.broadcast.reactions.len() == 1
+        })
+        .await;
+        let st = a.broadcast_status(&id).await.unwrap();
+        assert!(who(&st, "QT-0002").read_ms.is_some());
+        assert_eq!(st.broadcast.reactions[0].employee_id, "QT-0002");
+        assert_eq!(
+            st.broadcast.row.delivered_count, 1,
+            "still nothing from Carol"
+        );
+
+        // Carol's computer comes back: she gets the broadcast, once, with the reaction.
+        let c = AppCore::start(carol_paths).await.unwrap();
+        until("Carol has the broadcast", 20, || async {
+            c.broadcasts().await.len() == 1
+        })
+        .await;
+        until("A knows Carol has it", 10, || async {
+            a.broadcast_status(&id)
+                .await
+                .unwrap()
+                .broadcast
+                .row
+                .delivered_count
+                == 2
+        })
+        .await;
+        until("Carol sees the reaction", 10, || async {
+            c.broadcasts().await[0].reactions.len() == 1
+        })
+        .await;
+        let hers = c.broadcasts().await;
+        assert_eq!(hers.len(), 1);
+        assert_eq!(hers[0].row.unread_count, 1);
+        assert_eq!(c.messages(&id, None, 50).await.unwrap().len(), 1);
+        until("nothing is left in A's queue", 10, || async {
+            a.network_status().await.pending_messages == 0
+        })
+        .await;
+
+        // Only the sender can take it back.
+        assert!(b.delete_message(&id, &id).await.is_err());
+        a.delete_message(&id, &id).await.unwrap();
+        until("the deletion reaches B and Carol", 10, || async {
+            b.broadcasts().await[0].row.deleted_ms.is_some()
+                && c.broadcasts().await[0].row.deleted_ms.is_some()
+        })
+        .await;
+        assert_eq!(b.broadcasts().await[0].row.text, None);
+
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
+    }
+
+    /// Module E4 on one host, three real devices: a broadcast to a department reaches
+    /// the people of that department and nobody else, a broadcast to chosen people
+    /// reaches exactly those, and any employee may send either.
+    #[tokio::test]
+    async fn department_and_selected_broadcasts_reach_exactly_their_audience() {
+        use crate::api::messaging::SendBroadcastRequest;
+        let (da, db, dc) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        // Admin is in IT; Newbie and Carol are in DEV.
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        until("everyone knows everyone", 20, || async {
+            b.users().await.len() == 3
+                && c.users().await.len() == 3
+                && b.connected_peers().await.len() == 2
+                && c.connected_peers().await.len() == 2
+        })
+        .await;
+        let to_dept = |d: &str, text: &str| SendBroadcastRequest {
+            audience: "departments".into(),
+            departments: vec![d.into()],
+            recipients: vec![],
+            text: text.into(),
+            files: vec![],
+        };
+        let ids = |list: Vec<crate::api::messaging::BroadcastView>| -> Vec<String> {
+            list.iter()
+                .map(|x| x.row.conversation_id.to_string())
+                .collect()
+        };
+
+        // Requests that name nobody are refused before anything is stored.
+        assert!(
+            a.broadcast_send(to_dept("SALES", "x")).await.is_err(),
+            "unknown department"
+        );
+        assert!(
+            a.broadcast_send(to_dept("IT", "x")).await.is_err(),
+            "only the sender is in IT"
+        );
+        let mut none = to_dept("DEV", "x");
+        none.departments.clear();
+        assert!(
+            a.broadcast_send(none).await.is_err(),
+            "no department chosen"
+        );
+        for bad in [vec!["QT-0001"], vec!["QT-9999"], vec![]] {
+            let req = SendBroadcastRequest {
+                audience: "selected".into(),
+                departments: vec![],
+                recipients: bad.iter().map(|x| x.to_string()).collect(),
+                text: "x".into(),
+                files: vec![],
+            };
+            assert!(a.broadcast_send(req).await.is_err(), "{bad:?}");
+        }
+        assert!(a
+            .broadcast_send(SendBroadcastRequest {
+                audience: "channel".into(),
+                text: "x".into(),
+                ..Default::default()
+            })
+            .await
+            .is_err());
+        assert!(a.broadcasts().await.is_empty());
+
+        // The administrator, who is not in DEV, addresses DEV: both of its people.
+        let dev = a
+            .broadcast_send(to_dept("DEV", "Build freeze on Thursday"))
+            .await
+            .unwrap();
+        until("B and C have the department broadcast", 10, || async {
+            ids(b.broadcasts().await).contains(&dev) && ids(c.broadcasts().await).contains(&dev)
+        })
+        .await;
+        let got = b.broadcasts().await.remove(0);
+        assert_eq!(got.source, "department");
+        assert_eq!(got.row.kind, "broadcast_dept");
+        assert_eq!(got.row.audience, "departments");
+        assert_eq!(got.row.departments, vec!["DEV"]);
+        assert_eq!(got.row.recipient_count, 2);
+        let note = b.notification_for(&dev).await.expect("a notification");
+        assert_eq!(
+            note.title,
+            format!(
+                "New department broadcast to {} from Admin",
+                got.department_names.join(", ")
+            )
+        );
+        assert_eq!(note.source, "department");
+        assert_eq!(note.body, "Build freeze on Thursday");
+
+        // Newbie, an ordinary employee, addresses a department that is not theirs:
+        // allowed (decision D1), and Carol is not part of it.
+        let it = b
+            .broadcast_send(to_dept("IT", "Printer on floor 2 is down"))
+            .await
+            .unwrap();
+        until("A has Newbie's broadcast", 10, || async {
+            ids(a.broadcasts().await).contains(&it)
+        })
+        .await;
+        // Newbie addresses their own department: the others in it, never themselves.
+        let own = b
+            .broadcast_send(to_dept("DEV", "Stand-up moved to 10:30"))
+            .await
+            .unwrap();
+        until("Carol has it", 10, || async {
+            ids(c.broadcasts().await).contains(&own)
+        })
+        .await;
+        let st = b.broadcast_status(&own).await.unwrap();
+        assert_eq!(
+            st.recipients
+                .iter()
+                .map(|r| r.employee_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["QT-0003"]
+        );
+
+        // Chosen people: Carol only. Naming yourself or someone twice changes nothing.
+        let sel = a
+            .broadcast_send(SendBroadcastRequest {
+                audience: "selected".into(),
+                departments: vec![],
+                recipients: vec!["QT-0003".into(), "QT-0001".into(), " QT-0003 ".into()],
+                text: "Please see me at 4".into(),
+                files: vec![],
+            })
+            .await
+            .unwrap();
+        until("Carol has the selected broadcast", 10, || async {
+            ids(c.broadcasts().await).contains(&sel)
+        })
+        .await;
+        let hers = c.broadcasts().await;
+        let s = hers
+            .iter()
+            .find(|x| x.row.conversation_id.to_string() == sel)
+            .unwrap();
+        assert_eq!(s.source, "selected");
+        assert_eq!(s.row.recipient_count, 1);
+        assert_eq!(
+            c.notification_for(&sel).await.unwrap().title,
+            "New broadcast from Admin"
+        );
+
+        // Give anything misdirected time to arrive, then check who holds what.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (la, lb, lc) = (
+            ids(a.broadcasts().await),
+            ids(b.broadcasts().await),
+            ids(c.broadcasts().await),
+        );
+        assert!(!lc.contains(&it), "Carol is not in IT");
+        assert!(!la.contains(&own), "Admin is not in DEV");
+        assert!(!lb.contains(&sel), "Newbie was not chosen");
+        assert_eq!((la.len(), lb.len(), lc.len()), (3, 3, 3));
+        // Not being addressed also means the text is not on that computer at all.
+        assert!(c
+            .search_messages("Printer", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(b
+            .search_messages("see me", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(c.messages(&it, None, 10).await.unwrap().is_empty());
+
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
+    }
+
+    /// Module E4b on one host, three real devices: creating a department channel
+    /// needs a permission from the signed directory; the channel's members are the
+    /// people of the department and change when an administrator moves someone.
+    #[tokio::test]
+    async fn department_channel_needs_permission_and_follows_the_directory() {
+        use crate::api::messaging::CreateChannelRequest;
+        let (da, db, dc) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        // Admin is in IT; Newbie and Carol are in DEV.
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        until("everyone is connected to everyone", 20, || async {
+            b.users().await.len() == 3
+                && c.users().await.len() == 3
+                && b.connected_peers().await.len() == 2
+                && c.connected_peers().await.len() == 2
+        })
+        .await;
+        let req = |name: &str| CreateChannelRequest {
+            department_id: "DEV".into(),
+            name: name.into(),
+            description: "Build and release talk".into(),
+        };
+        let channel = |list: Vec<crate::api::messaging::ConversationView>, id: &str| {
+            list.into_iter()
+                .find(|x| x.row.conversation_id.to_string() == id)
+        };
+
+        // Nobody has the permission yet, not even the administrator.
+        assert!(!b.channel_can_create().await && !a.channel_can_create().await);
+        let refused = b.channel_create(req("Releases")).await.unwrap_err();
+        assert!(refused.to_string().contains("permission"), "{refused}");
+        // Only an administrator can grant it.
+        assert!(b.admin_set_channel_creator("QT-0002", true).await.is_err());
+        assert!(a.admin_set_channel_creator("QT-9999", true).await.is_err());
+
+        a.admin_set_channel_creator("QT-0002", true).await.unwrap();
+        a.admin_set_channel_creator("QT-0002", true).await.unwrap(); // already granted
+        assert_eq!(a.directory_view().await.channel_grants.len(), 1);
+        until("Newbie's device has the permission", 10, || async {
+            b.channel_can_create().await
+        })
+        .await;
+        until("Carol's device knows about the grant", 10, || async {
+            c.directory_view().await.channel_grants.len() == 1
+        })
+        .await;
+        assert!(!c.channel_can_create().await, "the grant is Newbie's alone");
+        assert!(b
+            .channel_create(CreateChannelRequest {
+                department_id: "SALES".into(),
+                name: "x".into(),
+                description: String::new(),
+            })
+            .await
+            .is_err());
+
+        let id = b.channel_create(req("Releases")).await.unwrap();
+        until("Carol has the channel", 10, || async {
+            channel(c.conversations().await, &id).is_some()
+        })
+        .await;
+        let hers = channel(c.conversations().await, &id).unwrap();
+        assert_eq!(hers.row.kind, "channel");
+        assert_eq!(hers.source, "channel");
+        assert_eq!(hers.display_title, "Releases");
+        assert_eq!(hers.department_name.as_deref(), Some("DEV"));
+        assert_eq!(hers.row.members, vec!["QT-0002", "QT-0003"]);
+        assert!(hers.i_am_member);
+
+        b.send_message(&id, "Release 2.4 is cut", None)
+            .await
+            .unwrap();
+        until("Carol has the message", 10, || async {
+            c.messages(&id, None, 10).await.unwrap().len() == 1
+        })
+        .await;
+        let note = c.notification_for(&id).await.expect("a notification");
+        assert_eq!(note.title, "New message in Releases");
+        assert_eq!(note.body, "Newbie: Release 2.4 is cut");
+        assert_eq!(note.source, "channel");
+        c.send_message(&id, "Thanks", None).await.unwrap();
+        until("Newbie has the answer", 10, || async {
+            b.messages(&id, None, 10).await.unwrap().len() == 2
+        })
+        .await;
+        // The administrator is in another department: no channel, no text.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(channel(a.conversations().await, &id).is_none());
+        assert!(a
+            .search_messages("Release", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(a.send_message(&id, "Hello?", None).await.is_err());
+
+        // The administrator moves into DEV: the channel arrives with its history.
+        let mut me = a
+            .directory_view()
+            .await
+            .employees
+            .into_iter()
+            .find(|e| e.employee_id == "QT-0001")
+            .unwrap();
+        me.department_id = "DEV".into();
+        a.admin_upsert_employee(me).await.unwrap();
+        until(
+            "the administrator has the channel and its history",
+            90,
+            || async {
+                channel(a.conversations().await, &id).is_some()
+                    && a.messages(&id, None, 10).await.unwrap().len() == 2
+            },
+        )
+        .await;
+        assert_eq!(
+            channel(b.conversations().await, &id).unwrap().row.members,
+            vec!["QT-0001", "QT-0002", "QT-0003"]
+        );
+
+        // Carol is moved out: she keeps what she has, gets nothing new, cannot post.
+        let mut carol = a
+            .directory_view()
+            .await
+            .employees
+            .into_iter()
+            .find(|e| e.employee_id == "QT-0003")
+            .unwrap();
+        carol.department_id = "IT".into();
+        a.admin_upsert_employee(carol).await.unwrap();
+        until("Carol's device knows she left DEV", 10, || async {
+            channel(c.conversations().await, &id).is_some_and(|x| !x.i_am_member)
+        })
+        .await;
+        until("Newbie's device knows too", 10, || async {
+            channel(b.conversations().await, &id).is_some_and(|x| x.row.members.len() == 2)
+        })
+        .await;
+        b.send_message(&id, "After Carol left", None).await.unwrap();
+        until("the administrator has the new message", 10, || async {
+            a.messages(&id, None, 10).await.unwrap().len() == 3
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(c.messages(&id, None, 10).await.unwrap().len(), 2);
+        assert!(c.send_message(&id, "Still here?", None).await.is_err());
+
+        // Withdrawing the permission stops new channels and keeps the existing one.
+        a.admin_set_channel_creator("QT-0002", false).await.unwrap();
+        until("Newbie's device lost the permission", 10, || async {
+            !b.channel_can_create().await
+        })
+        .await;
+        assert!(b.channel_create(req("Another")).await.is_err());
+        let grants = a.directory_view().await.channel_grants;
+        assert_eq!(grants.len(), 1, "the grant is kept, marked revoked");
+        assert!(grants[0].revoked_ms.is_some());
+        b.send_message(&id, "Still works", None).await.unwrap();
+        until("the channel still works", 10, || async {
+            a.messages(&id, None, 10).await.unwrap().len() == 4
+        })
+        .await;
+        let audit = a.audit_recent(None, 50).await;
+        for action in ["channel_creator_granted", "channel_creator_revoked"] {
+            assert!(audit.iter().any(|r| r.action == action), "missing {action}");
+        }
+
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
+    }
+
+    /// Module E5 on one host, three real devices: a broadcast with four files, fetched
+    /// at the same time and verified; only recipients can fetch; programs and scripts
+    /// are refused; a damaged copy on the sender is detected and the file comes from
+    /// another recipient.
+    #[tokio::test]
+    async fn broadcast_files_reach_recipients_only_and_are_verified() {
+        use crate::api::messaging::SendBroadcastRequest;
+        let (da, db, dc, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        until("everyone is connected to everyone", 30, || async {
+            b.users().await.len() == 3
+                && b.connected_peers().await.len() == 2
+                && c.connected_peers().await.len() == 2
+        })
+        .await;
+        let path = |name: &str| work.path().join(name).display().to_string();
+        let write =
+            |name: &str, bytes: &[u8]| std::fs::write(work.path().join(name), bytes).unwrap();
+        let req = |audience: &str, to: &[&str], text: &str, files: &[&str]| SendBroadcastRequest {
+            audience: audience.into(),
+            departments: vec![],
+            recipients: to.iter().map(|x| x.to_string()).collect(),
+            text: text.into(),
+            files: files.iter().map(|f| path(f)).collect(),
+        };
+
+        // Four files of different kinds, one of them a picture.
+        let contents = [
+            ("Audit checklist.txt", pattern(300_000, 1)),
+            ("budget-2027.csv", pattern(180_000, 2)),
+            ("minutes.pdf", {
+                let mut v = b"%PDF-1.4\n".to_vec();
+                v.extend(pattern(90_000, 3));
+                v
+            }),
+        ];
+        for (name, bytes) in &contents {
+            write(name, bytes);
+        }
+        image::RgbImage::from_fn(640, 480, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 120])
+        })
+        .save(work.path().join("floor-plan.png"))
+        .unwrap();
+        let names = [
+            "Audit checklist.txt",
+            "budget-2027.csv",
+            "minutes.pdf",
+            "floor-plan.png",
+        ];
+
+        // Refused before anything is sent: programs and scripts (by name or by
+        // content), more than ten files, a missing file, nothing at all.
+        let mut mz = vec![b'M', b'Z'];
+        mz.extend(pattern(4000, 1));
+        write("setup.exe", &mz);
+        write("notes.txt", &mz);
+        write("deploy.ps1", b"Remove-Item C:\\ -Recurse");
+        for bad in ["setup.exe", "notes.txt", "deploy.ps1"] {
+            let err = a
+                .broadcast_send(req("everyone", &[], "Please install", &[bad]))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("program or script"), "{bad}: {err}");
+        }
+        let eleven: Vec<String> = (0..11).map(|i| format!("f{i}.txt")).collect();
+        for f in &eleven {
+            write(f, f.as_bytes());
+        }
+        let eleven: Vec<&str> = eleven.iter().map(String::as_str).collect();
+        assert!(a
+            .broadcast_send(req("everyone", &[], "x", &eleven))
+            .await
+            .is_err());
+        assert!(a
+            .broadcast_send(req("everyone", &[], "x", &["missing.txt"]))
+            .await
+            .is_err());
+        assert!(a
+            .broadcast_send(req("everyone", &[], "  ", &[]))
+            .await
+            .is_err());
+        assert!(a.broadcasts().await.is_empty());
+
+        // To Newbie alone, four files and a text; the same file named twice counts once.
+        let mut list = names.to_vec();
+        list.push("budget-2027.csv");
+        let id = a
+            .broadcast_send(req(
+                "selected",
+                &["QT-0002"],
+                "Documents for the audit",
+                &list,
+            ))
+            .await
+            .unwrap();
+        until("B has the broadcast with its files", 10, || async {
+            b.broadcasts()
+                .await
+                .first()
+                .is_some_and(|x| x.attachments.len() == 4)
+        })
+        .await;
+        let got = b.broadcasts().await.remove(0);
+        assert_eq!(got.row.text.as_deref(), Some("Documents for the audit"));
+        let mut have: Vec<&str> = got.attachments.iter().map(|x| x.name.as_str()).collect();
+        have.sort();
+        let mut want = names.to_vec();
+        want.sort();
+        assert_eq!(have, want);
+        // The sender holds all four from the start.
+        assert!(a.broadcasts().await[0]
+            .attachments
+            .iter()
+            .all(|x| x.state == "local"));
+        // The picture comes by itself, with its preview; the documents wait.
+        wait_state(&b, &id, "floor-plan.png", "local", 20).await;
+        let pic = attachment_of(&b, &id, "floor-plan.png").await.unwrap();
+        assert_eq!((pic.width, pic.height), (Some(640), Some(480)));
+        assert!(pic.thumb.is_some());
+        for (name, _) in &contents {
+            assert_eq!(attachment_of(&b, &id, name).await.unwrap().state, "remote");
+        }
+        // All three asked for at once.
+        for (name, _) in &contents {
+            let file = attachment_of(&b, &id, name)
+                .await
+                .unwrap()
+                .attachment_id
+                .to_hex();
+            b.download_attachment(&id, &file).await.unwrap();
+        }
+        for (name, bytes) in &contents {
+            wait_state(&b, &id, name, "local", 30).await;
+            let at = attachment_of(&b, &id, name)
+                .await
+                .unwrap()
+                .local_path
+                .unwrap();
+            assert_eq!(&std::fs::read(at).unwrap(), bytes, "{name}");
+        }
+        assert!(b.transfers().is_empty());
+
+        // Carol was not addressed: she has no broadcast, and knowing the ids of the
+        // broadcast and of a file gets her nothing from the sender or from Newbie.
+        assert!(c.broadcasts().await.is_empty());
+        let csv = attachment_of(&b, &id, "budget-2027.csv").await.unwrap();
+        for holder in [&a, &b] {
+            let fetch = qtonz_files::FetchRequest {
+                addr: format!("127.0.0.1:{}", holder.file_port_bound().await.unwrap())
+                    .parse()
+                    .unwrap(),
+                expect_device: holder.device_id(),
+                attachment_id: csv.attachment_id,
+                conversation_id: qtonz_proto::ConversationId::parse(&id).unwrap(),
+                name: "x".into(),
+                expected_size: csv.size,
+                cancel: tokio_util::sync::CancellationToken::new(),
+            };
+            match qtonz_files::fetch(&c.file_tls, &c.blobs, &fetch, |_, _| {}).await {
+                Err(qtonz_files::FilesError::Refused(r)) => assert_eq!(r, "forbidden"),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // To everyone, files only. Newbie fetches; then the sender's copy is damaged
+        // on disk (same size). Carol asks the sender first, sees that the bytes do
+        // not match the broadcast, and gets the file from Newbie instead.
+        let plan_bytes = pattern(400_000, 9);
+        write("evacuation-plan.bin", &plan_bytes);
+        let all = a
+            .broadcast_send(req("everyone", &[], "", &["evacuation-plan.bin"]))
+            .await
+            .unwrap();
+        wait_state(&b, &all, "evacuation-plan.bin", "remote", 10).await;
+        wait_state(&c, &all, "evacuation-plan.bin", "remote", 10).await;
+        assert_eq!(
+            c.notification_for(&all).await.unwrap().title,
+            "New company broadcast from Admin"
+        );
+        let plan = attachment_of(&b, &all, "evacuation-plan.bin")
+            .await
+            .unwrap();
+        let plan_id = plan.attachment_id.to_hex();
+        b.download_attachment(&all, &plan_id).await.unwrap();
+        wait_state(&b, &all, "evacuation-plan.bin", "local", 20).await;
+        let a_copy = attachment_of(&a, &all, "evacuation-plan.bin")
+            .await
+            .unwrap()
+            .local_path
+            .unwrap();
+        let mut damaged = plan_bytes.clone();
+        damaged[2000] ^= 0xFF;
+        std::fs::write(&a_copy, &damaged).unwrap();
+        c.download_attachment(&all, &plan_id).await.unwrap();
+        wait_state(&c, &all, "evacuation-plan.bin", "local", 30).await;
+        let c_copy = attachment_of(&c, &all, "evacuation-plan.bin")
+            .await
+            .unwrap()
+            .local_path
+            .unwrap();
+        assert_eq!(std::fs::read(c_copy).unwrap(), plan_bytes);
+
+        // Deleting the broadcast ends access to its files.
+        a.delete_message(&id, &id).await.unwrap();
+        until("the deletion reaches B", 10, || async {
+            b.broadcasts()
+                .await
+                .iter()
+                .any(|x| x.row.conversation_id.to_string() == id && x.attachments.is_empty())
+        })
+        .await;
+        let fetch = qtonz_files::FetchRequest {
+            addr: format!("127.0.0.1:{}", a.file_port_bound().await.unwrap())
+                .parse()
+                .unwrap(),
+            expect_device: a.device_id(),
+            attachment_id: csv.attachment_id,
+            conversation_id: qtonz_proto::ConversationId::parse(&id).unwrap(),
+            name: "x".into(),
+            expected_size: csv.size,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        let again = qtonz_files::BlobStore::new(work.path().join("b-after-delete"));
+        match qtonz_files::fetch(&b.file_tls, &again, &fetch, |_, _| {}).await {
+            Err(qtonz_files::FilesError::Refused(r)) => assert_eq!(r, "not_found"),
+            other => panic!("{other:?}"),
+        }
+
+        for core in [a, b, c] {
+            core.shutdown().await;
+        }
+    }
+
+    /// Module E6 on one host, two real devices: a reaction to my message becomes one
+    /// notification with who, what and where; reading it, switching the preference
+    /// off, Do not disturb and a muted conversation behave as documented.
+    #[tokio::test]
+    async fn reaction_notifications_history_preferences_and_toast() {
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let mut events = a.bus().subscribe();
+        let dm = a.open_dm("QT-0002").await.unwrap();
+        let hello = a
+            .send_message(&dm, "Release 2.4 is out", None)
+            .await
+            .unwrap();
+        until("B has the message", 10, || async {
+            b.messages(&dm, None, 10).await.unwrap().len() == 1
+        })
+        .await;
+        assert!(a.notifications().await.is_empty());
+        assert_eq!(a.notifications_unread().await, 0);
+        assert!(a.reaction_toast().await.is_none());
+
+        b.react(&dm, &hello, "🔥", false).await.unwrap();
+        until("A is told", 10, || async {
+            a.notifications_unread().await == 1
+        })
+        .await;
+        // The UI is told once, with the count and that a sound is due.
+        let mut seen = None;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::NotificationsChanged { unread, new, sound } = ev {
+                assert!(seen.is_none(), "one event for one reaction");
+                seen = Some((unread, new, sound));
+            }
+        }
+        assert_eq!(seen, Some((1, 1, true)));
+        let list = a.notifications().await;
+        assert_eq!(list.len(), 1);
+        let n = &list[0];
+        assert_eq!(n.row.kind, "reaction");
+        assert_eq!(n.row.actor.as_deref(), Some("QT-0002"));
+        assert_eq!(n.actor_name, "Newbie");
+        assert_eq!(n.row.emoji.as_deref(), Some("🔥"));
+        assert_eq!(n.source, "direct");
+        assert_eq!(n.place, "Newbie");
+        assert_eq!(n.excerpt.as_deref(), Some("Release 2.4 is out"));
+        assert_eq!(n.row.message_id.map(|m| m.to_string()), Some(hello.clone()));
+        assert!(!n.row.is_read);
+        let toast = a.reaction_toast().await.expect("a desktop notification");
+        assert_eq!(toast.title, "Newbie reacted 🔥 to your message");
+        assert_eq!(toast.body, "Release 2.4 is out");
+        // The one who reacted has nothing, and neither has A for A's own reaction.
+        assert!(b.notifications().await.is_empty());
+        a.react(&dm, &hello, "👍", false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(a.notifications().await.len(), 1);
+
+        // Quiet when asked to be: Do not disturb, a muted conversation, the preference.
+        a.set_presence("dnd").await.unwrap();
+        assert!(a.reaction_toast().await.is_none());
+        a.set_presence("online").await.unwrap();
+        a.set_conversation_muted(&dm, true).await.unwrap();
+        assert!(a.reaction_toast().await.is_none());
+        a.set_conversation_muted(&dm, false).await.unwrap();
+        assert!(a.reaction_toast().await.is_some());
+        let mut cfg = a.config().await;
+        cfg.ui.reaction_notifications = false;
+        a.update_config(cfg.clone()).await.unwrap();
+        assert_eq!(a.notifications_unread().await, 0, "the bell stays quiet");
+        assert!(a.reaction_toast().await.is_none());
+        assert_eq!(
+            a.notifications().await.len(),
+            1,
+            "the history still lists it"
+        );
+        b.react(&dm, &hello, "😢", false).await.unwrap();
+        until("the second reaction is recorded", 10, || async {
+            a.notifications().await.len() == 2
+        })
+        .await;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::NotificationsChanged { unread, new, sound } = ev {
+                assert_eq!(
+                    (unread, new, sound),
+                    (0, 0, false),
+                    "nothing announced while off"
+                );
+            }
+        }
+        cfg.ui.reaction_notifications = true;
+        cfg.ui.notification_sound = false;
+        a.update_config(cfg).await.unwrap();
+        assert_eq!(a.notifications_unread().await, 2);
+
+        // Reading one, then all.
+        let newest = a.notifications().await[0].row.id;
+        a.notifications_mark_read(Some(newest)).await.unwrap();
+        assert_eq!(a.notifications_unread().await, 1);
+        assert_eq!(
+            a.reaction_toast().await.unwrap().title,
+            "Newbie reacted 🔥 to your message",
+            "the newest unread one"
+        );
+        a.notifications_mark_read(None).await.unwrap();
+        assert_eq!(a.notifications_unread().await, 0);
+        assert!(a.reaction_toast().await.is_none());
+
+        // A reaction to a broadcast I sent, with the sound switched off.
+        while events.try_recv().is_ok() {}
+        let bc = a
+            .broadcast_everyone("Office closed on Friday")
+            .await
+            .unwrap();
+        until("B has the broadcast", 10, || async {
+            b.broadcasts().await.len() == 1
+        })
+        .await;
+        b.react(&bc, &bc, "👍", false).await.unwrap();
+        until("A is told about the broadcast reaction", 10, || async {
+            a.notifications_unread().await == 1
+        })
+        .await;
+        let n = a.notifications().await.remove(0);
+        assert_eq!(
+            (n.source.as_str(), n.place.as_str()),
+            ("everyone", "Broadcast")
+        );
+        assert_eq!(
+            a.reaction_toast().await.unwrap().title,
+            "Newbie reacted 👍 to your broadcast"
+        );
+        let mut sounds = vec![];
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::NotificationsChanged { new, sound, .. } = ev {
+                sounds.push((new, sound));
+            }
+        }
+        assert_eq!(sounds, vec![(1, false)]);
+
+        // The message is deleted: the notification stays, without quoting it.
+        a.delete_message(&dm, &hello).await.unwrap();
+        let old = a
+            .notifications()
+            .await
+            .into_iter()
+            .find(|n| n.row.emoji.as_deref() == Some("🔥"))
+            .unwrap();
+        assert!(old.row.message_deleted && old.excerpt.is_none());
+
+        // Notifications survive a restart; they are this device's own record.
+        let paths = a.paths.clone();
+        a.shutdown().await;
+        drop(a);
+        let a = AppCore::start(paths).await.unwrap();
+        assert_eq!(a.notifications().await.len(), 3);
+        assert_eq!(a.notifications_unread().await, 1);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Module E8 on one host, three real devices: deleting for me stays on one
+    /// device; deleting for everyone removes the text and the files on every device
+    /// as it arrives, reports who has confirmed and who has not, and reaches a device
+    /// that was off; a deletion by someone who may not delete is refused.
+    #[tokio::test]
+    async fn deletion_for_me_for_everyone_files_and_status() {
+        use crate::api::messaging::CreateGroupRequest;
+        let (da, db, dc, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        until("everyone is connected to everyone", 30, || async {
+            b.users().await.len() == 3
+                && b.connected_peers().await.len() == 2
+                && c.connected_peers().await.len() == 2
+        })
+        .await;
+        let gid = a
+            .create_group(CreateGroupRequest {
+                name: "Payroll".into(),
+                description: String::new(),
+                members: vec!["QT-0002".into(), "QT-0003".into()],
+                permissions: None,
+            })
+            .await
+            .unwrap();
+        let note = a
+            .send_message(&gid, "Meeting moved to 3 pm", None)
+            .await
+            .unwrap();
+        let sheet = work.path().join("salaries.bin");
+        let sheet_bytes = pattern(200_000, 5);
+        std::fs::write(&sheet, &sheet_bytes).unwrap();
+        let file_msg = a
+            .send_file(
+                &gid,
+                &sheet.display().to_string(),
+                "Sent to the wrong group",
+            )
+            .await
+            .unwrap();
+        for core in [&b, &c] {
+            wait_state(core, &gid, "salaries.bin", "remote", 15).await;
+        }
+        let file_id = attachment_of(&b, &gid, "salaries.bin")
+            .await
+            .unwrap()
+            .attachment_id
+            .to_hex();
+        b.download_attachment(&file_msg, &file_id).await.unwrap();
+        wait_state(&b, &gid, "salaries.bin", "local", 20).await;
+        let on_a = std::path::PathBuf::from(
+            attachment_of(&a, &gid, "salaries.bin")
+                .await
+                .unwrap()
+                .local_path
+                .unwrap(),
+        );
+        let on_b = std::path::PathBuf::from(
+            attachment_of(&b, &gid, "salaries.bin")
+                .await
+                .unwrap()
+                .local_path
+                .unwrap(),
+        );
+        assert!(on_a.exists() && on_b.exists());
+        let texts = |core: Arc<AppCore>, id: String| async move {
+            core.messages(&id, None, 50)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| m.text.unwrap_or_else(|| "(deleted)".into()))
+                .collect::<Vec<_>>()
+        };
+
+        // Delete for me, on Newbie's device: gone there, untouched elsewhere.
+        b.delete_message_for_me(&note).await.unwrap();
+        assert_eq!(
+            texts(b.clone(), gid.clone()).await,
+            vec!["Sent to the wrong group"]
+        );
+        assert!(b
+            .search_messages("Meeting", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(
+            b.deletion_status(&note).await.unwrap().is_none(),
+            "nothing was deleted for everyone"
+        );
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        for core in [&a, &c] {
+            assert_eq!(
+                texts(core.clone(), gid.clone()).await[0],
+                "Meeting moved to 3 pm"
+            );
+        }
+        assert!(b
+            .delete_message_for_me(&uuid::Uuid::now_v7().to_string())
+            .await
+            .is_err());
+
+        // Carol may not delete Admin's message for everyone.
+        assert!(c.delete_message(&gid, &file_msg).await.is_err());
+        assert!(a.deletion_status(&file_msg).await.unwrap().is_none());
+
+        // Carol's computer goes off; then Admin deletes the file message for everyone.
+        let carol_paths = c.paths.clone();
+        c.shutdown().await;
+        drop(c);
+        until("A sees Carol gone", 10, || async {
+            a.connected_peers().await.len() == 1
+        })
+        .await;
+        a.delete_message(&gid, &file_msg).await.unwrap();
+        // On Admin's device the text and the file are gone at once.
+        assert_eq!(texts(a.clone(), gid.clone()).await[1], "(deleted)");
+        assert!(!on_a.exists(), "the sender's copy of the file is removed");
+        // Newbie's device removes both when the deletion arrives, and confirms.
+        until("the deletion reaches B", 10, || async {
+            texts(b.clone(), gid.clone()).await == vec!["(deleted)"] && !on_b.exists()
+        })
+        .await;
+        until("A has B's confirmation", 10, || async {
+            a.deletion_status(&file_msg)
+                .await
+                .unwrap()
+                .unwrap()
+                .confirmed
+                == 1
+        })
+        .await;
+        let st = a.deletion_status(&file_msg).await.unwrap().unwrap();
+        assert!(st.issued_here);
+        assert_eq!(
+            (st.kind.as_str(), st.deleted_by_name.as_str()),
+            ("author", "Admin")
+        );
+        assert_eq!(st.targets.len(), 2);
+        let of = |st: &crate::api::messaging::DeletionStatus, emp: &str| {
+            st.targets
+                .iter()
+                .find(|t| t.employee_id == emp)
+                .cloned()
+                .unwrap()
+        };
+        assert!(of(&st, "QT-0002").confirmed_ms.is_some() && of(&st, "QT-0002").connected);
+        // Carol's computer is off: not confirmed, and said so.
+        assert_eq!(of(&st, "QT-0003").confirmed_ms, None);
+        assert!(!of(&st, "QT-0003").connected);
+        assert_eq!(of(&st, "QT-0003").device_name, "third-pc");
+        let row = a.messages(&gid, None, 10).await.unwrap().pop().unwrap();
+        assert_eq!((row.deletion_targets, row.deletion_confirmed), (2, 1));
+        // Newbie's device knows of the deletion and claims nothing about the others.
+        let theirs = b.deletion_status(&file_msg).await.unwrap().unwrap();
+        assert!(!theirs.issued_here && theirs.targets.is_empty());
+        assert_eq!(theirs.deleted_by_name, "Admin");
+        let row = b.messages(&gid, None, 10).await.unwrap().pop().unwrap();
+        assert_eq!((row.deletion_targets, row.deletion_confirmed), (0, 0));
+        assert!(
+            a.network_status().await.pending_messages >= 1,
+            "queued for Carol"
+        );
+
+        // Carol's computer comes back: the deletion arrives and is confirmed.
+        let c = AppCore::start(carol_paths).await.unwrap();
+        until("the deletion reaches Carol", 30, || async {
+            texts(c.clone(), gid.clone())
+                .await
+                .last()
+                .map(String::as_str)
+                == Some("(deleted)")
+        })
+        .await;
+        until("A has Carol's confirmation", 15, || async {
+            a.deletion_status(&file_msg)
+                .await
+                .unwrap()
+                .unwrap()
+                .confirmed
+                == 2
+        })
+        .await;
+        assert_eq!(
+            c.messages(&gid, None, 10).await.unwrap().len(),
+            2,
+            "history is kept"
+        );
+        // Nobody can fetch the file any more, from anyone.
+        assert!(attachment_of(&c, &gid, "salaries.bin").await.is_none());
+
+        for core in [a, b, c] {
+            core.shutdown().await;
+        }
+    }
+
+    /* -------------------------------------------------------------- startup */
+
+    use crate::startup::{StartupOptions, StartupReport, StartupStep, StepState};
+
+    type Reports = Arc<StdMutex<Vec<StartupReport>>>;
+
+    fn collecting(peers: Duration, sync: Duration) -> (StartupOptions, Reports) {
+        let seen: Reports = Arc::new(StdMutex::new(Vec::new()));
+        let sink = seen.clone();
+        (
+            StartupOptions {
+                progress: Some(Arc::new(move |r| sink.lock().unwrap().push(r))),
+                wait_for_peers: peers,
+                wait_for_sync: sync,
+            },
+            seen,
+        )
+    }
+
+    /// The last thing reported for a step.
+    fn outcome(seen: &Reports, step: StartupStep) -> StartupReport {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|r| r.step == step)
+            .cloned()
+            .unwrap_or_else(|| panic!("{step:?} was never reported"))
+    }
+
+    /// Module E9: every step is reported, in the order carried out, each beginning
+    /// before it ends; a device that is not enrolled waits for nobody.
+    #[tokio::test]
+    async fn startup_reports_every_step_in_order_and_does_not_wait_when_there_is_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, _, _) = core_with(dir.path(), "fresh-pc").await;
+        let paths = first.paths.clone();
+        first.shutdown().await;
+        drop(first);
+
+        let (opts, seen) = collecting(Duration::from_secs(20), Duration::from_secs(20));
+        let began = Instant::now();
+        let core = AppCore::start_with(paths, opts).await.unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "nobody to wait for, yet it took {:?}",
+            began.elapsed()
+        );
+        let reports = seen.lock().unwrap().clone();
+        // Every step the core is responsible for: begun once, finished once, in order.
+        let mine = &StartupStep::ALL[..8];
+        let order: Vec<StartupStep> = reports
+            .iter()
+            .filter(|r| r.state == StepState::Running)
+            .map(|r| r.step)
+            .collect();
+        assert_eq!(order, mine);
+        for (i, step) in mine.iter().enumerate() {
+            let of: Vec<&StartupReport> = reports.iter().filter(|r| r.step == *step).collect();
+            assert_eq!(of.len(), 2, "{step:?}: {of:?}");
+            assert_eq!(of[0].state, StepState::Running);
+            assert_ne!(of[1].state, StepState::Running);
+            assert_ne!(of[1].state, StepState::Failed);
+            assert!(!of[1].detail.is_empty(), "{step:?} says nothing");
+            assert_eq!(of[1].label, step.label());
+            // The next step begins only after this one has ended.
+            if let Some(next) = mine.get(i + 1) {
+                let end = reports.iter().rposition(|r| r.step == *step).unwrap();
+                let start = reports.iter().position(|r| r.step == *next).unwrap();
+                assert!(end < start, "{next:?} began before {step:?} ended");
+            }
+        }
+        assert!(outcome(&seen, StartupStep::Database)
+            .detail
+            .contains(&format!(
+                "schema version {}",
+                qtonz_store::migrate::LATEST_VERSION
+            )));
+        assert_eq!(
+            outcome(&seen, StartupStep::TrustedPeers).state,
+            StepState::Skipped
+        );
+        assert_eq!(
+            outcome(&seen, StartupStep::Connections).state,
+            StepState::Skipped
+        );
+        assert_eq!(outcome(&seen, StartupStep::Sync).state, StepState::Done);
+        assert_eq!(
+            outcome(&seen, StartupStep::Discovery).state,
+            StepState::Done
+        );
+        // The dashboard is the shell's to report.
+        assert!(reports.iter().all(|r| r.step != StartupStep::Dashboard));
+        core.shutdown().await;
+    }
+
+    /// Module E9: with no usable network interface the application still starts,
+    /// says so, waits for nobody, and has the conversations stored on the computer.
+    #[tokio::test]
+    async fn startup_without_a_network_still_opens_stored_conversations() {
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let dm = a.send_dm("QT-0002", "See you at the stand-up").await;
+        assert!(dm.is_ok());
+        until("B has the message", 10, || async {
+            b.conversations()
+                .await
+                .iter()
+                .any(|c| c.row.unread_count == 1)
+        })
+        .await;
+        // A message B writes while nobody will be there to take it.
+        let paths = b.paths.clone();
+        a.shutdown().await;
+        drop(a);
+        until("B sees A gone", 10, || async {
+            b.connected_peers().await.is_empty()
+        })
+        .await;
+        b.send_dm("QT-0001", "Running late").await.unwrap();
+        b.shutdown().await;
+        drop(b);
+
+        // No interface is usable: the selection allows none.
+        let mut cfg = AppConfig::load_or_create(&paths.config_path).unwrap();
+        cfg.discovery.interfaces.mode = qtonz_net::config::InterfaceMode::Manual;
+        cfg.discovery.interfaces.enabled.clear();
+        cfg.save(&paths.config_path).unwrap();
+
+        let (opts, seen) = collecting(Duration::from_secs(20), Duration::from_secs(20));
+        let began = Instant::now();
+        let b = AppCore::start_with(paths, opts).await.unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "no network must not be waited for: {:?}",
+            began.elapsed()
+        );
+        let net = outcome(&seen, StartupStep::Interfaces);
+        assert_eq!(net.state, StepState::Warning);
+        assert!(
+            net.detail.contains("No network connection"),
+            "{}",
+            net.detail
+        );
+        assert_eq!(
+            outcome(&seen, StartupStep::TrustedPeers).state,
+            StepState::Done
+        );
+        let conn = outcome(&seen, StartupStep::Connections);
+        assert_eq!(
+            (conn.state, conn.detail.as_str()),
+            (StepState::Skipped, "No network connection")
+        );
+        let sync = outcome(&seen, StartupStep::Sync);
+        assert_eq!(sync.state, StepState::Warning);
+        assert!(sync.detail.starts_with("1 waiting"), "{}", sync.detail);
+
+        // Offline, and everything that was stored is there.
+        assert!(!b.network_status().await.lan_connected);
+        let convs = b.conversations().await;
+        assert_eq!(convs.len(), 1);
+        let texts: Vec<String> = b
+            .messages(&convs[0].row.conversation_id.to_string(), None, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| m.text)
+            .collect();
+        assert_eq!(texts, vec!["See you at the stand-up", "Running late"]);
+        assert_eq!(b.search_messages("stand", None, 5).await.unwrap().len(), 1);
+        // Writing still works; it waits like everything else.
+        b.send_dm("QT-0001", "Written offline").await.unwrap();
+        assert_eq!(b.network_status().await.pending_messages, 2);
+        b.shutdown().await;
+    }
+
+    /// Module E9: when the other computers are simply off, startup gives them the
+    /// time it was told to and no more, then carries on.
+    #[tokio::test]
+    async fn startup_gives_absent_peers_a_bounded_time() {
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let paths = b.paths.clone();
+        b.shutdown().await;
+        drop(b);
+        a.shutdown().await;
+        drop(a);
+
+        let (opts, seen) = collecting(Duration::from_millis(1200), Duration::from_secs(20));
+        let began = Instant::now();
+        let b = AppCore::start_with(paths.clone(), opts).await.unwrap();
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_millis(1200),
+            "gave up early: {took:?}"
+        );
+        assert!(took < Duration::from_secs(6), "waited too long: {took:?}");
+        let conn = outcome(&seen, StartupStep::Connections);
+        assert_eq!(conn.state, StepState::Warning);
+        assert!(conn.detail.contains("None of 1 device"), "{}", conn.detail);
+        assert_eq!(outcome(&seen, StartupStep::Sync).state, StepState::Done);
+        b.shutdown().await;
+        drop(b);
+
+        // And when the other computer is there, the connection is reported at once.
+        let a = AppCore::start(AppPaths::from_data_dir(da.path()))
+            .await
+            .unwrap();
+        let (opts, seen) = collecting(Duration::from_secs(20), Duration::from_secs(5));
+        let began = Instant::now();
+        let b = AppCore::start_with(paths, opts).await.unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            began.elapsed()
+        );
+        let conn = outcome(&seen, StartupStep::Connections);
+        assert_eq!(conn.state, StepState::Done, "{}", conn.detail);
+        assert!(
+            conn.detail.starts_with("1 of 1 devices connected"),
+            "{}",
+            conn.detail
+        );
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Module E9: a start that cannot succeed says which step failed and why.
+    #[tokio::test]
+    async fn startup_failure_names_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_data_dir(dir.path());
+        paths.ensure().unwrap();
+        // Something that is not a database where the database should be.
+        std::fs::create_dir_all(&paths.db_path).unwrap();
+        std::env::set_var("QTONZ_NO_KEYCHAIN", "1");
+        let (opts, seen) = collecting(Duration::ZERO, Duration::ZERO);
+        assert!(AppCore::start_with(paths, opts).await.is_err());
+        let last = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            (last.step, last.state),
+            (StartupStep::Database, StepState::Failed)
+        );
+        assert!(!last.detail.is_empty());
+        assert_eq!(outcome(&seen, StartupStep::Config).state, StepState::Done);
     }
 }

@@ -49,19 +49,57 @@ pub fn run() {
             qtonz_core::logging::init(&paths.logs_dir, "info", cfg!(debug_assertions));
             info!(version = qtonz_core::APP_VERSION, "QTONZ CONNECT starting");
 
-            let core = tauri::async_runtime::block_on(AppCore::start(paths)).map_err(|e| {
-                error!("AppCore failed to start: {e:#}");
-                e
-            })?;
-
-            events::bridge(app.handle().clone(), core.clone());
-            events::idle_watch(core.clone());
+            // The window comes first and the core starts behind it, so that the
+            // user sees what is happening instead of nothing at all. Whether this is
+            // a quiet start at sign-in is read from the settings file directly: the
+            // core that normally answers that does not exist yet.
+            let state = std::sync::Arc::new(startup::StartupState::default());
+            app.manage(state.clone());
             tray::setup(app.handle())?;
-            let ui = tauri::async_runtime::block_on(core.config()).ui;
-            app.manage(CoreState(core));
-            startup::apply_autostart(app.handle(), ui.launch_at_login);
-            // The window is created hidden so that a start at sign-in never flashes it.
-            startup::show_window_unless_quiet(app.handle(), ui.start_minimized);
+            let start_minimized = qtonz_core::AppConfig::load_or_create(&paths.config_path)
+                .map(|c| c.ui.start_minimized)
+                .unwrap_or(true);
+            startup::show_window_unless_quiet(app.handle(), start_minimized);
+
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let (h, st) = (handle.clone(), state.clone());
+                let progress: qtonz_core::startup::Progress =
+                    std::sync::Arc::new(move |r| startup::report(&h, &st, r));
+                let opts = qtonz_core::startup::StartupOptions::desktop(progress);
+                match AppCore::start_with(paths, opts).await {
+                    Ok(core) => {
+                        use qtonz_core::startup::StepState;
+                        startup::report(
+                            &handle,
+                            &state,
+                            startup::dashboard(StepState::Running, ""),
+                        );
+                        events::bridge(handle.clone(), core.clone());
+                        events::idle_watch(core.clone());
+                        let ui = core.config().await.ui;
+                        handle.manage(CoreState(core));
+                        startup::apply_autostart(&handle, ui.launch_at_login);
+                        state.set_ready();
+                        startup::report(
+                            &handle,
+                            &state,
+                            startup::dashboard(StepState::Done, "Ready"),
+                        );
+                    }
+                    Err(e) => {
+                        error!("AppCore failed to start: {e:#}");
+                        state.set_error(format!("{e:#}"));
+                        let _ =
+                            tauri::Emitter::emit(&handle, startup::STARTUP_EVENT, state.snapshot());
+                        // Even on a quiet start: the user has to see that it did not start.
+                        if let Some(w) = handle.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -75,6 +113,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::session::app_info,
+            commands::session::startup_status,
+            commands::session::startup_quit,
             commands::update::update_check,
             commands::update::update_install,
             commands::network::network_list_interfaces,
@@ -113,9 +153,11 @@ pub fn run() {
             commands::identity::admin_publish_policy,
             commands::identity::policy_current,
             commands::identity::admin_remove_department,
+            commands::identity::admin_set_channel_creator,
             commands::identity::admin_pull_audit,
             commands::identity::diagnostics_export,
             commands::identity::directory_view,
+            commands::identity::employees_active,
             commands::identity::propagation_view,
             commands::identity::audit_recent,
             commands::identity::peers_connected,
@@ -154,6 +196,16 @@ pub fn run() {
             commands::messaging::files_open,
             commands::messaging::files_reveal,
             commands::messaging::files_list,
+            commands::messaging::broadcasts_list,
+            commands::messaging::broadcasts_send,
+            commands::messaging::channels_create,
+            commands::messaging::channels_can_create,
+            commands::messaging::notifications_list,
+            commands::messaging::notifications_unread,
+            commands::messaging::notifications_mark_read,
+            commands::messaging::messages_delete_for_me,
+            commands::messaging::messages_deletion_status,
+            commands::messaging::broadcasts_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building QTONZ CONNECT")

@@ -217,6 +217,21 @@ pub fn forget_local(conn: &Connection, attachment: &ContentHash) -> Result<(), S
     Ok(())
 }
 
+/// Files on this device that no live message names any more: every message that
+/// carried them has been deleted for everyone. Returns (file, where it is stored).
+pub fn orphaned_local(conn: &Connection) -> Result<Vec<(ContentHash, String)>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT DISTINCT a.attachment_id, a.local_path FROM attachments a
+         JOIN messages m ON m.message_id = a.message_id
+         WHERE a.local_path IS NOT NULL AND m.deleted_ms IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM attachments o JOIN messages om ON om.message_id = o.message_id
+             WHERE o.attachment_id = a.attachment_id AND om.deleted_ms IS NULL)",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Every attachment in a conversation, newest message first (the "Files" list).
 pub fn for_conversation(
     conn: &Connection,

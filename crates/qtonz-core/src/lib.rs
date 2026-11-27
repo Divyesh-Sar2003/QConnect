@@ -8,18 +8,25 @@
 pub mod admin;
 pub mod api;
 pub mod app;
+pub mod broadcasts;
 pub mod bus;
+pub mod channels;
 pub mod chat;
 pub mod config;
+pub mod deletion;
 pub mod diag;
+pub mod employees;
 pub mod enrollment;
 pub mod files;
 pub mod groups;
 pub mod logging;
 pub mod messaging;
+pub mod notifications;
 pub mod paths;
 pub mod platform;
 pub mod policy;
+pub mod source;
+pub mod startup;
 pub mod trust;
 
 pub use app::AppCore;

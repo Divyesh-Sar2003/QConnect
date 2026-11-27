@@ -268,6 +268,11 @@ impl AppCore {
         let employees = snap.employees.clone();
         let departments = snap.departments.clone();
         let org_name = snap.org_name.clone();
+        let channel_grants: Vec<(String, u64, Option<u64>)> = snap
+            .channel_grants
+            .iter()
+            .map(|g| (g.employee_id.clone(), g.granted_ms, g.revoked_ms))
+            .collect();
         let v = version as i64;
         self.store
             .run(move |c| {
@@ -323,6 +328,7 @@ impl AppCore {
                     keep.push(row.auth_serial);
                 }
                 devices_repo::mark_missing_as_revoked(c, &keep, now)?;
+                qtonz_store::repo::channels::replace_grants(c, &channel_grants)?;
                 settings::set(c, "org_name", &org_name, "policy", now)?;
                 Ok(())
             })
@@ -341,6 +347,8 @@ impl AppCore {
         self.load_trust_from_store().await;
         self.drop_untrusted_connections().await;
         self.peers.kick();
+        // Department channels take their members from what was just stored.
+        self.channels_follow_directory().await;
         Ok(())
     }
 

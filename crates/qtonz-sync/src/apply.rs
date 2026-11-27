@@ -13,10 +13,14 @@ use crate::error::SyncError;
 use crate::group::{self, PermissionHistory, ROLE_ADMIN};
 use qtonz_proto::cbor;
 use qtonz_proto::events::{
-    Event, EventKind, MessageCreated, MessageDeleted, MessageEdited, Reaction, ReadMarker,
+    AttachmentMeta, Event, EventKind, MessageCreated, MessageDeleted, MessageEdited, Reaction,
+    ReadMarker,
 };
 use qtonz_proto::ConversationId;
-use qtonz_store::repo::{attachments, conversations, events as ev, groups, messages};
+use qtonz_store::repo::{
+    attachments, broadcasts, channels, conversations, deletions, events as ev, groups, messages,
+    notifications,
+};
 use rusqlite::Connection;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,12 +41,26 @@ pub struct ApplyStats {
     pub group_changed: bool,
     /// The conversation view was rebuilt from the log.
     pub rebuilt: bool,
+    /// Notifications created for this employee (somebody reacted to their message).
+    pub new_notifications: usize,
 }
+
+/// A reaction older than this, arriving now (a device that was away for a long time,
+/// a restore from an old backup), is recorded as already read: it is history, not news.
+pub const REACTION_NEWS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// What the content rules need to know about the conversation.
 struct Ctx {
     group: bool,
+    /// A broadcast: fixed members, and no message other than the one that made it.
+    broadcast: bool,
+    /// A department channel: its members are whoever the directory puts in the
+    /// department. `channel_ready` is false until its creating event is applied.
+    channel: bool,
+    channel_ready: bool,
     permissions: PermissionHistory,
+    /// The employee of this device, if enrolled.
+    me: Option<String>,
 }
 
 fn message_count(conn: &Connection, conv: &ConversationId) -> Result<i64, SyncError> {
@@ -62,7 +80,41 @@ pub fn apply_pending(
     now_ms: i64,
 ) -> Result<ApplyStats, SyncError> {
     let mut stats = ApplyStats::default();
-    let is_group = groups::kind(conn, conv)?.as_deref() == Some("group");
+    let notifications_mark = notifications::last_id(conn)?;
+    let kind = groups::kind(conn, conv)?;
+    let is_group = kind.as_deref() == Some("group");
+    let is_broadcast = kind.as_deref().is_some_and(broadcasts::is_kind);
+    if is_broadcast {
+        match crate::broadcast::apply_creation(conn, conv, now_ms)? {
+            crate::broadcast::Creation::Applied => {
+                stats.applied += 1;
+                stats.new_messages += 1;
+                // A recipient that stores it knows of one delivery for certain: its own.
+                if let Some(me) = me {
+                    broadcasts::mark_delivered(conn, conv, me, now_ms)?;
+                }
+            }
+            crate::broadcast::Creation::Rejected(why) => {
+                tracing::warn!(conversation = %conv, "broadcast rejected: {why}");
+                stats.rejected += 1;
+            }
+            crate::broadcast::Creation::Unchanged => {}
+        }
+    }
+    let is_channel = kind.as_deref() == Some(channels::KIND);
+    if is_channel {
+        match crate::channel::apply_creation(conn, conv, now_ms)? {
+            crate::channel::Creation::Applied => {
+                stats.applied += 1;
+                stats.group_changed = true;
+            }
+            crate::channel::Creation::Rejected(why) => {
+                tracing::warn!(conversation = %conv, "channel rejected: {why}");
+                stats.rejected += 1;
+            }
+            crate::channel::Creation::Unchanged => {}
+        }
+    }
     let mut local = None;
     let mut before = 0;
     if is_group {
@@ -77,6 +129,10 @@ pub fn apply_pending(
     }
     let ctx = Ctx {
         group: is_group,
+        broadcast: is_broadcast,
+        channel: is_channel,
+        channel_ready: is_channel && channels::exists(conn, conv)?,
+        me: me.map(str::to_string),
         permissions: if is_group {
             PermissionHistory::parse(&groups::permissions_json(conn, conv)?)
         } else {
@@ -118,6 +174,10 @@ pub fn apply_pending(
         // A rebuild re-creates old messages; only the difference is new.
         stats.new_messages = (message_count(conn, conv)? - before).max(0) as usize;
     }
+    // Counted, not tallied in the loop: a rebuild applies old reactions again, and
+    // those find their notification already there. A reaction given and taken back
+    // within what was applied just now leaves nothing to tell.
+    stats.new_notifications = notifications::settle_since(conn, notifications_mark)?;
     if stats.applied > 0 || stats.rebuilt {
         messages::refresh_last_message(conn, conv)?;
         if let Some(me) = me {
@@ -134,9 +194,9 @@ pub const MAX_ATTACHMENTS: usize = 10;
 pub const MAX_THUMB_BYTES: usize = 32 * 1024;
 pub const MAX_ATTACHMENT_NAME_CHARS: usize = 255;
 
-fn attachments_ok(body: &MessageCreated) -> bool {
-    body.attachments.len() <= MAX_ATTACHMENTS
-        && body.attachments.iter().all(|a| {
+pub(crate) fn attachments_ok(list: &[AttachmentMeta]) -> bool {
+    list.len() <= MAX_ATTACHMENTS
+        && list.iter().all(|a| {
             let name = a.name.trim();
             !name.is_empty()
                 && name.chars().count() <= MAX_ATTACHMENT_NAME_CHARS
@@ -168,15 +228,32 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
         None
     };
     let is_admin = role.as_deref() == Some(ROLE_ADMIN);
+    // A broadcast has a fixed member list: the sender and the recipients.
+    if ctx.broadcast && !conversations::is_member(conn, &e.conversation_id, author)? {
+        return Ok(Step::Rejected(
+            "author is neither the sender nor a recipient of this broadcast",
+        ));
+    }
+    if ctx.channel && e.kind != EventKind::ChannelCreated {
+        // Not rejected but left waiting: the channel itself, or the directory that
+        // puts the author in the department, may not have arrived here yet.
+        if !ctx.channel_ready || !conversations::is_member(conn, &e.conversation_id, author)? {
+            return Ok(Step::Pending);
+        }
+    }
     match e.kind {
         EventKind::MessageCreated => {
             let Ok(body) = cbor::decode::<MessageCreated>(&e.body) else {
                 return Ok(Step::Rejected("undecodable body"));
             };
+            if ctx.broadcast {
+                // A reply goes to the sender as a direct message, never in here.
+                return Ok(Step::Rejected("a broadcast holds only its own message"));
+            }
             if ctx.group && !is_admin && !ctx.permissions.at(e.lamport).allow_member_post {
                 return Ok(Step::Rejected("only administrators may post in this group"));
             }
-            if !attachments_ok(&body) {
+            if !attachments_ok(&body.attachments) {
                 return Ok(Step::Rejected("invalid attachment"));
             }
             messages::insert(
@@ -268,6 +345,20 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
                 ));
             }
             messages::apply_delete(conn, &body.message_id, author, e.created_ms)?;
+            // Which deletion it was, and under which rule it was allowed.
+            deletions::record(
+                conn,
+                &body.message_id,
+                &e.conversation_id,
+                &e.id,
+                author,
+                if m.sender_employee == author {
+                    deletions::KIND_AUTHOR
+                } else {
+                    deletions::KIND_GROUP_ADMIN
+                },
+                e.created_ms,
+            )?;
             Ok(Step::Applied)
         }
         EventKind::ReactionAdded | EventKind::ReactionRemoved => {
@@ -283,7 +374,7 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
             if body.emoji.is_empty() || body.emoji.chars().count() > 16 {
                 return Ok(Step::Rejected("invalid emoji"));
             }
-            messages::apply_reaction(
+            let changed = messages::apply_reaction(
                 conn,
                 &body.message_id,
                 author,
@@ -292,6 +383,25 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
                 e.lamport,
                 e.created_ms,
             )?;
+            // Somebody else reacted to a message this employee wrote: that is worth
+            // telling them, once. Not for a reaction that lost against a later
+            // removal, not for one's own, not on a deleted message.
+            if changed
+                && e.kind == EventKind::ReactionAdded
+                && !m.deleted
+                && ctx.me.as_deref() == Some(m.sender_employee.as_str())
+                && author != m.sender_employee
+            {
+                notifications::record_reaction(
+                    conn,
+                    &e.conversation_id,
+                    &body.message_id,
+                    author,
+                    &body.emoji,
+                    e.created_ms as i64,
+                    now_ms - (e.created_ms as i64) > REACTION_NEWS_MS,
+                )?;
+            }
             Ok(Step::Applied)
         }
         EventKind::ReadMarker => {
@@ -305,11 +415,19 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
                 body.up_to_lamport,
                 now_ms,
             )?;
+            if ctx.broadcast && body.up_to_lamport >= 1 {
+                broadcasts::mark_read(conn, &e.conversation_id, author, e.created_ms as i64)?;
+            }
             Ok(Step::Applied)
         }
         EventKind::Starred | EventKind::Unstarred | EventKind::ConversationMeta => {
             Ok(Step::Rejected("local-only event kind"))
         }
+        // The creating event of a broadcast is applied before this loop; any other
+        // one is a second creation or sits in a conversation that is not a broadcast.
+        EventKind::BroadcastCreated => Ok(Step::Rejected("misplaced broadcast event")),
+        // Likewise for a channel.
+        EventKind::ChannelCreated => Ok(Step::Rejected("misplaced channel event")),
         // Group control events are handled by the replay; in a direct conversation
         // they have no meaning.
         EventKind::GroupCreated
@@ -317,7 +435,9 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
         | EventKind::MemberAdded
         | EventKind::MemberRemoved
         | EventKind::AdminGranted
-        | EventKind::AdminRevoked => Ok(Step::Rejected("group event in a direct conversation")),
+        | EventKind::AdminRevoked => Ok(Step::Rejected(
+            "group event in a conversation that is not a group",
+        )),
     }
 }
 

@@ -376,17 +376,21 @@ mod tests {
             Verdict::Seen(_)
         ));
 
-        let mut a = announce_from(&them, OrgId::ZERO);
-        a.proto_version = 2;
-        a.sig = them.sign(&a.signing_bytes().unwrap()).to_vec();
-        let bytes = QdpPacket::Announce(a).encode().unwrap();
-        assert!(matches!(
-            classify(&bytes, Ipv4Addr::LOCALHOST, &ctx(&me, OrgId::ZERO)),
-            Verdict::Drop {
-                reason: DropReason::IncompatibleVersion,
-                ..
-            }
-        ));
+        // An older build (for example version 1, before broadcasts) and a newer one
+        // are both ignored: devices with different versions do not connect.
+        for other in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            let mut a = announce_from(&them, OrgId::ZERO);
+            a.proto_version = other;
+            a.sig = them.sign(&a.signing_bytes().unwrap()).to_vec();
+            let bytes = QdpPacket::Announce(a).encode().unwrap();
+            assert!(matches!(
+                classify(&bytes, Ipv4Addr::LOCALHOST, &ctx(&me, OrgId::ZERO)),
+                Verdict::Drop {
+                    reason: DropReason::IncompatibleVersion,
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

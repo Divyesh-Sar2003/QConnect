@@ -85,7 +85,10 @@ export interface UiConfig {
   start_minimized: boolean;
   launch_at_login: boolean;
   notifications_enabled: boolean;
+  /** A short sound when a reaction notification arrives. */
   notification_sound: boolean;
+  /** Bell count and desktop notification when someone reacts to my message. */
+  reaction_notifications: boolean;
 }
 
 export interface LoggingConfig {
@@ -374,6 +377,7 @@ export interface DirectoryView {
   org_name: string;
   employees: EmployeeRecord[];
   departments: DepartmentRecord[];
+  channel_grants: ChannelGrant[];
   devices: DeviceView[];
   versions: DocumentVersions;
 }
@@ -505,6 +509,37 @@ export interface FirewallGuidance {
   notes: string[];
 }
 
+/** One device of an employee, as this device knows it. */
+export interface EmployeeDevice {
+  device_id: string;
+  fingerprint: string;
+  device_name: string;
+  platform: string | null;
+  this_device: boolean;
+  /** An authenticated connection to it exists right now. */
+  connected: boolean;
+  presence: PresenceShown;
+  /** When this device last had a live connection to it; null if never. */
+  last_seen_ms: number | null;
+  connected_since_ms: number | null;
+}
+
+/** One row of Active Employees: every active employee has one, reachable or not. */
+export interface EmployeeStatus {
+  employee_id: string;
+  display_name: string;
+  department_id: string;
+  department_name: string;
+  designation: string;
+  email: string;
+  is_admin: boolean;
+  is_self: boolean;
+  /** Anything other than "offline" means a live connection exists at this moment. */
+  presence: PresenceShown;
+  last_seen_ms: number | null;
+  devices: EmployeeDevice[];
+}
+
 export type CoreEvent =
   | { type: "interfaces_changed"; data: IfaceChange }
   | { type: "network_status"; data: NetworkStatus }
@@ -520,7 +555,36 @@ export type CoreEvent =
   | { type: "messages_changed"; data: { conversation_id: string; new_messages: number } }
   | { type: "typing"; data: { conversation_id: string; employee_id: string; typing: boolean } }
   | { type: "presence_changed"; data: OwnPresence }
-  | { type: "transfers_changed"; data: TransferView[] };
+  | { type: "transfers_changed"; data: TransferView[] }
+  /** `new`: created by this change; `sound`: whether a sound is due for it. */
+  | { type: "notifications_changed"; data: { unread: number; new: number; sound: boolean } };
+
+/* ---- Enhancement E6: reaction notifications ---- */
+
+/** Somebody reacted to a message this employee wrote. Kept on this device only. */
+export interface NotificationView {
+  id: number;
+  ts_ms: number;
+  kind: "reaction" | (string & {});
+  conversation_id: string | null;
+  message_id: string | null;
+  /** Employee who reacted. */
+  actor: string | null;
+  actor_name: string;
+  emoji: string | null;
+  is_read: boolean;
+  /** `null` if the conversation is no longer on this device. */
+  conversation_kind: ConversationKind | null;
+  conversation_title: string | null;
+  source: MessageSource;
+  /** Group or channel name, the other person, or "Broadcast". */
+  place: string;
+  message_text: string | null;
+  message_deleted: boolean;
+  message_has_files: boolean;
+  /** The beginning of the message as it reads now; `null` if deleted or gone. */
+  excerpt: string | null;
+}
 
 /* ---- Phase 7: presence, search ---- */
 
@@ -535,17 +599,179 @@ export interface OwnPresence {
   idle: boolean;
 }
 
+/* ---- Enhancement E3: broadcasts ---- */
+
+/** A broadcast as stored on this device, with what the directory says about it. */
+export interface BroadcastView {
+  /** Also the id of its one message. */
+  conversation_id: string;
+  kind: ConversationKind;
+  audience: "everyone" | "departments" | "selected";
+  departments: string[];
+  department_names: string[];
+  source: MessageSource;
+  sender_employee: string;
+  sender_name: string;
+  /** Sent by this employee. */
+  mine: boolean;
+  created_ms: number;
+  /** `null` once the sender deleted it. */
+  text: string | null;
+  edited_ms: number | null;
+  deleted_ms: number | null;
+  send_state: SendState;
+  recipient_count: number;
+  /** Recipients this device knows to have it. */
+  delivered_count: number;
+  /** Recipients whose read marker has arrived here. */
+  read_count: number;
+  /** 1 while this employee has not read it; always 0 for the sender. */
+  unread_count: number;
+  reactions: ReactionRow[];
+  /** Files sent with it, with their state on this computer. Empty once deleted. */
+  attachments: AttachmentRow[];
+  /** As on a message: only for a broadcast this computer deleted for everyone. */
+  deletion_targets: number;
+  deletion_confirmed: number;
+}
+
+/* ---- Enhancement E9: startup screen ---- */
+
+export type StartupStepName =
+  | "config"
+  | "database"
+  | "networking"
+  | "interfaces"
+  | "trusted_peers"
+  | "discovery"
+  | "connections"
+  | "sync"
+  | "dashboard";
+
+/** One step of the start, in the order carried out, with the latest known about it. */
+export interface StartupStepView {
+  step: StartupStepName;
+  label: string;
+  /** `null`: not begun yet. `warning`: finished, with something worth knowing. */
+  state: "running" | "done" | "warning" | "skipped" | "failed" | null;
+  /** What actually happened, in a few words. */
+  detail: string;
+}
+
+export interface StartupSnapshot {
+  steps: StartupStepView[];
+  /** The core is running: the main screen can be shown. */
+  ready: boolean;
+  /** Set when the application could not start. */
+  error: string | null;
+}
+
+/* ---- Enhancement E8: deletion ---- */
+
+export interface DeletionTargetView {
+  device_id: string;
+  employee_id: string;
+  display_name: string;
+  device_name: string;
+  connected: boolean;
+  /** `null`: this computer has not been told, which is all it knows about one that is off. */
+  confirmed_ms: number | null;
+}
+
+/** How far a deletion for everyone has got, as known to this computer. */
+export interface DeletionStatus {
+  message_id: string;
+  conversation_id: string;
+  deleted_by: string;
+  deleted_by_name: string;
+  kind: "author" | "group_admin";
+  deleted_ms: number;
+  /** Issued on this computer, so `targets` lists the other devices. */
+  issued_here: boolean;
+  confirmed: number;
+  targets: DeletionTargetView[];
+}
+
+/** What to broadcast and to whom. */
+export interface SendBroadcastRequest {
+  audience: "everyone" | "departments" | "selected";
+  /** Department ids (audience `departments`). */
+  departments: string[];
+  /** Employee ids (audience `selected`). */
+  recipients: string[];
+  /** May be empty when files are sent. */
+  text: string;
+  /** Paths on this computer; at most ten, no programs or scripts. */
+  files: string[];
+}
+
+export interface BroadcastRecipientView {
+  employee_id: string;
+  display_name: string;
+  department: string | null;
+  /** A device of theirs is connected to this device right now. */
+  connected: boolean;
+  /** `null`: not known to this device (they may still have it through someone else). */
+  delivered_ms: number | null;
+  read_ms: number | null;
+}
+
+export interface BroadcastStatus {
+  broadcast: BroadcastView;
+  recipients: BroadcastRecipientView[];
+}
+
 export interface SearchHit {
   message: MessageRow;
   /** Matched words are wrapped in U+0001 … U+0002. */
   snippet: string;
+  /** Kind of the conversation the message is in. */
+  conversation_kind: ConversationKind;
+  /** A group's name; `null` for a direct conversation. */
+  conversation_title: string | null;
 }
 
 /* ---- Phase 6: conversations, messages, backups ---- */
 
+/**
+ * Stored conversation kind. `dm` and `group` exist today; the broadcast kinds arrive
+ * with the broadcast modules. A newer build may write a kind this one does not know.
+ */
+export type ConversationKind =
+  | "dm"
+  | "group"
+  | "channel"
+  | "broadcast_all"
+  | "broadcast_dept"
+  | "broadcast_custom"
+  | (string & {});
+/** Where a message comes from, as the badges show it. Only a `dm` is `direct`. */
+export type MessageSource = "direct" | "group" | "channel" | "department" | "everyone" | "selected" | "unknown";
+
+/** A department channel to create (needs the channel permission). */
+export interface CreateChannelRequest {
+  department_id: string;
+  name: string;
+  description: string;
+}
+
+/**
+ * Permission to create department channels, from the signed directory. A grant
+ * without `revoked_ms` is in force; revoked ones are kept so that channels created
+ * while they were in force stay valid.
+ */
+export interface ChannelGrant {
+  employee_id: string;
+  granted_ms: number;
+  revoked_ms: number | null;
+}
+
 export interface ConversationView {
   conversation_id: string;
-  kind: "dm" | "group";
+  kind: ConversationKind;
+  source: MessageSource;
+  /** For a department channel: the name of its department. */
+  department_name: string | null;
   title: string | null;
   members: string[];
   last_message_ms: number | null;
@@ -652,6 +878,12 @@ export interface MessageRow {
   reply_text: string | null;
   /** Employee ids mentioned in the text. */
   mentions: string[];
+  /**
+   * For a message this computer deleted for everyone: the other devices the deletion
+   * was sent to, and how many have confirmed it. Both 0 for any other message.
+   */
+  deletion_targets: number;
+  deletion_confirmed: number;
   /** Files sent with the message (empty once it is deleted). */
   attachments: AttachmentRow[];
 }

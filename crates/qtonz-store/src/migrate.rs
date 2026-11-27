@@ -13,6 +13,26 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0002_reaction_tombstones",
         include_str!("../migrations/0002_reaction_tombstones.sql"),
     ),
+    (
+        "0003_device_presence",
+        include_str!("../migrations/0003_device_presence.sql"),
+    ),
+    (
+        "0004_broadcasts",
+        include_str!("../migrations/0004_broadcasts.sql"),
+    ),
+    (
+        "0005_channels",
+        include_str!("../migrations/0005_channels.sql"),
+    ),
+    (
+        "0006_reaction_notifications",
+        include_str!("../migrations/0006_reaction_notifications.sql"),
+    ),
+    (
+        "0007_deletions",
+        include_str!("../migrations/0007_deletions.sql"),
+    ),
 ];
 
 pub const LATEST_VERSION: u32 = MIGRATIONS.len() as u32;

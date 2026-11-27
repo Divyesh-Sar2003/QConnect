@@ -1,7 +1,14 @@
 //! Protocol-wide constants. Changing any of these is a protocol change.
 
-/// QCP protocol version carried in `HELLO`.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// QCP protocol version carried in `HELLO` and in discovery announcements. Devices
+/// with different versions do not connect to each other.
+///
+/// * 1: Phases 1-12.
+/// * 2: event kind 30 (`BroadcastCreated`). A version 1 build cannot decode a batch
+///   that contains it, so the two must not exchange events.
+/// * 3: event kind 31 (`ChannelCreated`), for the same reason. No version 2 build was
+///   ever installed outside development.
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Default UDP port for discovery (configurable).
 pub const DEFAULT_DISCOVERY_PORT: u16 = 37020;

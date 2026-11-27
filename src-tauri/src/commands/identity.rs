@@ -175,6 +175,20 @@ pub async fn admin_publish_policy(
     state.0.admin_publish_policy(bundle).await.map_err(err)
 }
 
+/// Grant or withdraw the permission to create department channels.
+#[tauri::command]
+pub async fn admin_set_channel_creator(
+    state: State<'_, CoreState>,
+    employee_id: String,
+    allowed: bool,
+) -> Result<(), String> {
+    state
+        .0
+        .admin_set_channel_creator(&employee_id, allowed)
+        .await
+        .map_err(err)
+}
+
 /// Remove a department that no employee belongs to.
 #[tauri::command]
 pub async fn admin_remove_department(
@@ -212,6 +226,14 @@ pub async fn diagnostics_export(state: State<'_, CoreState>) -> Result<String, S
 #[tauri::command]
 pub async fn policy_current(state: State<'_, CoreState>) -> Result<PolicyBundle, String> {
     Ok(state.0.current_policy().await)
+}
+
+/// Every active employee with live presence, last seen and devices.
+#[tauri::command]
+pub async fn employees_active(
+    state: State<'_, CoreState>,
+) -> Result<Vec<qtonz_core::api::identity::EmployeeStatus>, String> {
+    Ok(state.0.employees_active().await)
 }
 
 #[tauri::command]

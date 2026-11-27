@@ -35,6 +35,23 @@ const THUMB_MAX_BYTES: usize = 32 * 1024;
 const THUMB_MAX_PIXELS: u64 = 50_000_000;
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
 
+/// A file copied into the attachment store, ready to be named by a message.
+pub(crate) struct ImportedFile {
+    pub meta: AttachmentMeta,
+    /// Where this device keeps it.
+    pub stored: String,
+    /// Type determined from the content, if recognized.
+    pub sniffed: Option<String>,
+}
+
+impl ImportedFile {
+    /// Opening it would run a program: by its name, or by what its content is.
+    pub fn is_program(&self) -> bool {
+        is_executable_name(&self.meta.name)
+            || self.sniffed.as_deref().is_some_and(is_executable_content)
+    }
+}
+
 /// One download in progress.
 #[derive(Clone)]
 pub(crate) struct Transfer {
@@ -131,31 +148,19 @@ fn make_thumb(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
 impl AppCore {
     /* ------------------------------------------------------------- sending */
 
-    /// Send a file in a conversation, with an optional caption. The file is copied
-    /// into this device's attachment store; the original is not touched.
-    /// Returns the new message id.
-    pub async fn send_file(
-        &self,
-        conversation_id: &str,
-        path: &str,
-        caption: &str,
-    ) -> anyhow::Result<String> {
-        let conv = Self::parse_conv(conversation_id)?;
+    /// Copy a file into this device's attachment store and describe it for a
+    /// message: hash, size, type and, for images, a small preview. The original is
+    /// not touched. There is no size limit.
+    pub(crate) async fn import_attachment(&self, path: &str) -> anyhow::Result<ImportedFile> {
         let src = PathBuf::from(path);
         let meta = std::fs::metadata(&src).map_err(|e| anyhow!("cannot read {path}: {e}"))?;
         if !meta.is_file() {
             bail!("{path} is not a file");
         }
-        // There is no size limit: a file of any size is hashed, stored and offered.
-        let caption = caption.trim().to_string();
-        if caption.chars().count() > crate::messaging::MAX_MESSAGE_CHARS {
-            bail!("the caption is too long");
-        }
         let name = src
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .ok_or_else(|| anyhow!("{path} has no file name"))?;
-
         // Hash, copy, sniff and (for images) make the preview off the async threads.
         let blobs = self.blobs.clone();
         let import_name = name.clone();
@@ -177,11 +182,8 @@ impl AppCore {
             Some((t, w, h)) => (t, Some(w), Some(h)),
             None => (vec![], None, None),
         };
-        let body = MessageCreated {
-            text: caption,
-            mentions: vec![],
-            reply_to: None,
-            attachments: vec![AttachmentMeta {
+        Ok(ImportedFile {
+            meta: AttachmentMeta {
                 id,
                 name,
                 size,
@@ -189,17 +191,56 @@ impl AppCore {
                 width,
                 height,
                 thumb,
-            }],
+            },
+            stored: stored.display().to_string(),
+            sniffed,
+        })
+    }
+
+    /// Record that this device holds the files it has just sent.
+    pub(crate) async fn mark_sent_files_local(
+        &self,
+        files: Vec<ImportedFile>,
+    ) -> anyhow::Result<()> {
+        let now = qtonz_store::now_ms();
+        self.store
+            .run(move |c| {
+                for f in &files {
+                    attachments::set_local(c, &f.meta.id, &f.stored, f.sniffed.as_deref(), now)?;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Send a file in a conversation, with an optional caption. The file is copied
+    /// into this device's attachment store; the original is not touched.
+    /// Returns the new message id.
+    pub async fn send_file(
+        &self,
+        conversation_id: &str,
+        path: &str,
+        caption: &str,
+    ) -> anyhow::Result<String> {
+        let conv = Self::parse_conv(conversation_id)?;
+        let caption = caption.trim().to_string();
+        if caption.chars().count() > crate::messaging::MAX_MESSAGE_CHARS {
+            bail!("the caption is too long");
+        }
+        let file = self.import_attachment(path).await?;
+        let (id, size) = (file.meta.id, file.meta.size);
+        let body = MessageCreated {
+            text: caption,
+            mentions: vec![],
+            reply_to: None,
+            attachments: vec![file.meta.clone()],
         };
         let message = self
             .author(conv, EventKind::MessageCreated, cbor::encode(&body)?)
             .await?;
         // The sender has the file from the start.
-        let now = qtonz_store::now_ms();
-        let stored = stored.display().to_string();
-        self.store
-            .run(move |c| attachments::set_local(c, &id, &stored, sniffed.as_deref(), now))
-            .await?;
+        self.mark_sent_files_local(vec![file]).await?;
         self.bus.emit(CoreEvent::MessagesChanged {
             conversation_id: conv.to_string(),
             new_messages: 0,

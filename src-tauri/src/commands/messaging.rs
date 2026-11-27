@@ -1,7 +1,9 @@
 use crate::state::CoreState;
 use qtonz_core::api::messaging::{
-    AttachmentRow, BackupInfo, ConversationView, CreateGroupRequest, GroupInfo, GroupNotice,
-    GroupPermissionsView, MessageRow, OwnPresence, SearchHit, SyncStatus, TransferView,
+    AttachmentRow, BackupInfo, BroadcastStatus, BroadcastView, ConversationView,
+    CreateChannelRequest, CreateGroupRequest, DeletionStatus, GroupInfo, GroupNotice,
+    GroupPermissionsView, MessageRow, NotificationView, OwnPresence, SearchHit,
+    SendBroadcastRequest, SyncStatus, TransferView,
 };
 use tauri::State;
 
@@ -382,4 +384,92 @@ pub async fn backup_now(state: State<'_, CoreState>) -> Result<BackupInfo, Strin
 #[tauri::command]
 pub async fn backup_restore(state: State<'_, CoreState>, path: String) -> Result<(), String> {
     state.0.backup_restore(&path).await.map_err(err)
+}
+
+/// Broadcasts sent and received by this employee, newest first.
+#[tauri::command]
+pub async fn broadcasts_list(state: State<'_, CoreState>) -> Result<Vec<BroadcastView>, String> {
+    Ok(state.0.broadcasts().await)
+}
+
+/// Send a broadcast to everyone, to departments or to chosen people; returns its id.
+#[tauri::command]
+pub async fn broadcasts_send(
+    state: State<'_, CoreState>,
+    req: SendBroadcastRequest,
+) -> Result<String, String> {
+    state.0.broadcast_send(req).await.map_err(err)
+}
+
+/// One broadcast with its recipients and what this device knows about each.
+#[tauri::command]
+pub async fn broadcasts_status(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+) -> Result<BroadcastStatus, String> {
+    state
+        .0
+        .broadcast_status(&conversation_id)
+        .await
+        .map_err(err)
+}
+
+/// Create a department channel; returns its id. Needs the channel permission.
+#[tauri::command]
+pub async fn channels_create(
+    state: State<'_, CoreState>,
+    req: CreateChannelRequest,
+) -> Result<String, String> {
+    state.0.channel_create(req).await.map_err(err)
+}
+
+/// May this employee create department channels?
+#[tauri::command]
+pub async fn channels_can_create(state: State<'_, CoreState>) -> Result<bool, String> {
+    Ok(state.0.channel_can_create().await)
+}
+
+/// Notifications on this device (who reacted to your messages), newest first.
+#[tauri::command]
+pub async fn notifications_list(
+    state: State<'_, CoreState>,
+) -> Result<Vec<NotificationView>, String> {
+    Ok(state.0.notifications().await)
+}
+
+/// Unread notifications, as the bell shows them.
+#[tauri::command]
+pub async fn notifications_unread(state: State<'_, CoreState>) -> Result<u32, String> {
+    Ok(state.0.notifications_unread().await)
+}
+
+/// Mark one notification as read, or all of them when no id is given.
+#[tauri::command]
+pub async fn notifications_mark_read(
+    state: State<'_, CoreState>,
+    id: Option<i64>,
+) -> Result<(), String> {
+    state.0.notifications_mark_read(id).await.map_err(err)
+}
+
+/// Delete a message for me: hide it on this device only. Nothing is sent.
+#[tauri::command]
+pub async fn messages_delete_for_me(
+    state: State<'_, CoreState>,
+    message_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .delete_message_for_me(&message_id)
+        .await
+        .map_err(err)
+}
+
+/// How far a deletion for everyone has got, as known to this device.
+#[tauri::command]
+pub async fn messages_deletion_status(
+    state: State<'_, CoreState>,
+    message_id: String,
+) -> Result<Option<DeletionStatus>, String> {
+    state.0.deletion_status(&message_id).await.map_err(err)
 }

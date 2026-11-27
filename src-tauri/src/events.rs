@@ -33,6 +33,22 @@ pub fn bridge(app: AppHandle, core: Arc<AppCore>) {
                             notify(&app, &core, conversation_id).await;
                         }
                     }
+                    if let CoreEvent::NotificationsChanged { new, .. } = &ev {
+                        if *new > 0 && !window_in_front(&app) {
+                            // `None` covers: switched off, Do Not Disturb, muted.
+                            if let Some(n) = core.reaction_toast().await {
+                                if let Err(e) = app
+                                    .notification()
+                                    .builder()
+                                    .title(&n.title)
+                                    .body(&n.body)
+                                    .show()
+                                {
+                                    debug!("notification not shown: {e}");
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     warn!("UI event bridge lagged by {n} events");

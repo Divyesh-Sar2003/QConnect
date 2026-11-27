@@ -6,6 +6,7 @@ import type { ConversationView, GroupNotice, MessageRow } from "../../lib/types"
 import { PRESENCE_LABEL, employeePresence, useChatStore } from "../../stores/chat";
 import { useIdentityStore } from "../../stores/identity";
 import { Button } from "../ui";
+import { SourceBadge } from "./SourceBadge";
 import { Avatar } from "./Avatar";
 import { Composer } from "./Composer";
 import { GroupPanel } from "./GroupPanel";
@@ -50,6 +51,9 @@ function noticeText(n: GroupNotice, nameOf: (id: string) => string): string {
 export function ChatPane({ conversation }: { conversation: ConversationView }) {
   const id = conversation.conversation_id;
   const isGroup = conversation.kind === "group";
+  // A department channel: several people like a group, but no member management.
+  const isChannel = conversation.kind === "channel";
+  const isMulti = isGroup || isChannel;
   const me = useIdentityStore((s) => s.status?.employee_id ?? "");
   const peers = useIdentityStore((s) => s.peers);
   const employees = useIdentityStore((s) => s.directory?.employees);
@@ -221,7 +225,13 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
   const othersReachable = conversation.members.some(
     (m) => m !== me && peers.some((p) => p.info.employee_id === m),
   );
-  const subtitle = isGroup
+  const subtitle = isChannel
+    ? !member
+      ? "You are no longer in this department"
+      : `${conversation.department_name ?? "Department"} · ${plural(conversation.members.length, "member")} from the directory${
+          othersReachable ? "" : " · nobody else is reachable right now"
+        }`
+    : isGroup
     ? !member
       ? "You are no longer a member"
       : `${plural(group?.members.length ?? conversation.members.length, "member")}${
@@ -233,14 +243,23 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
 
   // Why the composer is closed, if it is.
   const closed = !member
-    ? "You are no longer a member of this group. Its earlier messages stay readable."
+    ? isChannel
+      ? "You are no longer in this channel's department. The messages you already have stay readable."
+      : "You are no longer a member of this group. Its earlier messages stay readable."
     : isGroup && group && !group.permissions.allow_member_post && !iAmAdmin
       ? "Only administrators can post in this group."
       : null;
 
   const mentionable = useMemo(
-    () => (isGroup ? (group?.members ?? []).filter((m) => m.employee_id !== me) : []),
-    [isGroup, group, me],
+    () =>
+      isChannel
+        ? conversation.members
+            .filter((m) => m !== me)
+            .map((m) => ({ employee_id: m, display_name: realNameOf(m), role: "member" as const }))
+        : isGroup
+          ? (group?.members ?? []).filter((m) => m.employee_id !== me)
+          : [],
+    [isChannel, isGroup, group, me, conversation.members, realNameOf],
   );
 
   let prev: MessageRow | undefined;
@@ -259,10 +278,13 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
             <Avatar
               id={conversation.peer_employee ?? id}
               name={conversation.display_title}
-              presence={isGroup ? undefined : presence}
+              presence={isMulti ? undefined : presence}
             />
             <span className="flex-1 min-w-0">
-              <span className="block text-[15px] font-semibold truncate">{conversation.display_title}</span>
+              <span className="flex items-center gap-2">
+                <span className="min-w-0 text-[15px] font-semibold truncate">{conversation.display_title}</span>
+                <SourceBadge source={conversation.source} />
+              </span>
               <span className="block text-[12px] text-muted truncate">
                 {conversation.peer_employee && <span className="text-faint">{conversation.peer_employee} · </span>}
                 {subtitle}
@@ -286,7 +308,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
             title={
               conversation.is_muted
                 ? "Unmute notifications"
-                : isGroup
+                : isMulti
                   ? "Mute notifications (this device; mentions still notify)"
                   : "Mute notifications (this device)"
             }
@@ -350,7 +372,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
                   readByOthers={conversation.read_by_others}
                   nameOf={nameOf}
                   realNameOf={realNameOf}
-                  senderName={isGroup && !mine && !compact ? realNameOf(m.sender_employee) : undefined}
+                  senderName={isMulti && !mine && !compact ? realNameOf(m.sender_employee) : undefined}
                   canModerate={isGroup && iAmAdmin && member}
                   actions={actions}
                 />
@@ -411,28 +433,63 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
         {confirmDelete && (
           <div className="absolute inset-0 z-40 grid place-items-center bg-black/30" onClick={() => setConfirmDelete(null)}>
             <div
-              className="w-[380px] rounded-2xl bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] p-5"
+              className="w-[440px] rounded-2xl bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] p-5"
               onClick={(e) => e.stopPropagation()}
             >
-              <h3 className="text-[15px] font-semibold">Delete this message for everyone?</h3>
-              <p className="mt-1.5 text-[13px] text-muted">
-                Its text is removed on every device as each one receives the deletion. A device that is offline keeps
-                showing it until it reconnects.
+              <h3 className="text-[15px] font-semibold">Delete this message</h3>
+              <p className="mt-3 text-[13px] rounded-lg glass-2 px-3 py-2 truncate">
+                {confirmDelete.text || (confirmDelete.attachments.length ? "📎 File" : "")}
               </p>
-              <p className="mt-3 text-[13px] rounded-lg glass-2 px-3 py-2 truncate">{confirmDelete.text}</p>
-              <div className="mt-4 flex justify-end gap-2">
+              <div className="mt-4 flex flex-col gap-2.5" data-testid="delete-dialog">
+                <div className="rounded-xl border border-[var(--border)] p-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[13.5px] font-medium">Delete for me</span>
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        const m = confirmDelete;
+                        setConfirmDelete(null);
+                        void api.messages.deleteForMe(m.message_id).catch((e) => setError(errorMessage(e)));
+                      }}
+                    >
+                      Delete for me
+                    </Button>
+                  </div>
+                  <p className="mt-1 text-[12.5px] text-muted">
+                    Removes it from this computer's view only. Nothing is sent: everyone else still has it, and it
+                    cannot be brought back here.
+                  </p>
+                </div>
+                {(confirmDelete.sender_employee === me || (isGroup && iAmAdmin && member)) && (
+                  <div className="rounded-xl border border-danger/25 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[13.5px] font-medium">
+                        Delete for everyone
+                        {confirmDelete.sender_employee !== me && " (as group administrator)"}
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={() => {
+                          const m = confirmDelete;
+                          setConfirmDelete(null);
+                          void api.messages.delete(id, m.message_id).catch((e) => setError(errorMessage(e)));
+                        }}
+                      >
+                        Delete for everyone
+                      </Button>
+                    </div>
+                    <p className="mt-1 text-[12.5px] text-muted">
+                      Removes its text and files on each computer as that computer receives the deletion. A computer
+                      that is off keeps it until it is back on the network; afterwards you can see here which have
+                      confirmed. Copies someone saved elsewhere cannot be removed.
+                    </p>
+                  </div>
+                )}
+              </div>
+              <div className="mt-4 flex justify-end">
                 <Button variant="ghost" onClick={() => setConfirmDelete(null)}>
                   Cancel
-                </Button>
-                <Button
-                  variant="danger"
-                  onClick={() => {
-                    const m = confirmDelete;
-                    setConfirmDelete(null);
-                    void api.messages.delete(id, m.message_id).catch((e) => setError(errorMessage(e)));
-                  }}
-                >
-                  Delete
                 </Button>
               </div>
             </div>

@@ -50,6 +50,13 @@ pub enum PeerEvent {
         device_id: DeviceId,
         reason: String,
     },
+    /// A connection was closed because the peer kept exceeding the hard event rate
+    /// limit. Reported on its own, because the peer may reconnect at once: the new
+    /// connection then replaces the closing one and no `Disconnected` is reported.
+    RateLimited {
+        device_id: DeviceId,
+        reason: String,
+    },
     Frame {
         device_id: DeviceId,
         frame: Frame,
@@ -708,6 +715,12 @@ impl PeerManager {
                         });
                     }
                     ConnEvent::Closed { device_id, reason } => {
+                        if reason.starts_with(connection::RATE_LIMIT_REASON) {
+                            let _ = inner.events.send(PeerEvent::RateLimited {
+                                device_id,
+                                reason: reason.clone(),
+                            });
+                        }
                         // Only remove if the registry still points at a closed handle
                         // (a replacement may already be installed).
                         let mut conns = inner.conns.write().await;
@@ -954,7 +967,19 @@ mod tests {
         assert!(wait_connected(&a, idb).await);
         assert!(wait_connected(&b, ida).await);
         a.send(&idb, Frame::empty(FrameType::SyncDone)).await;
-        let why_b = next_disconnect(&mut rx_b, ida).await;
+        // B reports the limit whether or not A has already reconnected by the time
+        // the closed connection is cleaned up (A redials as soon as it reads the BYE).
+        let why_b = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(PeerEvent::RateLimited { device_id, reason }) = rx_b.recv().await {
+                    if device_id == ida {
+                        return reason;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the rate limit was not reported");
         assert!(why_b.starts_with(connection::RATE_LIMIT_REASON), "{why_b}");
         let why_a = next_disconnect(&mut rx_a, idb).await;
         assert!(why_a.contains("ProtocolError"), "{why_a}");

@@ -123,6 +123,31 @@ pub struct PreAuthRecord {
     pub display_name: String,
 }
 
+/// Permission to create department channels, granted by an administrator to one
+/// employee (enhancement E4b).
+///
+/// A grant is never removed from the directory, only marked revoked, and a
+/// deactivated employee keeps theirs. That is what lets every device decide the same
+/// thing about a channel however late it first sees it: a channel is valid if its
+/// creator held a grant at the time the creating event states.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ChannelGrant {
+    pub employee_id: String,
+    #[ts(type = "number")]
+    pub granted_ms: u64,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub revoked_ms: Option<u64>,
+}
+
+impl ChannelGrant {
+    /// In force now (not: was in force at some earlier time).
+    pub fn is_active(&self) -> bool {
+        self.revoked_ms.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectorySnapshot {
     pub org_name: String,
@@ -132,6 +157,10 @@ pub struct DirectorySnapshot {
     pub authorizations: Vec<serde_bytes::ByteBuf>,
     #[serde(default)]
     pub preauth: Vec<PreAuthRecord>,
+    /// Who may create department channels. Absent in directories signed before
+    /// enhancement E4b, which then simply grant nobody.
+    #[serde(default)]
+    pub channel_grants: Vec<ChannelGrant>,
 }
 
 /* ------------------------------------------------------------ revocation */

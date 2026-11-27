@@ -17,9 +17,11 @@
 //! between it and the authenticated peer connections.
 
 pub mod apply;
+pub mod broadcast;
+pub mod channel;
 pub mod engine;
 pub mod error;
 pub mod group;
 
-pub use engine::{Authored, OfferReply, ReceiveOutcome, SyncEngine};
+pub use engine::{Authored, DirectoryOutcome, OfferReply, ReceiveOutcome, SyncEngine};
 pub use error::SyncError;

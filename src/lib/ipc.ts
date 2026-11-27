@@ -85,6 +85,8 @@ export const api = {
     enrollCancel: () => call<void>("enroll_cancel"),
     connectedPeers: () => call<T.ConnectedPeer[]>("peers_connected"),
     directory: () => call<T.DirectoryView>("directory_view"),
+    /** Every active employee with live presence, last seen and devices. */
+    employees: () => call<T.EmployeeStatus[]>("employees_active"),
   },
 
   admin: {
@@ -104,6 +106,9 @@ export const api = {
     upsertDepartment: (rec: T.DepartmentRecord) => call<void>("admin_upsert_department", { rec }),
     /** Only a department nobody belongs to can be removed. */
     removeDepartment: (departmentId: string) => call<void>("admin_remove_department", { departmentId }),
+    /** Grant or withdraw the permission to create department channels. */
+    setChannelCreator: (employeeId: string, allowed: boolean) =>
+      call<void>("admin_set_channel_creator", { employeeId, allowed }),
     policy: () => call<T.PolicyBundle>("policy_current"),
     /** Signs and publishes; resolves to the new version. */
     publishPolicy: (bundle: T.PolicyBundle) => call<number>("admin_publish_policy", { bundle }),
@@ -181,8 +186,13 @@ export const api = {
       call<string>("messages_send", { conversationId, text, replyTo, mentions }),
     edit: (conversationId: string, messageId: string, text: string) =>
       call<void>("messages_edit", { conversationId, messageId, text }),
+    /** Delete for everyone: the author, or in a group one of its administrators. */
     delete: (conversationId: string, messageId: string) =>
       call<void>("messages_delete", { conversationId, messageId }),
+    /** Delete for me: hidden on this computer only; nothing is sent. */
+    deleteForMe: (messageId: string) => call<void>("messages_delete_for_me", { messageId }),
+    /** `null` if the message has not been deleted for everyone. */
+    deletionStatus: (messageId: string) => call<T.DeletionStatus | null>("messages_deletion_status", { messageId }),
     react: (conversationId: string, messageId: string, emoji: string, remove = false) =>
       call<void>("messages_react", { conversationId, messageId, emoji, remove }),
     /** Stars stay on this device. */
@@ -190,6 +200,37 @@ export const api = {
     starred: () => call<T.MessageRow[]>("messages_starred"),
     search: (query: string, conversationId: string | null = null, limit = 50) =>
       call<T.SearchHit[]>("messages_search", { query, conversationId, limit }),
+  },
+
+  startup: {
+    /** Answered before the core runs; every other call needs the core. */
+    status: () => call<T.StartupSnapshot>("startup_status"),
+    quit: () => call<void>("startup_quit"),
+  },
+
+  notifications: {
+    /** Newest first. */
+    list: () => call<T.NotificationView[]>("notifications_list"),
+    unread: () => call<number>("notifications_unread"),
+    /** One notification, or all of them with `null`. */
+    markRead: (id: number | null) => call<void>("notifications_mark_read", { id }),
+  },
+
+  channels: {
+    /** Resolves to the id of the new channel. Refused without the channel permission. */
+    create: (req: T.CreateChannelRequest) => call<string>("channels_create", { req }),
+    canCreate: () => call<boolean>("channels_can_create"),
+  },
+
+  broadcasts: {
+    /** Sent and received, newest first. */
+    list: () => call<T.BroadcastView[]>("broadcasts_list"),
+    /**
+     * To everyone, to departments or to chosen people; resolves to the id of the
+     * broadcast. The recipients are fixed when it is sent.
+     */
+    send: (req: T.SendBroadcastRequest) => call<string>("broadcasts_send", { req }),
+    status: (conversationId: string) => call<T.BroadcastStatus>("broadcasts_status", { conversationId }),
   },
 
   storage: {

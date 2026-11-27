@@ -579,3 +579,35 @@ If replay is ever needed (corruption suspected): `DELETE` from all materialized 
 ## 7. Retention / purge (admin policy, optional)
 
 `policy_bundle.retention = { max_age_days: null | N, max_db_mb: null | N, purge_attachments_first: true }`. Purging deletes `events`/`messages` older than N days in lamport order and records a `purge_marker` in `sync_frontier.missing_ranges` as *intentionally absent* (so peers do not keep offering them). Default: no purge.
+
+---
+
+## 8. Migrations after `0001_initial.sql`
+
+Each is additive: no existing table or row is rewritten.
+
+| Migration | Adds |
+|---|---|
+| `0002_reaction_tombstones.sql` | removed reactions are kept as tombstones so that a late "add" cannot bring one back |
+| `0003_device_presence.sql` (E1) | `device_presence`: when this device last had an authenticated connection to each device |
+| `0004_broadcasts.sql` (E3) | `broadcasts` (one row per broadcast: audience, departments, sender, recipient count, directory version) and `broadcast_recipients` (one row per addressed employee: `delivered_ms`, `read_ms`) |
+| `0005_channels.sql` (E4b) | `channels` (one row per department channel: its department, creator, creation time) and `channel_grants` (who may create channels, copied from the signed directory each time it is applied; revoked grants are kept) |
+| `0006_reaction_notifications.sql` (E6) | columns `actor`, `emoji` and `dedupe_key` on `notifications`, with a unique index on the key: one notification per message, person and emoji. The table is this device's own record and is never synchronized |
+| `0007_deletions.sql` (E8) | `hidden_messages` (delete for me; local, never synchronized), `message_deletions` (which event deleted a message and under which rule) and `deletion_targets` (on the issuing device: each device the deletion was sent to and when it confirmed) |
+
+A broadcast is a row of `conversations` with `kind` `broadcast_all`, `broadcast_dept` or
+`broadcast_custom`. Its members are in `conversation_members` (sender `admin`,
+recipients `member`), and its text is the row of `messages` whose `message_id` equals
+the conversation id, so full-text search, reactions, deletion and read markers need
+nothing new. `broadcast_recipients.delivered_ms` is this device's own knowledge (an
+acknowledgement, a sync frontier or a read marker from that employee); `NULL` means
+"not known here".
+
+A department channel is a row of `conversations` with `kind` `channel` and its name
+in `title`. Its rows in `conversation_members` are not written by events: they are
+rewritten from `users` (active employees of the channel's department) whenever a
+directory is applied, and the rows of people who left the department are deleted.
+
+A database written by a newer build is refused by an older one (rule 5), so after
+installing a build with migration 0004 the previous build can no longer open that
+data directory.

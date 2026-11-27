@@ -49,6 +49,15 @@ pub enum CoreEvent {
     TransfersChanged(Vec<crate::api::messaging::TransferView>),
     /// This device's own presence changed (chosen by the user, or idle detection).
     PresenceChanged(crate::api::messaging::OwnPresence),
+    /// The notifications of this device changed (a reaction arrived, some were read).
+    NotificationsChanged {
+        /// Unread, as the bell shows it.
+        unread: u32,
+        /// Created by this change; 0 when notifications were only read.
+        new: u32,
+        /// Whether a sound is due for it (the preference is on, not Do not disturb).
+        sound: bool,
+    },
 }
 
 #[derive(Clone)]

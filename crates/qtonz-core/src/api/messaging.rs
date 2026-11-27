@@ -15,6 +15,9 @@ pub struct ConversationView {
     #[serde(flatten)]
     #[ts(flatten)]
     pub row: ConversationRow,
+    /// Where its messages come from, for the badge: `direct` | `group` |
+    /// `department` | `everyone` | `selected` | `unknown` (see [`crate::source`]).
+    pub source: String,
     /// For a DM: the other employee.
     pub peer_employee: Option<String>,
     /// Display name from the directory (falls back to the employee id).
@@ -24,12 +27,95 @@ pub struct ConversationView {
     /// The other side has read everything up to this Lamport value.
     #[ts(type = "number")]
     pub read_by_others: u64,
-    /// False for a group this employee has left or been removed from: its history
-    /// stays readable, nothing can be sent.
+    /// False for a group this employee has left or been removed from, and for a
+    /// department channel whose department they are no longer in: its history stays
+    /// readable, nothing can be sent.
     pub i_am_member: bool,
+    /// For a department channel: the name of its department.
+    pub department_name: Option<String>,
+}
+
+/// A department channel to create.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateChannelRequest {
+    pub department_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 pub use qtonz_store::repo::attachments::AttachmentRow;
+pub use qtonz_store::repo::broadcasts::BroadcastRow;
+
+/// A broadcast as shown in the Broadcast screen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BroadcastView {
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub row: BroadcastRow,
+    /// `everyone` | `department` | `selected` (see [`crate::source`]).
+    pub source: String,
+    /// Display name of the sender from the directory (falls back to the id).
+    pub sender_name: String,
+    /// Sent by this employee.
+    pub mine: bool,
+    /// Names of the addressed departments (department broadcasts only).
+    pub department_names: Vec<String>,
+    pub reactions: Vec<ReactionRow>,
+    /// Files sent with it (empty once it is deleted), with their state on this device.
+    pub attachments: Vec<AttachmentRow>,
+    /// For a broadcast this device deleted for everyone: the other devices the
+    /// deletion was sent to, and how many have confirmed it.
+    pub deletion_targets: u32,
+    pub deletion_confirmed: u32,
+}
+
+/// What to broadcast and to whom.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[ts(export)]
+pub struct SendBroadcastRequest {
+    /// `everyone` | `departments` | `selected`
+    pub audience: String,
+    /// Department ids (audience `departments`).
+    #[serde(default)]
+    pub departments: Vec<String>,
+    /// Employee ids (audience `selected`).
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    /// May be empty when files are sent.
+    pub text: String,
+    /// Paths of files on this computer to send with it (at most ten; no programs or
+    /// scripts).
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// One recipient of a broadcast and what this device knows about them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BroadcastRecipientView {
+    pub employee_id: String,
+    pub display_name: String,
+    pub department: Option<String>,
+    /// A device of theirs is connected to this device right now.
+    pub connected: bool,
+    /// When this device learned that one of their devices stores the broadcast.
+    /// `None`: not known here (they may still have it through someone else).
+    #[ts(type = "number | null")]
+    pub delivered_ms: Option<i64>,
+    /// When they first read it, by the clock of their device.
+    #[ts(type = "number | null")]
+    pub read_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BroadcastStatus {
+    pub broadcast: BroadcastView,
+    pub recipients: Vec<BroadcastRecipientView>,
+}
 pub use qtonz_store::repo::groups::GroupMember;
 
 /// A download in progress (or waiting for a free slot).
@@ -132,10 +218,68 @@ pub struct OwnPresence {
     pub idle: bool,
 }
 
+pub use qtonz_store::repo::notifications::NotificationRow;
+
+/// A notification as the history shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NotificationView {
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub row: NotificationRow,
+    /// Display name of who did it (falls back to the employee id).
+    pub actor_name: String,
+    /// Where the message is, for the badge (see [`crate::source`]).
+    pub source: String,
+    /// The group or channel name, the other person of a direct conversation, or
+    /// "Broadcast". Empty if the conversation is no longer on this device.
+    pub place: String,
+    /// The beginning of the message, as it reads now; `None` if it was deleted.
+    pub excerpt: Option<String>,
+}
+
+/// One device a deletion for everyone was sent to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeletionTargetView {
+    pub device_id: String,
+    pub employee_id: String,
+    pub display_name: String,
+    pub device_name: String,
+    /// Connected to this device right now.
+    pub connected: bool,
+    /// When that device confirmed the deletion. `None`: this device has not been
+    /// told, which is all that is known about a computer that is off.
+    #[ts(type = "number | null")]
+    pub confirmed_ms: Option<i64>,
+}
+
+/// How far a deletion for everyone has got, as known to this device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeletionStatus {
+    pub message_id: String,
+    pub conversation_id: String,
+    pub deleted_by: String,
+    pub deleted_by_name: String,
+    /// `author`: the sender deleted their own message. `group_admin`: an
+    /// administrator of the group deleted it.
+    pub kind: String,
+    #[ts(type = "number")]
+    pub deleted_ms: i64,
+    /// The deletion was issued on this device, so `targets` is its list of the
+    /// other devices. False elsewhere, where the list is empty.
+    pub issued_here: bool,
+    pub confirmed: u32,
+    pub targets: Vec<DeletionTargetView>,
+}
+
 /// What the desktop shell shows as a native notification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationContent {
     pub conversation_id: String,
+    /// `direct` | `group` | … (see [`crate::source`]); the title is worded from it.
+    pub source: String,
     pub title: String,
     pub body: String,
 }

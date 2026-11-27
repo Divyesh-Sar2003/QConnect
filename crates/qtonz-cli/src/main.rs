@@ -164,6 +164,43 @@ enum Cmd {
         #[command(subcommand)]
         cmd: GroupCmd,
     },
+    /// React to a message (ids from `tail` or `dump`), or take the reaction back.
+    React {
+        conversation_id: String,
+        message_id: String,
+        emoji: String,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Delete a message: for everyone (you must be its author, or an administrator
+    /// of its group), or with --for-me only on this device.
+    Delete {
+        conversation_id: String,
+        message_id: String,
+        #[arg(long)]
+        for_me: bool,
+        /// Seconds to keep running so that reachable devices receive the deletion.
+        #[arg(long, default_value_t = 4)]
+        wait: u64,
+    },
+    /// How far a deletion for everyone has got, as this device knows it.
+    DeletionStatus { message_id: String },
+    /// Who reacted to your messages (this device's own record).
+    Notifications {
+        /// Mark all of them as read.
+        #[arg(long)]
+        mark_read: bool,
+    },
+    /// Department channels: a standing conversation for one department.
+    Channel {
+        #[command(subcommand)]
+        cmd: ChannelCmd,
+    },
+    /// Broadcasts: one message to many people.
+    Broadcast {
+        #[command(subcommand)]
+        cmd: BroadcastCmd,
+    },
     /// Send a file to an employee (QT-0002) or into a conversation (its id). The file
     /// is fetched from this device, so stay running until the recipients have it.
     SendFile {
@@ -235,6 +272,73 @@ enum GroupCmd {
         conversation_id: String,
         name: String,
     },
+}
+
+#[derive(Subcommand)]
+enum ChannelCmd {
+    /// Create a channel for a department (needs the channel permission).
+    Create {
+        #[arg(long)]
+        department: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Channels on this device and whether you are in their department.
+    List,
+    /// Post a message in a channel.
+    Send {
+        conversation_id: String,
+        text: String,
+        /// Seconds to keep running so the message can be delivered.
+        #[arg(long, default_value_t = 5)]
+        wait: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum BroadcastCmd {
+    /// Send a broadcast: to every active employee, or with --department to the
+    /// people of those departments, or with --to to chosen people.
+    Send {
+        text: String,
+        /// Department id (repeat for several).
+        #[arg(long = "department", conflicts_with = "to")]
+        departments: Vec<String>,
+        /// Employee id of a recipient (repeat for several).
+        #[arg(long = "to")]
+        to: Vec<String>,
+        /// A file to send with it (repeat for several, at most ten). Recipients
+        /// fetch files from this device, so keep it running (`--wait`).
+        #[arg(long = "file")]
+        files: Vec<PathBuf>,
+        /// Seconds to keep running so that reachable devices receive it now.
+        #[arg(long, default_value_t = 5)]
+        wait: u64,
+    },
+    /// Broadcasts sent and received, newest first.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// One broadcast: who has it and who has read it, as far as this device knows.
+    Status {
+        conversation_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark a received broadcast as read.
+    Read { conversation_id: String },
+    /// React to a broadcast (or take the reaction back with --remove).
+    React {
+        conversation_id: String,
+        emoji: String,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Delete a broadcast you sent, on every device that has it or gets it later.
+    Delete { conversation_id: String },
 }
 
 #[derive(Subcommand)]
@@ -328,6 +432,12 @@ enum AdminCmd {
         device_id: String,
         #[arg(long, default_value = "revoked by administrator")]
         reason: String,
+    },
+    /// Let an employee create department channels (or take that away with --revoke).
+    ChannelCreator {
+        employee: String,
+        #[arg(long)]
+        revoke: bool,
     },
     /// Create a pre-authorization token for an employee.
     Preauth {
@@ -903,7 +1013,8 @@ async fn run() -> Result<()> {
                             })
                             .unwrap_or_default();
                         println!(
-                            "[{when}] {:<14} {}: {}{}{}  [{}]",
+                            "[{when}] {:<10} {:<14} {}: {}{}{}  [{}]",
+                            qtonz_core::source::label(&c.source),
                             c.display_title,
                             m.sender_employee,
                             match (&m.text, m.deleted_ms) {
@@ -928,6 +1039,34 @@ async fn run() -> Result<()> {
                             }
                         }
                     }
+                }
+                for b in core.broadcasts().await {
+                    let key = format!("broadcast:{}", b.row.conversation_id);
+                    let status = format!(
+                        "{} recipient(s), {} confirmed, {} read",
+                        b.row.recipient_count, b.row.delivered_count, b.row.read_count
+                    );
+                    let now = (b.row.text.clone(), status.clone());
+                    if seen.get(&key) == Some(&now) {
+                        continue;
+                    }
+                    let first = !seen.contains_key(&key);
+                    seen.insert(key, now);
+                    println!(
+                        "[{}] {:<10} {:<14} {}: {}{}  [{}]  id {}",
+                        clock(b.row.created_ms as i64),
+                        qtonz_core::source::label(&b.source),
+                        "Broadcast",
+                        b.row.sender_employee,
+                        match (&b.row.text, b.row.deleted_ms) {
+                            (_, Some(_)) => "(deleted)".to_string(),
+                            (Some(t), _) => t.clone(),
+                            (None, None) => String::new(),
+                        },
+                        if first { "" } else { "  (updated)" },
+                        status,
+                        b.row.conversation_id
+                    );
                 }
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => break,
@@ -956,10 +1095,11 @@ async fn run() -> Result<()> {
                     } else {
                         let mut t = Table::new();
                         t.load_style(UTF8_FULL_CONDENSED);
-                        t.set_header(["Conversation", "With", "Unread", "Last message"]);
+                        t.set_header(["Conversation", "Source", "With", "Unread", "Last message"]);
                         for c in &list {
                             t.add_row(vec![
                                 Cell::new(c.row.conversation_id.to_string()),
+                                Cell::new(qtonz_core::source::label(&c.source)),
                                 Cell::new(format!(
                                     "{} ({})",
                                     c.display_title,
@@ -1248,6 +1388,305 @@ async fn run() -> Result<()> {
             }
             core.shutdown().await;
         }
+        Cmd::React {
+            conversation_id,
+            message_id,
+            emoji,
+            remove,
+        } => {
+            let core = AppCore::start(paths).await?;
+            core.react(&conversation_id, &message_id, &emoji, remove)
+                .await?;
+            println!(
+                "{}",
+                if remove {
+                    "reaction removed"
+                } else {
+                    "reacted"
+                }
+            );
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            core.shutdown().await;
+        }
+        Cmd::Delete {
+            conversation_id,
+            message_id,
+            for_me,
+            wait,
+        } => {
+            let core = AppCore::start(paths).await?;
+            if for_me {
+                core.delete_message_for_me(&message_id).await?;
+                println!("hidden on this device; nothing was sent to anyone");
+            } else {
+                core.delete_message(&conversation_id, &message_id).await?;
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                print_deletion(&core, &message_id).await?;
+            }
+            core.shutdown().await;
+        }
+        Cmd::DeletionStatus { message_id } => {
+            let core = AppCore::start(paths).await?;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            print_deletion(&core, &message_id).await?;
+            core.shutdown().await;
+        }
+        Cmd::Notifications { mark_read } => {
+            let core = AppCore::start(paths).await?;
+            if mark_read {
+                core.notifications_mark_read(None).await?;
+            }
+            let list = core.notifications().await;
+            println!("{} unread", core.notifications_unread().await);
+            let mut t = Table::new();
+            t.load_style(UTF8_FULL_CONDENSED);
+            t.set_header([
+                "When", "Who", "Reaction", "Source", "Where", "Message", "Read",
+            ]);
+            for n in &list {
+                t.add_row(vec![
+                    Cell::new(clock(n.row.ts_ms)),
+                    Cell::new(&n.actor_name),
+                    Cell::new(n.row.emoji.clone().unwrap_or_default()),
+                    Cell::new(qtonz_core::source::label(&n.source)),
+                    Cell::new(&n.place),
+                    Cell::new(n.excerpt.clone().unwrap_or_else(|| "(deleted)".into())),
+                    Cell::new(if n.row.is_read { "yes" } else { "" }),
+                ]);
+            }
+            println!("{t}");
+            core.shutdown().await;
+        }
+        Cmd::Channel { cmd } => {
+            let core = AppCore::start(paths).await?;
+            let mut linger = Duration::from_secs(3);
+            match cmd {
+                ChannelCmd::Create {
+                    department,
+                    name,
+                    description,
+                } => {
+                    let id = core
+                        .channel_create(qtonz_core::api::messaging::CreateChannelRequest {
+                            department_id: department,
+                            name,
+                            description,
+                        })
+                        .await?;
+                    println!("channel created: {id}");
+                }
+                ChannelCmd::List => {
+                    linger = Duration::ZERO;
+                    println!(
+                        "permission to create channels: {}",
+                        if core.channel_can_create().await {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    );
+                    let mut t = Table::new();
+                    t.load_style(UTF8_FULL_CONDENSED);
+                    t.set_header([
+                        "Channel",
+                        "Name",
+                        "Department",
+                        "Members",
+                        "Member",
+                        "Unread",
+                    ]);
+                    for c in core.conversations().await {
+                        if c.row.kind != "channel" {
+                            continue;
+                        }
+                        t.add_row(vec![
+                            Cell::new(c.row.conversation_id.to_string()),
+                            Cell::new(&c.display_title),
+                            Cell::new(c.department_name.clone().unwrap_or_default()),
+                            Cell::new(c.row.members.join(", ")),
+                            Cell::new(if c.i_am_member { "yes" } else { "no" }),
+                            Cell::new(c.row.unread_count),
+                        ]);
+                    }
+                    println!("{t}");
+                }
+                ChannelCmd::Send {
+                    conversation_id,
+                    text,
+                    wait,
+                } => {
+                    let id = core.send_message(&conversation_id, &text, None).await?;
+                    println!("stored  message {id}");
+                    linger = Duration::from_secs(wait);
+                }
+            }
+            tokio::time::sleep(linger).await;
+            let pending = core.network_status().await.pending_messages;
+            if pending > 0 {
+                println!("{pending} event(s) still waiting for devices that are not reachable");
+            }
+            core.shutdown().await;
+        }
+        Cmd::Broadcast { cmd } => {
+            let core = AppCore::start(paths).await?;
+            let mut linger = Duration::from_secs(3);
+            match cmd {
+                BroadcastCmd::Send {
+                    text,
+                    departments,
+                    to,
+                    files,
+                    wait,
+                } => {
+                    let audience = if !departments.is_empty() {
+                        "departments"
+                    } else if !to.is_empty() {
+                        "selected"
+                    } else {
+                        "everyone"
+                    };
+                    let id = core
+                        .broadcast_send(qtonz_core::api::messaging::SendBroadcastRequest {
+                            audience: audience.into(),
+                            departments,
+                            recipients: to,
+                            text,
+                            files: files.iter().map(|p| p.display().to_string()).collect(),
+                        })
+                        .await?;
+                    let st = core.broadcast_status(&id).await?;
+                    println!(
+                        "{} broadcast {id} stored for {} recipient(s)",
+                        qtonz_core::source::label(&st.broadcast.source),
+                        st.broadcast.row.recipient_count
+                    );
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    linger = Duration::ZERO;
+                    let st = core.broadcast_status(&id).await?;
+                    println!(
+                        "confirmed by {} of {}; the others get it when their computer is on while this one, or another recipient, is running",
+                        st.broadcast.row.delivered_count, st.broadcast.row.recipient_count
+                    );
+                }
+                BroadcastCmd::List { json } => {
+                    linger = Duration::ZERO;
+                    let list = core.broadcasts().await;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        let mut t = Table::new();
+                        t.load_style(UTF8_FULL_CONDENSED);
+                        t.set_header([
+                            "Broadcast",
+                            "Source",
+                            "From",
+                            "Sent",
+                            "Recipients",
+                            "Confirmed",
+                            "Read",
+                            "Unread",
+                            "Text",
+                        ]);
+                        for b in &list {
+                            t.add_row(vec![
+                                Cell::new(b.row.conversation_id.to_string()),
+                                Cell::new(qtonz_core::source::label(&b.source)),
+                                Cell::new(format!("{} ({})", b.sender_name, b.row.sender_employee)),
+                                Cell::new(clock(b.row.created_ms as i64)),
+                                Cell::new(b.row.recipient_count),
+                                Cell::new(b.row.delivered_count),
+                                Cell::new(b.row.read_count),
+                                Cell::new(if b.row.unread_count > 0 { "yes" } else { "" }),
+                                Cell::new(match (&b.row.text, b.row.deleted_ms) {
+                                    (_, Some(_)) => "(deleted)".to_string(),
+                                    (Some(t), _) => t.clone(),
+                                    (None, None) => String::new(),
+                                }),
+                            ]);
+                        }
+                        println!("{t}");
+                    }
+                }
+                BroadcastCmd::Status {
+                    conversation_id,
+                    json,
+                } => {
+                    linger = Duration::ZERO;
+                    let st = core.broadcast_status(&conversation_id).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&st)?);
+                    } else {
+                        let b = &st.broadcast;
+                        println!(
+                            "{} broadcast from {} ({})",
+                            qtonz_core::source::label(&b.source),
+                            b.sender_name,
+                            b.row.sender_employee
+                        );
+                        println!(
+                            "{} recipient(s): {} confirmed to have it, {} read (as known to this device)",
+                            b.row.recipient_count, b.row.delivered_count, b.row.read_count
+                        );
+                        let mut t = Table::new();
+                        t.load_style(UTF8_FULL_CONDENSED);
+                        t.set_header(["Employee", "Name", "Has it", "Read"]);
+                        for r in &st.recipients {
+                            t.add_row(vec![
+                                Cell::new(&r.employee_id),
+                                Cell::new(&r.display_name),
+                                Cell::new(
+                                    r.delivered_ms
+                                        .map(clock)
+                                        .unwrap_or_else(|| "not known".into()),
+                                ),
+                                Cell::new(r.read_ms.map(clock).unwrap_or_default()),
+                            ]);
+                        }
+                        println!("{t}");
+                        for r in &b.reactions {
+                            println!("reaction {} from {}", r.emoji, r.employee_id);
+                        }
+                        for a in &b.attachments {
+                            println!(
+                                "file: {} ({} bytes, {}) [{}]  id {}",
+                                a.name, a.size, a.mime, a.state, a.attachment_id
+                            );
+                        }
+                    }
+                }
+                BroadcastCmd::Read { conversation_id } => {
+                    core.mark_read(&conversation_id).await?;
+                    println!("marked as read");
+                }
+                BroadcastCmd::React {
+                    conversation_id,
+                    emoji,
+                    remove,
+                } => {
+                    core.react(&conversation_id, &conversation_id, &emoji, remove)
+                        .await?;
+                    println!(
+                        "{}",
+                        if remove {
+                            "reaction removed"
+                        } else {
+                            "reacted"
+                        }
+                    );
+                }
+                BroadcastCmd::Delete { conversation_id } => {
+                    core.delete_message(&conversation_id, &conversation_id)
+                        .await?;
+                    println!("deleted here; other devices remove it as they receive the deletion");
+                }
+            }
+            tokio::time::sleep(linger).await;
+            let pending = core.network_status().await.pending_messages;
+            if pending > 0 {
+                println!("{pending} event(s) still waiting for devices that are not reachable");
+            }
+            core.shutdown().await;
+        }
         Cmd::Connections { limit, json } => {
             let core = AppCore::start(paths).await?;
             let rows = core.recent_connections(limit).await;
@@ -1285,6 +1724,47 @@ async fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Print what this device knows about a deletion for everyone.
+async fn print_deletion(core: &AppCore, message_id: &str) -> Result<()> {
+    match core.deletion_status(message_id).await? {
+        None => println!("this message has not been deleted for everyone"),
+        Some(st) if !st.issued_here => println!(
+            "deleted by {} ({}); the deletion was issued on another device, which is the one that knows how far it has got",
+            st.deleted_by_name, st.kind
+        ),
+        Some(st) => {
+            println!(
+                "deleted here; confirmed by {} of {} other device(s)",
+                st.confirmed,
+                st.targets.len()
+            );
+            for t in &st.targets {
+                println!(
+                    "  {:<20} {:<16} {}",
+                    t.display_name,
+                    t.device_name,
+                    match t.confirmed_ms {
+                        Some(ms) => format!("removed, confirmed {}", clock(ms)),
+                        None => "not confirmed yet".into(),
+                    }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Local wall-clock time of a millisecond timestamp.
+fn clock(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 async fn org_cmd(paths: AppPaths, cmd: OrgCmd) -> Result<()> {
@@ -1508,6 +1988,22 @@ async fn admin_cmd(paths: AppPaths, cmd: AdminCmd) -> Result<()> {
             println!(
                 "revoked {device_id}; revocation list v{} pushed to {online} connected device(s). Offline devices receive it when they next connect to any peer.",
                 p.current.revocation
+            );
+        }
+        AdminCmd::ChannelCreator { employee, revoke } => {
+            for _ in 0..12 {
+                if !core.connected_peers().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            core.admin_set_channel_creator(&employee, !revoke).await?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let dv = core.directory_view().await;
+            println!(
+                "{employee} {} create department channels (directory v{})",
+                if revoke { "can no longer" } else { "may now" },
+                dv.versions.directory
             );
         }
         AdminCmd::Preauth {

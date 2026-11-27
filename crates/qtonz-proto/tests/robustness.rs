@@ -293,6 +293,79 @@ fn events_in_a_batch_are_counted_without_decoding_them() {
     assert_eq!(EventsBatch::count(&cbor::encode(&announce()).unwrap()), 0);
 }
 
+/// Mixed versions (doc 08, module E2). This build does not decode an event whose kind
+/// it does not know, and the failure takes the whole batch with it, including the
+/// events it does know. The receiver then sends no acknowledgement, so the sender
+/// keeps everything queued: nothing is lost, but nothing in that batch arrives either.
+/// This test pins that behaviour; it is why the first new event kind (the broadcast
+/// modules) must come with a protocol version change.
+#[test]
+fn a_batch_with_an_unknown_event_kind_is_refused_whole() {
+    use qtonz_proto::events::{Event, EventKind};
+    use qtonz_proto::sync::EventsBatch;
+    use qtonz_proto::{ConversationId, EventId};
+    use serde::Serialize;
+
+    /// The event envelope as a newer build would write it, with a free kind number.
+    #[derive(Serialize)]
+    struct FutureEvent {
+        id: EventId,
+        conversation_id: ConversationId,
+        author_device: DeviceId,
+        author_employee: EmployeeId,
+        seq: u64,
+        lamport: u64,
+        created_ms: u64,
+        kind: u16,
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        signature: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    struct FutureBatch {
+        events: Vec<FutureEvent>,
+    }
+    let event = |seq: u64, kind: u16| FutureEvent {
+        id: EventId::new(),
+        conversation_id: ConversationId::new(),
+        author_device: DeviceId::from_bytes([7; 32]),
+        author_employee: EmployeeId::new("QT-0042"),
+        seq,
+        lamport: seq,
+        created_ms: 1_730_000_000_000,
+        kind,
+        body: vec![1, 2, 3],
+        signature: vec![9u8; 64],
+    };
+
+    // The mirror struct encodes exactly like the real one.
+    let known = cbor::encode(&FutureBatch {
+        events: vec![event(1, 1), event(2, 6)],
+    })
+    .unwrap();
+    let decoded: EventsBatch = cbor::decode(&known).unwrap();
+    assert_eq!(decoded.events.len(), 2);
+    assert_eq!(decoded.events[0].kind, EventKind::MessageCreated);
+    assert_eq!(cbor::encode(&decoded).unwrap(), known);
+    let _: &Event = &decoded.events[1];
+
+    // Kind 30 (`BroadcastCreated`) was exactly this case for a version 1 build; it
+    // is known since protocol version 2.
+    assert_eq!(EventKind::from_u16(30), Some(EventKind::BroadcastCreated));
+    assert_eq!(EventKind::from_u16(31), Some(EventKind::ChannelCreated));
+    const { assert!(PROTOCOL_VERSION >= 3) };
+    // One event of a kind that is still free, between two known ones.
+    assert!(EventKind::from_u16(40).is_none());
+    let mixed = cbor::encode(&FutureBatch {
+        events: vec![event(1, 1), event(2, 40), event(3, 1)],
+    })
+    .unwrap();
+    assert!(cbor::decode::<EventsBatch>(&mixed).is_err());
+    // The rate limiter still sees three events, so a flood of them is still slowed.
+    assert_eq!(EventsBatch::count(&mixed), 3);
+}
+
 /// Frame payloads are CBOR. Decoding hostile CBOR into each message type must return.
 #[test]
 fn payload_decoding_survives_hostile_cbor() {

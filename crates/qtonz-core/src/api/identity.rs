@@ -1,12 +1,56 @@
 //! Identity / enrollment / administration DTOs.
 
 use qtonz_identity::authorization::AuthorizationSummary;
-use qtonz_identity::documents::{DepartmentRecord, EmployeeRecord};
+use qtonz_identity::documents::{ChannelGrant, DepartmentRecord, EmployeeRecord};
 use qtonz_identity::keystore::Protection;
 use qtonz_net::transport::PeerInfo;
 use qtonz_store::repo::policy::{EnrollmentRow, PolicyAckRow};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+/// One device of an employee, as this device knows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct EmployeeDevice {
+    pub device_id: String,
+    pub fingerprint: String,
+    pub device_name: String,
+    pub platform: Option<String>,
+    /// This is the device the application is running on.
+    pub this_device: bool,
+    /// An authenticated connection to it exists right now.
+    pub connected: bool,
+    /// `online` | `away` | `busy` | `dnd` while connected, otherwise `offline`.
+    pub presence: String,
+    /// When this device last had a live connection to it; `None` if never.
+    #[ts(type = "number | null")]
+    pub last_seen_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub connected_since_ms: Option<i64>,
+}
+
+/// One row of the Active Employees screen. Every active employee of the directory
+/// has one, whether or not any of their devices is reachable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct EmployeeStatus {
+    pub employee_id: String,
+    pub display_name: String,
+    pub department_id: String,
+    pub department_name: String,
+    pub designation: String,
+    pub email: String,
+    pub is_admin: bool,
+    pub is_self: bool,
+    /// The best presence among the employee's connected devices, else `offline`.
+    /// Never taken from a stored value: a status other than `offline` means a live
+    /// authenticated connection exists at this moment.
+    pub presence: String,
+    /// Latest `last_seen_ms` of their devices; `None` if never seen by this device.
+    #[ts(type = "number | null")]
+    pub last_seen_ms: Option<i64>,
+    pub devices: Vec<EmployeeDevice>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -131,6 +175,9 @@ pub struct DirectoryView {
     pub org_name: String,
     pub employees: Vec<EmployeeRecord>,
     pub departments: Vec<DepartmentRecord>,
+    /// Who may create department channels, with the history of each grant. A grant
+    /// without `revoked_ms` is in force.
+    pub channel_grants: Vec<ChannelGrant>,
     pub devices: Vec<DeviceView>,
     pub versions: DocumentVersions,
 }

@@ -124,7 +124,18 @@ it comes back.
 
 ## 8. Upgrading, uninstalling, data
 
-Install the newer installer over the old one; data is kept. Uninstalling removes the
+Install the newer installer over the old one; data is kept.
+
+**Builds with broadcasts and channels (enhancement E3 and later; protocol version 3
+since E4b) do not
+talk to earlier builds.** A computer that still runs the older build is simply not
+seen by the updated ones, and the other way round; nothing is lost, and messages
+queued for it are delivered once it runs the new build. Update every computer in the
+same maintenance window. The new build also upgrades the database on first start,
+after which the older build refuses to open that data folder, so there is no way back
+except a backup taken before the update.
+
+Uninstalling removes the
 program and the firewall rules, and leaves the user's data in place:
 
 | OS | Data directory (per user) |

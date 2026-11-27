@@ -29,7 +29,11 @@ pub struct UiConfig {
     pub start_minimized: bool,
     pub launch_at_login: bool,
     pub notifications_enabled: bool,
+    /// A short sound when a reaction notification arrives.
     pub notification_sound: bool,
+    /// Tell this employee when somebody reacts to one of their messages: the bell
+    /// count and a desktop notification. Off: the history still lists the reactions.
+    pub reaction_notifications: bool,
 }
 
 impl Default for UiConfig {
@@ -42,6 +46,7 @@ impl Default for UiConfig {
             launch_at_login: true,
             notifications_enabled: true,
             notification_sound: true,
+            reaction_notifications: true,
         }
     }
 }

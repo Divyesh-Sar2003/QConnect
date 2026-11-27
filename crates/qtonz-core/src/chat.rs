@@ -15,7 +15,7 @@ use qtonz_store::repo::{conversations, directory, messages, settings};
 use tracing::debug;
 
 /// Longest notification body (characters).
-const NOTIFICATION_BODY_CHARS: usize = 140;
+pub(crate) const NOTIFICATION_BODY_CHARS: usize = 140;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PresenceState {
@@ -281,18 +281,45 @@ impl AppCore {
         }
         let conv = ConversationId::parse(conversation_id).ok()?;
         let me = self.employee_id()?.to_string();
-        let (muted, last, users, group) = self
+        let (muted, last, users, group, kind, departments) = self
             .store
             .run(move |c| {
+                // For a department broadcast: the names of the departments addressed.
+                let departments = match qtonz_store::repo::broadcasts::get(c, &conv)? {
+                    Some(b) if !b.departments.is_empty() => {
+                        let known = directory::list_departments(c)?;
+                        let names: Vec<String> = b
+                            .departments
+                            .iter()
+                            .map(|d| {
+                                known
+                                    .iter()
+                                    .find(|x| &x.department_id == d)
+                                    .map(|x| x.name.clone())
+                                    .unwrap_or_else(|| d.clone())
+                            })
+                            .collect();
+                        Some(names.join(", "))
+                    }
+                    _ => None,
+                };
                 Ok((
                     conversations::is_muted(c, &conv)?,
                     messages::list(c, &conv, None, 1)?.pop(),
                     directory::list_users(c)?,
                     qtonz_store::repo::groups::meta(c, &conv)?,
+                    qtonz_store::repo::groups::kind(c, &conv)?,
+                    // A department channel is announced by its name, as a group is.
+                    match qtonz_store::repo::channels::department_of(c, &conv)? {
+                        Some(_) => conversations::title(c, &conv)?,
+                        None => departments,
+                    },
                 ))
             })
             .await
             .ok()?;
+        // The stored kind decides the wording, not whether a group name is known.
+        let source = crate::source::of_kind(kind.as_deref().unwrap_or(""));
         let last = last?;
         if last.sender_employee == me {
             return None;
@@ -308,10 +335,20 @@ impl AppCore {
             .find(|u| u.employee_id == last.sender_employee)
             .map(|u| u.display_name.clone())
             .unwrap_or(last.sender_employee);
-        let title = match group {
-            Some(g) if mentioned => format!("{sender} mentioned you in {}", g.name),
-            Some(g) => format!("{sender} in {}", g.name),
-            None => sender,
+        let title = crate::source::notification_title(
+            source,
+            &sender,
+            group
+                .as_ref()
+                .map(|g| g.name.as_str())
+                .or(departments.as_deref()),
+            mentioned,
+        );
+        // Where the title names the place and not the person, the body says who wrote.
+        let text = if title.contains(sender.as_str()) {
+            text
+        } else {
+            format!("{sender}: {text}")
         };
         let mut body: String = text.chars().take(NOTIFICATION_BODY_CHARS).collect();
         if text.chars().count() > NOTIFICATION_BODY_CHARS {
@@ -319,6 +356,7 @@ impl AppCore {
         }
         Some(NotificationContent {
             conversation_id: conversation_id.to_string(),
+            source: source.to_string(),
             title,
             body,
         })

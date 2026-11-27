@@ -40,7 +40,12 @@ impl AppCore {
         crate::platform::os_name().to_string()
     }
 
-    async fn audit_admin(&self, action: &str, subject: Option<String>, detail: Option<String>) {
+    pub(crate) async fn audit_admin(
+        &self,
+        action: &str,
+        subject: Option<String>,
+        detail: Option<String>,
+    ) {
         let now = qtonz_store::now_ms();
         let me = self.key.device_id();
         let emp = self.trust.local().employee_id.map(|e| e.to_string());
@@ -123,6 +128,7 @@ impl AppCore {
             }],
             authorizations: vec![ByteBuf::from(cert.encode()?)],
             preauth: vec![],
+            channel_grants: vec![],
         };
         let me = self.key.device_id();
         let d_doc =
@@ -750,6 +756,7 @@ impl AppCore {
             org_name: snap.org_name,
             employees: snap.employees,
             departments: snap.departments,
+            channel_grants: snap.channel_grants,
             devices: views,
             versions: self.our_versions(),
         }

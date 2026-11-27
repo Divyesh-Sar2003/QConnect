@@ -6,14 +6,17 @@ use crate::group::PermissionHistory;
 use qtonz_identity::device_key::verify_signature;
 use qtonz_identity::DeviceKey;
 use qtonz_proto::consts::MAX_EVENTS_PER_FRAME;
+use qtonz_proto::events::{
+    AttachmentMeta, BroadcastAudience, BroadcastCreated, ChannelCreated, GroupCreated,
+    GroupPermissions, MemberChange,
+};
 use qtonz_proto::events::{Event, EventKind};
-use qtonz_proto::events::{GroupCreated, GroupPermissions, MemberChange};
 use qtonz_proto::sync::{
     ConversationFrontier, EventsBatch, FrontierEntry, MissingRange, SyncOffer,
 };
 use qtonz_proto::{ConversationId, DeviceId, EmployeeId, EventId};
 use qtonz_store::repo::events::InsertOutcome;
-use qtonz_store::repo::groups;
+use qtonz_store::repo::{broadcasts, channels, deletions, groups};
 use qtonz_store::repo::{conversations, events as ev, messages, sync_queue};
 use qtonz_store::Store;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -55,6 +58,20 @@ pub struct ReceiveOutcome {
     pub relay_targets: Vec<DeviceId>,
     /// Groups that received new events: other members may be missing them too.
     pub groups: Vec<ConversationId>,
+    /// Notifications created for this employee by these events.
+    pub notifications: usize,
+}
+
+/// What a new directory changed for the department channels held here.
+#[derive(Debug, Default)]
+pub struct DirectoryOutcome {
+    /// Channels whose member list changed or in which waiting events were applied.
+    pub changed: Vec<ConversationId>,
+    /// Someone joined a channel: they have to be told what this device holds.
+    pub members_added: bool,
+    pub new_messages: usize,
+    /// Notifications created by events that had been waiting.
+    pub notifications: usize,
 }
 
 /// Answer to a `SYNC_OFFER`.
@@ -63,6 +80,9 @@ pub struct OfferReply {
     pub batches: Vec<EventsBatch>,
     /// The peer holds events we lack.
     pub peer_ahead: bool,
+    /// Conversations whose delivery picture this offer changed: a broadcast the
+    /// peer turned out to hold, a deletion it turned out to have.
+    pub changed: Vec<ConversationId>,
 }
 
 fn now_ms() -> i64 {
@@ -187,6 +207,14 @@ impl SyncEngine {
                         }
                     }
                 }
+                // A deletion for everyone: remember every device it has to reach, so
+                // that this device can say how far it has got and never more.
+                if kind == EventKind::MessageDeleted {
+                    for t in &targets {
+                        let employee = employee_of(tx, t)?.unwrap_or_default();
+                        deletions::add_target(tx, &e.id, t, &employee)?;
+                    }
+                }
                 if kind == EventKind::MessageCreated {
                     messages::set_send_state(
                         tx,
@@ -273,6 +301,177 @@ impl SyncEngine {
         Ok(out)
     }
 
+    /// Send a broadcast: one event that creates its conversation, names the recipients
+    /// and carries the message. `recipients` is the audience as resolved by the
+    /// caller; the sender is never part of it.
+    pub fn create_broadcast(
+        &self,
+        audience: BroadcastAudience,
+        departments: &[String],
+        recipients: &[EmployeeId],
+        text: &str,
+        attachments: Vec<AttachmentMeta>,
+        directory_version: u64,
+    ) -> Result<Authored, SyncError> {
+        let me = self.require_me()?;
+        let ours = self.key.device_id();
+        let key = self.key.clone();
+        let mut list: Vec<EmployeeId> = Vec::new();
+        for r in recipients {
+            if *r != me && !list.contains(r) {
+                list.push(r.clone());
+            }
+        }
+        let body = qtonz_proto::cbor::encode(&BroadcastCreated {
+            audience,
+            departments: departments.to_vec(),
+            recipients: list,
+            text: text.trim().to_string(),
+            attachments,
+            directory_version,
+        })?;
+        let out = self.store.with_tx(move |tx| {
+            let r: Result<Authored, SyncError> = (|| {
+                let now = now_ms();
+                let conv = ConversationId::new();
+                broadcasts::create_shell(tx, &conv, crate::broadcast::kind_of(audience), now)?;
+                let mut e = Event {
+                    id: EventId(conv.0),
+                    conversation_id: conv,
+                    author_device: ours,
+                    author_employee: me.clone(),
+                    seq: ev::take_next_seq(tx, &conv)?,
+                    lamport: 1,
+                    created_ms: now as u64,
+                    kind: EventKind::BroadcastCreated,
+                    body,
+                    signature: vec![],
+                };
+                e.signature = key.sign(&e.signing_bytes()?).to_vec();
+                if let Err(why) = crate::broadcast::valid_creation(&conv, &e) {
+                    return Err(SyncError::Invalid(why.into()));
+                }
+                if ev::insert(tx, &e, now, None)? != InsertOutcome::Inserted {
+                    return Err(SyncError::Invalid("could not store the broadcast".into()));
+                }
+                note_lamport(tx, &e, now)?;
+                apply_pending(tx, &conv, Some(me.as_str()), now)?;
+                if !broadcasts::exists(tx, &conv)? {
+                    return Err(SyncError::Invalid(
+                        "the broadcast was not accepted by this device".into(),
+                    ));
+                }
+                let targets: Vec<DeviceId> = conversations::member_devices(tx, &conv)?
+                    .into_iter()
+                    .filter(|d| *d != ours)
+                    .collect();
+                for t in &targets {
+                    sync_queue::enqueue(tx, &e.id, t, now)?;
+                }
+                messages::set_send_state(
+                    tx,
+                    &e.id,
+                    if targets.is_empty() {
+                        "stored"
+                    } else {
+                        "pending"
+                    },
+                )?;
+                Ok(Authored { event: e, targets })
+            })();
+            r.map_err(Into::into)
+        })?;
+        Ok(out)
+    }
+
+    /// Create a department channel. This employee must hold a channel grant in the
+    /// signed directory; they do not have to be in the department, in which case
+    /// they create it for others and are not a member of it themselves.
+    pub fn create_channel(
+        &self,
+        department_id: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<Authored, SyncError> {
+        let me = self.require_me()?;
+        let ours = self.key.device_id();
+        let key = self.key.clone();
+        let body = qtonz_proto::cbor::encode(&ChannelCreated {
+            department_id: department_id.trim().to_string(),
+            name: name.trim().to_string(),
+            description: description.trim().to_string(),
+        })?;
+        let out = self.store.with_tx(move |tx| {
+            let r: Result<Authored, SyncError> = (|| {
+                let now = now_ms();
+                let conv = ConversationId::new();
+                channels::create_shell(tx, &conv, now)?;
+                let mut e = Event {
+                    id: EventId(conv.0),
+                    conversation_id: conv,
+                    author_device: ours,
+                    author_employee: me.clone(),
+                    seq: ev::take_next_seq(tx, &conv)?,
+                    lamport: 1,
+                    created_ms: now as u64,
+                    kind: EventKind::ChannelCreated,
+                    body,
+                    signature: vec![],
+                };
+                e.signature = key.sign(&e.signing_bytes()?).to_vec();
+                if let Err(why) = crate::channel::authorized_creation(tx, &conv, &e) {
+                    return Err(SyncError::Invalid(why.into()));
+                }
+                if ev::insert(tx, &e, now, None)? != InsertOutcome::Inserted {
+                    return Err(SyncError::Invalid("could not store the channel".into()));
+                }
+                note_lamport(tx, &e, now)?;
+                apply_pending(tx, &conv, Some(me.as_str()), now)?;
+                if !channels::exists(tx, &conv)? {
+                    return Err(SyncError::Invalid(
+                        "the channel was not accepted by this device".into(),
+                    ));
+                }
+                let targets: Vec<DeviceId> = conversations::member_devices(tx, &conv)?
+                    .into_iter()
+                    .filter(|d| *d != ours)
+                    .collect();
+                for t in &targets {
+                    sync_queue::enqueue(tx, &e.id, t, now)?;
+                }
+                Ok(Authored { event: e, targets })
+            })();
+            r.map_err(Into::into)
+        })?;
+        Ok(out)
+    }
+
+    /// The directory changed: bring every channel's member list in line with it, drop
+    /// what was queued for people who left, and apply events that were waiting for
+    /// their author to be in the department.
+    pub fn directory_changed(&self) -> Result<DirectoryOutcome, SyncError> {
+        let me = self.me();
+        let out = self.store.with_tx(|tx| {
+            let r: Result<DirectoryOutcome, SyncError> = (|| {
+                let now = now_ms();
+                let mut out = DirectoryOutcome::default();
+                for (conv, _) in channels::all(tx)? {
+                    let change = crate::channel::follow_directory(tx, &conv, now)?;
+                    let stats = apply_pending(tx, &conv, me.as_ref().map(|m| m.as_str()), now)?;
+                    out.members_added |= !change.added.is_empty();
+                    out.new_messages += stats.new_messages;
+                    out.notifications += stats.new_notifications;
+                    if !change.is_empty() || stats.applied > 0 {
+                        out.changed.push(conv);
+                    }
+                }
+                Ok(out)
+            })();
+            r.map_err(Into::into)
+        })?;
+        Ok(out)
+    }
+
     /* ------------------------------------------------------------ receiving */
 
     /// Verify, store and apply a batch received from `from`. One transaction: either
@@ -296,7 +495,12 @@ impl SyncEngine {
                 };
                 let mut touched: BTreeSet<ConversationId> = BTreeSet::new();
                 let mut inserted: Vec<EventId> = Vec::new();
-                let bootstrapped = bootstrap_groups(tx, events, &from_emp, me.as_ref(), now)?;
+                let mut bootstrapped = bootstrap_groups(tx, events, &from_emp, me.as_ref(), now)?;
+                bootstrapped.extend(bootstrap_broadcasts(tx, events, me.as_ref(), now)?);
+                bootstrapped.extend(bootstrap_channels(tx, events, me.as_ref(), now)?);
+                let mut new_broadcasts: Vec<ConversationId> = Vec::new();
+                // Channels that received something worth passing on at once.
+                let mut channel_news: Vec<ConversationId> = Vec::new();
                 for e in events {
                     if let Err(why) = validate(tx, e, &from_emp, me.as_ref()) {
                         debug!(event = %e.id, from = %from.short(), "event not accepted: {why}");
@@ -314,6 +518,17 @@ impl SyncEngine {
                             out.ack.push(e.id);
                             inserted.push(e.id);
                             touched.insert(e.conversation_id);
+                            if e.kind == EventKind::BroadcastCreated {
+                                new_broadcasts.push(e.conversation_id);
+                            }
+                            if !matches!(
+                                e.kind,
+                                EventKind::ReadMarker
+                                    | EventKind::ReactionAdded
+                                    | EventKind::ReactionRemoved
+                            ) {
+                                channel_news.push(e.conversation_id);
+                            }
                         }
                         InsertOutcome::Duplicate => {
                             out.duplicates += 1;
@@ -332,7 +547,9 @@ impl SyncEngine {
                     }
                 }
                 for conv in &touched {
-                    out.new_messages += apply_pending(tx, conv, me.as_ref().map(|m| m.as_str()), now)?.new_messages;
+                    let stats = apply_pending(tx, conv, me.as_ref().map(|m| m.as_str()), now)?;
+                    out.new_messages += stats.new_messages;
+                    out.notifications += stats.new_notifications;
                 }
                 // Forward to our own other devices (they are members of everything we are).
                 if let Some(me) = &me {
@@ -348,7 +565,16 @@ impl SyncEngine {
                     }
                 }
                 for conv in &touched {
-                    if groups::kind(tx, conv)?.as_deref() == Some("group") {
+                    // A broadcast is passed on when it arrives, not for every read
+                    // marker or reaction after it: with a large audience those are
+                    // many, and they reach everyone from their authors anyway.
+                    // A channel likewise: messages are passed on, read markers and
+                    // reactions travel from their authors.
+                    let kind = groups::kind(tx, conv)?;
+                    if kind.as_deref() == Some("group")
+                        || new_broadcasts.contains(conv)
+                        || (kind.as_deref() == Some(channels::KIND) && channel_news.contains(conv))
+                    {
                         out.groups.push(*conv);
                     }
                 }
@@ -461,6 +687,7 @@ impl SyncEngine {
                     return Ok(OfferReply::default());
                 };
                 let mut peer_ahead = false;
+                let mut changed: Vec<ConversationId> = Vec::new();
                 for t in &offer.conversations {
                     if !conversations::exists(tx, &t.conversation_id)? {
                         peer_ahead = true;
@@ -503,7 +730,33 @@ impl SyncEngine {
                             .unwrap_or_default()
                     };
                     if let Some(t) = their {
+                        // The peer holds the first event of the device that sent the
+                        // broadcast: the broadcast itself. That is delivery, however
+                        // it got there.
+                        if let Some(sender) = broadcasts::sender_device(tx, &conv)? {
+                            if t.frontier
+                                .iter()
+                                .any(|f| f.author_device == sender && f.max_seq >= 1)
+                                && broadcasts::mark_delivered(tx, &conv, &from_emp, now_ms())?
+                            {
+                                changed.push(conv);
+                            }
+                        }
                         for f in &t.frontier {
+                            // The peer holds our events up to here, deletions included.
+                            if f.author_device == ours
+                                && deletions::confirm_held(
+                                    tx,
+                                    &conv,
+                                    &ours,
+                                    &from,
+                                    f.max_seq,
+                                    now_ms(),
+                                )? > 0
+                                && !changed.contains(&conv)
+                            {
+                                changed.push(conv);
+                            }
                             sync_queue::remove_held(tx, &from, &conv, &f.author_device, f.max_seq)?;
                             if f.author_device == ours {
                                 let highest = t
@@ -550,6 +803,7 @@ impl SyncEngine {
                 Ok(OfferReply {
                     batches: batches(to_send),
                     peer_ahead,
+                    changed,
                 })
             })();
             r.map_err(Into::into)
@@ -599,7 +853,18 @@ impl SyncEngine {
                     let Some((conv, author, kind)) = row else {
                         continue;
                     };
-                    if author == ours && kind == EventKind::MessageCreated as u16 as i64 {
+                    if kind == EventKind::MessageDeleted as u16 as i64
+                        && deletions::confirm(tx, id, &from, now)?
+                    {
+                        changed.insert(conv);
+                    }
+                    let is_broadcast = kind == EventKind::BroadcastCreated as u16 as i64;
+                    if is_broadcast && broadcasts::mark_delivered(tx, &conv, &from_emp, now)? {
+                        changed.insert(conv);
+                    }
+                    if author == ours
+                        && (kind == EventKind::MessageCreated as u16 as i64 || is_broadcast)
+                    {
                         messages::record_receipt(tx, id, &from, &from_emp, now)?;
                         let left = sync_queue::targets_left(tx, id)?;
                         messages::set_send_state(
@@ -639,6 +904,7 @@ impl SyncEngine {
                 rows.collect::<Result<_, _>>()?
             };
             let n = sync_queue::drop_target(tx, &device)?;
+            deletions::drop_device(tx, &device)?;
             for id in &ids {
                 if sync_queue::targets_left(tx, id)? == 0 {
                     tx.execute(
@@ -699,18 +965,25 @@ pub fn is_control(kind: EventKind) -> bool {
             | EventKind::MemberRemoved
             | EventKind::AdminGranted
             | EventKind::AdminRevoked
+            | EventKind::BroadcastCreated
+            | EventKind::ChannelCreated
     )
 }
 
 /// Which events of a conversation an employee's devices may receive.
 ///
 /// * Direct conversation: everything.
+/// * Broadcast: everything (only members share it, and its member list never changes).
+/// * Department channel: everything while the directory lists them in the department,
+///   nothing otherwise.
 /// * Group, control events: all of them while a member; up to and including their own
 ///   removal afterwards (a replay needs the full control history).
 /// * Group, content events: those from the periods in which they were a member. If the
 ///   group shares history with people who join, also everything before they joined.
 ///   Never anything after they left.
 struct Visibility {
+    /// `Some(member now)` for a department channel.
+    channel: Option<bool>,
     group: bool,
     /// (first joined, left for good); `None`: never a member.
     bounds: Option<(u64, Option<u64>)>,
@@ -720,8 +993,14 @@ struct Visibility {
 
 impl Visibility {
     fn load(conn: &Connection, conv: &ConversationId, employee: &str) -> Result<Self, SyncError> {
-        let group = groups::kind(conn, conv)?.as_deref() == Some("group");
+        let kind = groups::kind(conn, conv)?;
+        let group = kind.as_deref() == Some("group");
         Ok(Self {
+            channel: if kind.as_deref() == Some(channels::KIND) {
+                Some(conversations::is_member(conn, conv, employee)?)
+            } else {
+                None
+            },
             group,
             bounds: if group {
                 groups::member_bounds(conn, conv, employee)?
@@ -737,6 +1016,9 @@ impl Visibility {
     }
 
     fn allows(&self, conn: &Connection, e: &Event) -> Result<bool, SyncError> {
+        if let Some(member) = self.channel {
+            return Ok(member);
+        }
         if !self.group {
             return Ok(true);
         }
@@ -799,6 +1081,78 @@ fn bootstrap_groups(
     Ok(created)
 }
 
+/// A batch may bring a broadcast this device has never heard of. It is accepted when
+/// the batch carries a well-formed creating event that names this employee as a
+/// recipient, or that this employee authored on another device. Being vouched for by
+/// the sender is not enough here: nobody can be added to a broadcast later.
+/// Returns the conversations created here.
+fn bootstrap_broadcasts(
+    conn: &Connection,
+    events: &[Event],
+    me: Option<&EmployeeId>,
+    now: i64,
+) -> Result<Vec<ConversationId>, SyncError> {
+    let mut created = Vec::new();
+    let Some(me) = me else {
+        return Ok(created);
+    };
+    for e in events
+        .iter()
+        .filter(|e| e.kind == EventKind::BroadcastCreated)
+    {
+        let conv = e.conversation_id;
+        if groups::kind(conn, &conv)?.is_some() {
+            continue;
+        }
+        let Ok(body) = crate::broadcast::valid_creation(&conv, e) else {
+            continue;
+        };
+        if e.author_employee == *me || body.recipients.contains(me) {
+            broadcasts::create_shell(conn, &conv, crate::broadcast::kind_of(body.audience), now)?;
+            created.push(conv);
+        }
+    }
+    Ok(created)
+}
+
+/// A batch may bring a department channel this device has never heard of. It is
+/// accepted when the batch carries a creating event that is fully valid here (well
+/// formed, and its author held a channel grant then) and this employee is in that
+/// department by this device's directory, or created the channel on another device.
+/// If the directory that says so has not arrived yet, the events are not accepted
+/// and not acknowledged, so the sender offers them again.
+/// Returns the conversations created here.
+fn bootstrap_channels(
+    conn: &Connection,
+    events: &[Event],
+    me: Option<&EmployeeId>,
+    now: i64,
+) -> Result<Vec<ConversationId>, SyncError> {
+    let mut created = Vec::new();
+    let Some(me) = me else {
+        return Ok(created);
+    };
+    for e in events
+        .iter()
+        .filter(|e| e.kind == EventKind::ChannelCreated)
+    {
+        let conv = e.conversation_id;
+        if groups::kind(conn, &conv)?.is_some() {
+            continue;
+        }
+        let Ok(body) = crate::channel::authorized_creation(conn, &conv, e) else {
+            continue;
+        };
+        if e.author_employee == *me
+            || channels::in_department(conn, me.as_str(), &body.department_id)?
+        {
+            channels::create_shell(conn, &conv, now)?;
+            created.push(conv);
+        }
+    }
+    Ok(created)
+}
+
 /// The acceptance rules of `docs/02` §4.1. `Err` carries the reason; such events are
 /// neither stored nor acknowledged, so the sender offers them again later (useful when
 /// the directory entry for a new device simply has not arrived yet).
@@ -836,10 +1190,27 @@ fn validate(
     // In a group, whether the author was a member at that point is decided when the
     // event is applied, against the replayed membership history: the events that
     // make someone a member may still be on their way.
-    if groups::kind(conn, &e.conversation_id)
-        .map_err(|x| x.to_string())?
+    // A broadcast likewise: its members are named by its creating event, which may be
+    // in this very batch and is applied after all of it has been stored.
+    let kind = groups::kind(conn, &e.conversation_id).map_err(|x| x.to_string())?;
+    if kind.as_deref() == Some(channels::KIND) {
+        // A device takes channel events only while its own employee is in the
+        // department (or for what that employee wrote elsewhere). A sender whose
+        // directory is older than ours may still try; this is where it stops.
+        let department =
+            channels::department_of(conn, &e.conversation_id).map_err(|x| x.to_string())?;
+        if let (Some(d), Some(me)) = (department, me) {
+            let member =
+                channels::in_department(conn, me.as_str(), &d).map_err(|x| x.to_string())?;
+            if !member && author != me.as_str() {
+                return Err("this employee is not in the channel's department".into());
+            }
+        }
+        return Ok(());
+    }
+    if kind
         .as_deref()
-        == Some("group")
+        .is_some_and(|k| k == "group" || broadcasts::is_kind(k))
     {
         return Ok(());
     }
@@ -1976,5 +2347,1074 @@ mod tests {
                 );
             }
         }
+    }
+
+    /* ----------------------------------------------------------- broadcasts */
+
+    fn broadcast(n: &Node, to: &[&Node], text: &str) -> Authored {
+        let recipients: Vec<EmployeeId> = to.iter().map(|m| m.emp.clone()).collect();
+        n.engine
+            .create_broadcast(
+                BroadcastAudience::Everyone,
+                &[],
+                &recipients,
+                text,
+                vec![],
+                1,
+            )
+            .unwrap()
+    }
+
+    fn brow(n: &Node, conv: &ConversationId) -> Option<broadcasts::BroadcastRow> {
+        n.store.with_conn(|c| broadcasts::get(c, conv)).unwrap()
+    }
+
+    /// (delivered, read) as this node knows them.
+    fn counts(n: &Node, conv: &ConversationId) -> (u32, u32) {
+        let r = brow(n, conv).unwrap();
+        (r.delivered_count, r.read_count)
+    }
+
+    #[test]
+    fn broadcast_reaches_everyone_once_and_tracks_delivery_and_reading() {
+        let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
+        let (a, b, c, d) = (&n[0], &n[1], &n[2], &n[3]);
+        let sent = broadcast(a, &[b, c, d], "  Office closed on Friday  ");
+        let conv = sent.event.conversation_id;
+        assert_eq!(sent.event.id.as_uuid(), conv.as_uuid());
+        assert_eq!(sent.targets.len(), 3);
+        let row = brow(a, &conv).unwrap();
+        assert_eq!(row.kind, "broadcast_all");
+        assert_eq!(row.audience, "everyone");
+        assert_eq!(row.text.as_deref(), Some("Office closed on Friday"));
+        assert_eq!(
+            (row.recipient_count, row.delivered_count, row.read_count),
+            (3, 0, 0)
+        );
+        assert_eq!(row.send_state, "pending");
+        assert_eq!(row.unread_count, 0, "the sender has nothing to read");
+
+        // B is connected and acknowledges.
+        flush(a, b, true);
+        assert_eq!(texts(b, &conv), vec!["Office closed on Friday"]);
+        assert_eq!(brow(b, &conv).unwrap().unread_count, 1);
+        assert_eq!(counts(b, &conv).0, 1, "a recipient counts its own copy");
+        assert_eq!(counts(a, &conv), (1, 0));
+        assert_eq!(brow(a, &conv).unwrap().send_state, "delivered_some");
+
+        // C receives it but the acknowledgement is lost: it is sent again and stored once.
+        flush(a, c, false);
+        assert_eq!(
+            counts(a, &conv),
+            (1, 0),
+            "no acknowledgement, no delivery claimed"
+        );
+        a.engine.peer_connected(c.dev()).unwrap();
+        let again = a.engine.take_queue(c.dev()).unwrap();
+        assert_eq!(again.iter().map(|x| x.events.len()).sum::<usize>(), 1);
+        let out = c.engine.receive_batch(a.dev(), &again[0].events).unwrap();
+        assert_eq!((out.inserted, out.duplicates, out.new_messages), (0, 1, 0));
+        a.engine.on_ack(c.dev(), &out.ack).unwrap();
+        assert_eq!(texts(c, &conv).len(), 1, "never a duplicate");
+        assert_eq!(counts(a, &conv), (2, 0));
+
+        // D was off. It gets the broadcast from B (a recipient passes it on), and when
+        // it later meets A, its frontier tells A that it holds it.
+        connect(b, d);
+        assert_eq!(texts(d, &conv), vec!["Office closed on Friday"]);
+        assert_eq!(counts(b, &conv).0, 2, "B knows that it and D have it");
+        assert_eq!(counts(d, &conv).0, 1, "D knows only about itself");
+        assert_eq!(counts(a, &conv), (2, 0), "A has not heard from D yet");
+        connect(a, d);
+        assert_eq!(counts(a, &conv), (3, 0));
+        assert_eq!(texts(d, &conv).len(), 1);
+        assert_eq!(a.engine.pending_count(), 0, "nothing left to send");
+
+        // B reads it and reacts; the sender and the other recipients see both.
+        b.engine
+            .author(
+                conv,
+                EventKind::ReadMarker,
+                cbor::encode(&ReadMarker { up_to_lamport: 1 }).unwrap(),
+            )
+            .unwrap();
+        b.engine
+            .author(
+                conv,
+                EventKind::ReactionAdded,
+                cbor::encode(&Reaction {
+                    message_id: sent.event.id,
+                    emoji: "👍".into(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(brow(b, &conv).unwrap().unread_count, 0);
+        for other in [a, c, d] {
+            flush(b, other, true);
+        }
+        assert_eq!(counts(a, &conv), (3, 1));
+        assert_eq!(counts(c, &conv).1, 1);
+        let rec = a
+            .store
+            .with_conn(|c| broadcasts::recipients(c, &conv))
+            .unwrap();
+        assert_eq!(rec.len(), 3);
+        assert!(rec[0].read_ms.is_some() && rec[1].read_ms.is_none());
+        for node in [a, b, c, d] {
+            assert_eq!(
+                view(node, &conv)[0].3,
+                vec![("QT-B".to_string(), "👍".to_string())]
+            );
+        }
+        // A read marker that arrives twice changes nothing.
+        let first = rec[0].read_ms;
+        b.engine
+            .author(
+                conv,
+                EventKind::ReadMarker,
+                cbor::encode(&ReadMarker { up_to_lamport: 9 }).unwrap(),
+            )
+            .unwrap();
+        flush(b, a, true);
+        let rec = a
+            .store
+            .with_conn(|c| broadcasts::recipients(c, &conv))
+            .unwrap();
+        assert_eq!(rec[0].read_ms, first);
+        assert_eq!(counts(a, &conv), (3, 1));
+    }
+
+    #[test]
+    fn broadcast_rules_only_the_sender_writes_and_only_members_take_part() {
+        let n = network(&["QT-A", "QT-B", "QT-C", "QT-X"]);
+        let (a, b, c, x) = (&n[0], &n[1], &n[2], &n[3]);
+        let sent = broadcast(a, &[b, c], "Fire drill at 3 pm");
+        let conv = sent.event.conversation_id;
+        flush(a, b, true);
+        flush(a, c, true);
+
+        // A recipient cannot post in it, edit it, delete it or create it again.
+        assert!(say(b, conv, "Reply to all").is_err());
+        assert!(b
+            .engine
+            .author(
+                conv,
+                EventKind::MessageEdited,
+                cbor::encode(&MessageEdited {
+                    message_id: sent.event.id,
+                    text: "Changed".into(),
+                    mentions: vec![],
+                })
+                .unwrap(),
+            )
+            .is_err());
+        assert!(b
+            .engine
+            .author(
+                conv,
+                EventKind::MessageDeleted,
+                cbor::encode(&MessageDeleted {
+                    message_id: sent.event.id,
+                })
+                .unwrap(),
+            )
+            .is_err());
+        assert!(b
+            .engine
+            .author(conv, EventKind::BroadcastCreated, sent.event.body.clone())
+            .is_err());
+        assert_eq!(b.engine.pending_count(), 0, "a refused event is not queued");
+        // Not even the sender can add a second message.
+        assert!(say(a, conv, "One more thing").is_err());
+        assert_eq!(texts(a, &conv), vec!["Fire drill at 3 pm"]);
+
+        // Someone who was not addressed is not handed the broadcast, cannot be made
+        // to store it, and cannot take part in it.
+        assert!(!sent.targets.contains(&x.dev()));
+        let out = x
+            .engine
+            .receive_batch(a.dev(), std::slice::from_ref(&sent.event))
+            .unwrap();
+        assert_eq!((out.inserted, out.ack.len(), out.rejected.len()), (0, 0, 1));
+        assert!(brow(x, &conv).is_none());
+        assert!(!x
+            .store
+            .with_conn(|c| conversations::exists(c, &conv))
+            .unwrap());
+        assert!(x
+            .engine
+            .offer(a.dev())
+            .unwrap()
+            .unwrap()
+            .conversations
+            .is_empty());
+        let reply = a
+            .engine
+            .on_offer_full(
+                x.dev(),
+                &SyncOffer {
+                    conversations: vec![ConversationFrontier {
+                        conversation_id: conv,
+                        frontier: vec![],
+                        missing: vec![],
+                    }],
+                    partial: true,
+                    reply: false,
+                },
+            )
+            .unwrap();
+        assert!(reply.batches.is_empty(), "asking for it by id gets nothing");
+
+        // The sender deletes it: it goes on every device that has it.
+        a.engine
+            .author(
+                conv,
+                EventKind::MessageDeleted,
+                cbor::encode(&MessageDeleted {
+                    message_id: sent.event.id,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        flush(a, b, true);
+        flush(a, c, true);
+        for node in [a, b, c] {
+            let r = brow(node, &conv).unwrap();
+            assert!(r.deleted_ms.is_some() && r.text.is_none());
+        }
+    }
+
+    #[test]
+    fn broadcast_from_someone_who_is_not_an_active_employee_is_refused() {
+        let n = network(&["QT-A", "QT-B", "QT-X"]);
+        let (a, b, x) = (&n[0], &n[1], &n[2]);
+        // X has been deactivated in the directory A and B hold; X's own device has
+        // not accepted that and still broadcasts.
+        for node in [a, b] {
+            node.store
+                .with_conn(|c| {
+                    c.execute(
+                        "UPDATE users SET status = 'inactive' WHERE employee_id = 'QT-X'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let sent = broadcast(x, &[a, b], "Free laptops, click here");
+        let conv = sent.event.conversation_id;
+        flush(x, b, true);
+        assert!(brow(b, &conv).is_none(), "not shown");
+        assert!(texts(b, &conv).is_empty());
+        let state: i64 = b
+            .store
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT applied FROM events WHERE id = ?1",
+                    params![sent.event.id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(state, ev::REJECTED, "kept in the log as refused");
+        assert!(b
+            .store
+            .with_conn(|c| broadcasts::list(c, 10))
+            .unwrap()
+            .is_empty());
+
+        // A changed recipient list breaks the signature: nothing is stored.
+        let good = broadcast(a, &[b], "Real one");
+        let mut forged = good.event.clone();
+        forged.body = cbor::encode(&BroadcastCreated {
+            audience: BroadcastAudience::Everyone,
+            departments: vec![],
+            recipients: vec![b.emp.clone(), x.emp.clone()],
+            text: "Real one".into(),
+            attachments: vec![],
+            directory_version: 1,
+        })
+        .unwrap();
+        let out = b.engine.receive_batch(a.dev(), &[forged]).unwrap();
+        assert_eq!((out.inserted, out.rejected.len()), (0, 1));
+        assert!(brow(b, &good.event.conversation_id).is_none());
+        // The real one still arrives afterwards.
+        flush(a, b, true);
+        assert_eq!(texts(b, &good.event.conversation_id), vec!["Real one"]);
+    }
+
+    /* ------------------------------------------------------------- channels */
+
+    /// Put `emp` into `department` in the directory copy of each of `nodes`.
+    fn move_to(nodes: &[&Node], emp: &str, department: &str) {
+        for n in nodes {
+            n.store
+                .with_conn(|c| {
+                    c.execute(
+                        "UPDATE users SET department_id = ?2 WHERE employee_id = ?1",
+                        params![emp, department],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    /// Write the channel grants into the directory copy of each of `nodes`.
+    fn grants(nodes: &[&Node], list: &[(&str, u64, Option<u64>)]) {
+        let rows: Vec<(String, u64, Option<u64>)> = list
+            .iter()
+            .map(|(e, g, r)| (e.to_string(), *g, *r))
+            .collect();
+        for n in nodes {
+            n.store
+                .with_conn(|c| channels::replace_grants(c, &rows))
+                .unwrap();
+        }
+    }
+
+    fn follow(nodes: &[&Node]) -> Vec<DirectoryOutcome> {
+        nodes
+            .iter()
+            .map(|n| n.engine.directory_changed().unwrap())
+            .collect()
+    }
+
+    fn channel_members(n: &Node, conv: &ConversationId) -> Vec<String> {
+        n.store
+            .with_conn(|c| conversations::members(c, conv))
+            .unwrap()
+    }
+
+    #[test]
+    fn channel_members_follow_the_directory() {
+        let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
+        let (a, b, c, d) = (&n[0], &n[1], &n[2], &n[3]);
+        let all = [a, b, c, d];
+        for emp in ["QT-A", "QT-B", "QT-C"] {
+            move_to(&all, emp, "DEV");
+        }
+        move_to(&all, "QT-D", "QA");
+        let t = now_ms() as u64;
+        grants(&all, &[("QT-A", t - 1_000, None)]);
+
+        // Without a grant nothing is created, whatever the department.
+        assert!(b.engine.create_channel("DEV", "Mine", "").is_err());
+        assert!(
+            a.engine.create_channel("DEV", "   ", "").is_err(),
+            "no name"
+        );
+
+        let made = a
+            .engine
+            .create_channel("DEV", "Releases", "Build talk")
+            .unwrap();
+        let conv = made.event.conversation_id;
+        assert_eq!(made.targets.len(), 2, "the two other people of DEV");
+        assert_eq!(channel_members(a, &conv), vec!["QT-A", "QT-B", "QT-C"]);
+        flush(a, b, true);
+        flush(a, c, true);
+        assert_eq!(channel_members(b, &conv), vec!["QT-A", "QT-B", "QT-C"]);
+        // Someone outside the department cannot be handed the channel.
+        let out = d
+            .engine
+            .receive_batch(a.dev(), std::slice::from_ref(&made.event))
+            .unwrap();
+        assert_eq!((out.inserted, out.rejected.len()), (0, 1));
+        assert!(!d
+            .store
+            .with_conn(|x| conversations::exists(x, &conv))
+            .unwrap());
+
+        // Everyone in the department talks in it.
+        say(b, conv, "hello from B").unwrap();
+        say(c, conv, "hello from C").unwrap();
+        for (x, y) in [(b, a), (b, c), (c, a), (c, b)] {
+            flush(x, y, true);
+        }
+        let both = vec!["hello from B", "hello from C"];
+        for node in [a, b, c] {
+            assert_eq!(texts(node, &conv), both);
+        }
+        // Only the author can delete; there are no channel administrators.
+        let first = view(a, &conv)[0].0;
+        assert!(a
+            .engine
+            .author(
+                conv,
+                EventKind::MessageDeleted,
+                cbor::encode(&MessageDeleted { message_id: first }).unwrap(),
+            )
+            .is_err());
+        // Group events mean nothing here.
+        assert!(member_change(a, conv, EventKind::MemberAdded, "QT-D").is_err());
+
+        // C leaves the department. A message A had queued for C is dropped, not sent.
+        say(a, conv, "queued while C was in DEV").unwrap();
+        flush(a, b, true);
+        move_to(&[a, c, d], "QT-C", "QA");
+        let outcome = follow(&[a, c, d]);
+        assert!(outcome[0].changed.contains(&conv) && !outcome[0].members_added);
+        assert_eq!(channel_members(a, &conv), vec!["QT-A", "QT-B"]);
+        assert!(a.engine.take_queue(c.dev()).unwrap().is_empty());
+        assert_eq!(texts(c, &conv), both, "C keeps what it already had");
+        let refused = say(c, conv, "still here?").unwrap_err().to_string();
+        assert!(refused.contains("member"), "{refused}");
+        // A's offer to C no longer mentions the channel at all.
+        assert!(a
+            .engine
+            .offer(c.dev())
+            .unwrap()
+            .unwrap()
+            .conversations
+            .iter()
+            .all(|f| f.conversation_id != conv));
+        // B's directory is still the old one, so B still sends to C. C's device
+        // knows better and does not take it.
+        let late = say(b, conv, "B has not heard that C left").unwrap();
+        assert!(late.targets.contains(&c.dev()));
+        let batch = b.engine.take_queue(c.dev()).unwrap();
+        let out = c.engine.receive_batch(b.dev(), &batch[0].events).unwrap();
+        assert_eq!((out.inserted, out.ack.len(), out.rejected.len()), (0, 0, 1));
+        assert_eq!(texts(c, &conv), both);
+        move_to(&[b], "QT-C", "QA");
+        follow(&[b]);
+        assert!(b.engine.take_queue(c.dev()).unwrap().is_empty());
+        flush(b, a, true);
+
+        // D joins the department and gets the channel with its history, except what
+        // C wrote: C is not in the department by D's directory, so that waits.
+        move_to(&all, "QT-D", "DEV");
+        let outcome = follow(&all);
+        assert!(outcome[0].members_added);
+        connect(a, d);
+        assert_eq!(channel_members(d, &conv), vec!["QT-A", "QT-B", "QT-D"]);
+        assert_eq!(
+            texts(d, &conv),
+            vec![
+                "hello from B",
+                "queued while C was in DEV",
+                "B has not heard that C left"
+            ]
+        );
+        assert_eq!(log(d, &conv), log(a, &conv), "D holds the same events as A");
+        say(d, conv, "hello from D").unwrap();
+        flush(d, a, true);
+        flush(d, b, true);
+        assert_eq!(texts(b, &conv).last().unwrap(), "hello from D");
+
+        // C comes back to DEV: on D, C's old message stops waiting.
+        move_to(&all, "QT-C", "DEV");
+        let outcome = follow(&all);
+        assert_eq!(outcome[3].new_messages, 1);
+        assert!(texts(d, &conv).contains(&"hello from C".to_string()));
+        connect(a, c);
+        assert_eq!(texts(c, &conv), texts(a, &conv));
+    }
+
+    #[test]
+    fn channel_needs_a_grant_that_was_in_force() {
+        let n = network(&["QT-A", "QT-B", "QT-X"]);
+        let (a, b, x) = (&n[0], &n[1], &n[2]);
+        let all = [a, b, x];
+        for emp in ["QT-A", "QT-B", "QT-X"] {
+            move_to(&all, emp, "DEV");
+        }
+        let t = now_ms() as u64;
+        let old = t - 3_600_000;
+
+        // A grant that was revoked before now does not allow creating now.
+        grants(&all, &[("QT-A", old, Some(old + 5_000))]);
+        assert!(a.engine.create_channel("DEV", "Too late", "").is_err());
+
+        // X believes it holds a grant; the directory A and B hold says otherwise.
+        grants(&[x], &[("QT-X", old, None)]);
+        let forged = x.engine.create_channel("DEV", "Not allowed", "").unwrap();
+        let out = b
+            .engine
+            .receive_batch(x.dev(), std::slice::from_ref(&forged.event))
+            .unwrap();
+        assert_eq!((out.inserted, out.ack.len(), out.rejected.len()), (0, 0, 1));
+        assert!(!b
+            .store
+            .with_conn(|c| conversations::exists(c, &forged.event.conversation_id))
+            .unwrap());
+
+        // A is granted and creates a channel.
+        grants(
+            &[a, b],
+            &[("QT-A", old, Some(old + 5_000)), ("QT-A", t - 1_000, None)],
+        );
+        let made = a.engine.create_channel("DEV", "Releases", "").unwrap();
+        let conv = made.event.conversation_id;
+        // The grant is revoked before B has received the channel. The channel was
+        // created while the grant was in force, so B still accepts it.
+        grants(
+            &[a, b],
+            &[
+                ("QT-A", old, Some(old + 5_000)),
+                ("QT-A", t - 1_000, Some(now_ms() as u64 + 60_000)),
+            ],
+        );
+        flush(a, b, true);
+        assert!(b.store.with_conn(|c| channels::exists(c, &conv)).unwrap());
+        say(b, conv, "works").unwrap();
+        flush(b, a, true);
+        assert_eq!(texts(a, &conv), vec!["works"]);
+        // Nobody can create it a second time.
+        assert!(a
+            .engine
+            .author(conv, EventKind::ChannelCreated, made.event.body.clone())
+            .is_err());
+        // A broadcast or group event with a channel's body is not a channel.
+        let mut wrong = made.event.clone();
+        wrong.kind = EventKind::GroupCreated;
+        assert!(crate::channel::valid_creation(&conv, &wrong).is_err());
+    }
+
+    /* -------------------------------------------------------- notifications */
+
+    fn react(
+        n: &Node,
+        conv: ConversationId,
+        message: EventId,
+        emoji: &str,
+        remove: bool,
+    ) -> Authored {
+        n.engine
+            .author(
+                conv,
+                if remove {
+                    EventKind::ReactionRemoved
+                } else {
+                    EventKind::ReactionAdded
+                },
+                cbor::encode(&Reaction {
+                    message_id: message,
+                    emoji: emoji.into(),
+                })
+                .unwrap(),
+            )
+            .unwrap()
+    }
+
+    /// (actor, emoji, read) of every notification on the node, oldest first.
+    fn notes(n: &Node) -> Vec<(String, String, bool)> {
+        let mut rows = n
+            .store
+            .with_conn(|c| qtonz_store::repo::notifications::list(c, 100))
+            .unwrap();
+        rows.reverse();
+        rows.into_iter()
+            .map(|r| (r.actor.unwrap(), r.emoji.unwrap(), r.is_read))
+            .collect()
+    }
+
+    /// Deliver what `a` has queued for `b` and return how many notifications it made.
+    fn flush_counting(a: &Node, b: &Node) -> usize {
+        let mut made = 0;
+        for batch in a.engine.take_queue(b.dev()).unwrap() {
+            let out = b.engine.receive_batch(a.dev(), &batch.events).unwrap();
+            made += out.notifications;
+            a.engine.on_ack(b.dev(), &out.ack).unwrap();
+        }
+        made
+    }
+
+    #[test]
+    fn a_reaction_notifies_the_author_of_the_message_exactly_once() {
+        let n = network(&["QT-A", "QT-B", "QT-C"]);
+        let (a, b, c) = (&n[0], &n[1], &n[2]);
+        let conv = group(a, &[b, c], true);
+        flush(a, b, true);
+        flush(a, c, true);
+        let mine = say(a, conv, "Release is out").unwrap().event.id;
+        let theirs = say(b, conv, "Well done").unwrap().event.id;
+        for (x, y) in [(a, b), (a, c), (b, a), (b, c)] {
+            flush(x, y, true);
+        }
+
+        // B reacts to A's message: A is told, C (who did not write it) is not.
+        let thumbs = react(b, conv, mine, "👍", false);
+        assert!(notes(b).is_empty(), "nothing for the one who reacted");
+        assert_eq!(flush_counting(b, a), 1);
+        assert_eq!(flush_counting(b, c), 0);
+        assert_eq!(
+            notes(a),
+            vec![("QT-B".to_string(), "👍".to_string(), false)]
+        );
+        assert!(notes(c).is_empty());
+
+        // The same event again (its acknowledgement was lost): stored once, told once.
+        let out = a
+            .engine
+            .receive_batch(b.dev(), std::slice::from_ref(&thumbs.event))
+            .unwrap();
+        assert_eq!((out.duplicates, out.notifications), (1, 0));
+        assert_eq!(notes(a).len(), 1);
+
+        // A reacts to their own message, and to B's: neither is news for A.
+        react(a, conv, mine, "🎉", false);
+        react(a, conv, theirs, "❤️", false);
+        assert_eq!(notes(a).len(), 1);
+        assert_eq!(
+            flush_counting(a, b),
+            1,
+            "B is told about the heart on B's message"
+        );
+        assert_eq!(
+            notes(b),
+            vec![("QT-A".to_string(), "❤️".to_string(), false)]
+        );
+
+        // Another emoji and another person are separate notifications.
+        react(b, conv, mine, "🔥", false);
+        react(c, conv, mine, "👍", false);
+        assert_eq!(flush_counting(b, a) + flush_counting(c, a), 2);
+        assert_eq!(notes(a).len(), 3);
+
+        // Taken back and given again: not announced a second time, and what A has
+        // already read stays read.
+        a.store
+            .with_conn(|x| qtonz_store::repo::notifications::mark_read(x, None))
+            .unwrap();
+        react(b, conv, mine, "👍", true);
+        react(b, conv, mine, "👍", false);
+        assert_eq!(flush_counting(b, a), 0);
+        assert_eq!(notes(a).len(), 3);
+        assert!(notes(a).iter().all(|n| n.2));
+
+        // The conversation's view is rebuilt from the log (as a late group change
+        // does): every reaction is applied again and none notifies again.
+        let before = view(a, &conv);
+        let stats = a
+            .store
+            .with_tx(|tx| {
+                let local = messages::wipe_view(tx, &conv)?;
+                ev::reset_content(tx, &conv)?;
+                let stats = apply_pending(tx, &conv, Some("QT-A"), now_ms())?;
+                messages::restore_local(tx, &local)?;
+                Ok(stats)
+            })
+            .unwrap();
+        assert!(stats.applied >= 6);
+        assert_eq!(stats.new_notifications, 0);
+        assert_eq!(view(a, &conv), before);
+        assert_eq!(notes(a).len(), 3);
+
+        // A reaction that lost against a later removal before it arrived tells nobody.
+        let add = react(c, conv, theirs, "😢", false);
+        let remove = react(c, conv, theirs, "😢", true);
+        let out = b
+            .engine
+            .receive_batch(c.dev(), &[remove.event.clone(), add.event.clone()])
+            .unwrap();
+        assert_eq!((out.inserted, out.notifications), (2, 0));
+
+        // A reaction on a message that has been deleted tells nobody either.
+        b.engine
+            .author(
+                conv,
+                EventKind::MessageDeleted,
+                cbor::encode(&MessageDeleted { message_id: theirs }).unwrap(),
+            )
+            .unwrap();
+        let late = react(a, conv, theirs, "👍", false);
+        let out = b
+            .engine
+            .receive_batch(a.dev(), std::slice::from_ref(&late.event))
+            .unwrap();
+        assert_eq!(out.notifications, 0);
+        assert_eq!(notes(b).len(), 1);
+    }
+
+    #[test]
+    fn an_old_reaction_arriving_now_is_history_not_news() {
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let conv = a.engine.ensure_dm(&b.emp).unwrap();
+        let mine = a
+            .engine
+            .author(conv, EventKind::MessageCreated, msg("hello"))
+            .unwrap();
+        flush(a, b, true);
+        // B reacted long ago (its clock says so) and A hears of it only now.
+        let reaction = react(b, conv, mine.event.id, "👍", false);
+        b.store
+            .with_conn(|c| {
+                c.execute(
+                    "DELETE FROM events WHERE id = ?1",
+                    params![reaction.event.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut old = reaction.event.clone();
+        old.created_ms -= (crate::apply::REACTION_NEWS_MS as u64) + 60_000;
+        old.signature = n[1].engine.key.sign(&old.signing_bytes().unwrap()).to_vec();
+        let out = a.engine.receive_batch(b.dev(), &[old]).unwrap();
+        assert_eq!(out.inserted, 1);
+        assert_eq!(notes(a), vec![("QT-B".to_string(), "👍".to_string(), true)]);
+    }
+
+    /* ---------------------------------------------------------------- emoji */
+
+    /// Module E7: an emoji is stored and sent as the plain Unicode text it is. Skin
+    /// tones, flags and joined sequences reach the other device, the search index and
+    /// the reaction table code point for code point.
+    #[test]
+    fn emoji_sequences_round_trip_as_plain_unicode() {
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let conv = a.engine.ensure_dm(&b.emp).unwrap();
+        // thumbs up with a skin tone, the flag of India, a family joined with
+        // zero-width joiners, a heart with its variation selector, the flag of
+        // England (tag sequence), a keycap, and a technologist with a tone inside a
+        // joined sequence.
+        let samples = [
+            "\u{1F44D}\u{1F3FD}",
+            "\u{1F1EE}\u{1F1F3}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
+            "\u{2764}\u{FE0F}",
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+            "1\u{FE0F}\u{20E3}",
+            "\u{1F9D1}\u{1F3FC}\u{200D}\u{1F4BB}",
+        ];
+        let text = format!("Launch day {} done", samples.join(" "));
+        let sent = say(a, conv, &text).unwrap();
+        flush(a, b, true);
+        // The text arrives byte for byte, on both sides.
+        assert_eq!(texts(b, &conv), vec![text.clone()]);
+        assert_eq!(texts(a, &conv), vec![text.clone()]);
+        assert_eq!(texts(b, &conv)[0].as_bytes(), text.as_bytes());
+        // Words around the emoji are still found by the search on the receiving side.
+        let hits = b
+            .store
+            .with_conn(|c| messages::search(c, "launch", None, 10))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.text.as_deref(), Some(text.as_str()));
+
+        // Each of them as a reaction, from B.
+        for e in samples {
+            react(b, conv, sent.event.id, e, false);
+        }
+        flush(b, a, true);
+        let stored: Vec<String> = view(a, &conv)[0].3.iter().map(|(_, e)| e.clone()).collect();
+        let mut want: Vec<String> = samples.iter().map(|s| s.to_string()).collect();
+        let mut got = stored.clone();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+        assert_eq!(view(a, &conv), view(b, &conv));
+        // A is told about each, with the emoji exactly as it was given.
+        let mut told: Vec<String> = notes(a).into_iter().map(|n| n.1).collect();
+        told.sort();
+        assert_eq!(told, want);
+        // Taking one back names it by the same code points.
+        react(b, conv, sent.event.id, samples[0], true);
+        flush(b, a, true);
+        assert_eq!(view(a, &conv)[0].3.len(), samples.len() - 1);
+        assert!(!view(a, &conv)[0].3.iter().any(|(_, e)| e == samples[0]));
+
+        // The limit on a reaction is 16 code points: the longest emoji in use fit,
+        // arbitrary text does not.
+        let longest =
+            "\u{1F469}\u{1F3FD}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F48B}\u{200D}\u{1F468}\u{1F3FB}";
+        assert_eq!(longest.chars().count(), 10);
+        react(b, conv, sent.event.id, longest, false);
+        let too_long = "x".repeat(17);
+        assert!(b
+            .engine
+            .author(
+                conv,
+                EventKind::ReactionAdded,
+                cbor::encode(&Reaction {
+                    message_id: sent.event.id,
+                    emoji: too_long,
+                })
+                .unwrap(),
+            )
+            .is_err());
+    }
+
+    /* ------------------------------------------------------------- deletion */
+
+    fn delete(n: &Node, conv: ConversationId, message: EventId) -> Result<Authored, SyncError> {
+        n.engine.author(
+            conv,
+            EventKind::MessageDeleted,
+            cbor::encode(&MessageDeleted {
+                message_id: message,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// (devices the deletion was sent to, devices that confirmed it), as `n` knows.
+    fn deletion_progress(n: &Node, message: EventId) -> (usize, usize) {
+        let st = n
+            .store
+            .with_conn(|c| deletions::status(c, &message))
+            .unwrap()
+            .expect("a deletion record");
+        (
+            st.targets.len(),
+            st.targets
+                .iter()
+                .filter(|t| t.confirmed_ms.is_some())
+                .count(),
+        )
+    }
+
+    fn is_deleted(n: &Node, conv: &ConversationId, message: EventId) -> bool {
+        view(n, conv).iter().any(|m| m.0 == message && m.2)
+    }
+
+    /// Module E8: a deletion for everyone claims only what has been confirmed. It
+    /// reaches a device that was off, an unauthorized one is refused, and the
+    /// status never says more than the acknowledgements and frontiers support.
+    #[test]
+    fn deletion_for_everyone_reports_only_confirmed_devices() {
+        let n = network(&["QT-A", "QT-B", "QT-C"]);
+        let (a, b, c) = (&n[0], &n[1], &n[2]);
+        let conv = group(a, &[b, c], true);
+        flush(a, b, true);
+        flush(a, c, true);
+        let msg = say(a, conv, "Salary sheet attached by mistake")
+            .unwrap()
+            .event
+            .id;
+        let other = say(b, conv, "B wrote this").unwrap().event.id;
+        for (x, y) in [(a, b), (a, c), (b, a), (b, c)] {
+            flush(x, y, true);
+        }
+
+        // Someone who neither wrote the message nor administers the group cannot
+        // delete it, and nothing is recorded or queued for the attempt.
+        assert!(delete(c, conv, msg).is_err());
+        assert!(c
+            .store
+            .with_conn(|x| deletions::status(x, &msg))
+            .unwrap()
+            .is_none());
+        assert_eq!(c.engine.pending_count(), 0);
+
+        // The author deletes. On this device it is gone at once; for the others the
+        // status starts at "sent to 2, confirmed by 0".
+        let del = delete(a, conv, msg).unwrap();
+        assert!(is_deleted(a, &conv, msg));
+        assert_eq!(deletion_progress(a, msg), (2, 0));
+        let st = a
+            .store
+            .with_conn(|x| deletions::status(x, &msg))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (st.kind.as_str(), st.deleted_by.as_str()),
+            ("author", "QT-A")
+        );
+        assert_eq!(
+            view(a, &conv).len(),
+            2,
+            "the message stays as a tombstone, nothing vanishes"
+        );
+
+        // B receives and acknowledges it.
+        flush(a, b, true);
+        assert!(is_deleted(b, &conv, msg));
+        assert_eq!(deletion_progress(a, msg), (2, 1));
+        // On B the deletion is known, with no claim about anybody else.
+        assert_eq!(deletion_progress(b, msg), (0, 0));
+
+        // C receives it, but its acknowledgement is lost: still not confirmed.
+        flush(a, c, false);
+        assert!(is_deleted(c, &conv, msg));
+        assert_eq!(
+            deletion_progress(a, msg),
+            (2, 1),
+            "no acknowledgement, no claim"
+        );
+        // When the two next exchange what they hold, C shows that it has A's events
+        // up to and including the deletion: that confirms it.
+        let offer = c.engine.offer(a.dev()).unwrap().unwrap();
+        let reply = a.engine.on_offer_full(c.dev(), &offer).unwrap();
+        assert!(reply.changed.contains(&conv));
+        assert_eq!(deletion_progress(a, msg), (2, 2));
+        assert_eq!(a.engine.pending_count(), 0);
+        // Hearing it again changes nothing.
+        let out = c
+            .engine
+            .receive_batch(a.dev(), std::slice::from_ref(&del.event))
+            .unwrap();
+        a.engine.on_ack(c.dev(), &out.ack).unwrap();
+        assert_eq!(deletion_progress(a, msg), (2, 2));
+
+        // A group administrator deletes somebody else's message: allowed, and
+        // recorded as that.
+        delete(a, conv, other).unwrap();
+        flush(a, b, true);
+        let st = b
+            .store
+            .with_conn(|x| deletions::status(x, &other))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (st.kind.as_str(), st.deleted_by.as_str()),
+            ("group_admin", "QT-A")
+        );
+        assert_eq!(deletion_progress(a, other), (2, 1));
+        // A revoked device will never confirm: it leaves the count.
+        a.engine.drop_device(c.dev()).unwrap();
+        assert_eq!(deletion_progress(a, other), (1, 1));
+    }
+
+    #[test]
+    fn deletion_reaches_a_device_that_was_off_and_beats_a_concurrent_edit() {
+        let n = network(&["QT-A", "QT-B", "QT-C"]);
+        let (a, b, c) = (&n[0], &n[1], &n[2]);
+        let conv = group(a, &[b, c], true);
+        flush(a, b, true);
+        flush(a, c, true);
+        let msg = say(b, conv, "first draft").unwrap().event.id;
+        flush(b, a, true);
+        flush(b, c, true);
+
+        // At the same moment the author edits the message and the administrator
+        // deletes it. Neither has seen the other's event.
+        let edit = b
+            .engine
+            .author(
+                conv,
+                EventKind::MessageEdited,
+                cbor::encode(&MessageEdited {
+                    message_id: msg,
+                    text: "second draft".into(),
+                    mentions: vec![],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let del = delete(a, conv, msg).unwrap();
+        assert_eq!(texts(b, &conv), vec!["second draft"]);
+        assert!(is_deleted(a, &conv, msg));
+
+        // C was off and gets both later, the edit last: the deletion still wins.
+        let out = c
+            .engine
+            .receive_batch(a.dev(), std::slice::from_ref(&del.event))
+            .unwrap();
+        assert_eq!(out.inserted, 1);
+        assert!(is_deleted(c, &conv, msg));
+        c.engine
+            .receive_batch(b.dev(), std::slice::from_ref(&edit.event))
+            .unwrap();
+        assert!(
+            is_deleted(c, &conv, msg),
+            "an edit never brings a deleted message back"
+        );
+        // A and B exchange: both end deleted, in whichever order the events came.
+        flush(a, b, true);
+        flush(b, a, true);
+        for node in [a, b, c] {
+            assert!(is_deleted(node, &conv, msg));
+            // The tombstone is there; the text, old or edited, is not.
+            assert_eq!(texts(node, &conv), vec![String::new()]);
+        }
+        assert_eq!(view(a, &conv), view(b, &conv));
+        assert_eq!(view(a, &conv), view(c, &conv));
+        // The deletion that was queued for C while it was off is delivered and
+        // confirmed like any other.
+        flush(a, c, true);
+        assert_eq!(deletion_progress(a, msg), (2, 2));
+    }
+
+    #[test]
+    fn delete_for_me_stays_on_this_device() {
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let conv = a.engine.ensure_dm(&b.emp).unwrap();
+        let one = a
+            .engine
+            .author(conv, EventKind::MessageCreated, msg("keep this"))
+            .unwrap();
+        let two = a
+            .engine
+            .author(conv, EventKind::MessageCreated, msg("hide this on B"))
+            .unwrap();
+        flush(a, b, true);
+        let events_before = log(b, &conv);
+        let unread = |n: &Node| -> i64 {
+            n.store
+                .with_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT unread_count FROM conversations WHERE conversation_id = ?1",
+                        params![conv],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        assert_eq!(unread(b), 2);
+
+        b.store
+            .with_tx(|tx| {
+                assert_eq!(deletions::hide(tx, &two.event.id, 5)?, Some(conv));
+                assert_eq!(
+                    deletions::hide(tx, &EventId::new(), 5)?,
+                    None,
+                    "no such message"
+                );
+                messages::refresh_last_message(tx, &conv)?;
+                messages::recompute_unread(tx, &conv, "QT-B")?;
+                Ok(())
+            })
+            .unwrap();
+        // Gone from B's view, search, unread count and preview ...
+        assert_eq!(texts(b, &conv), vec!["keep this"]);
+        assert!(b
+            .store
+            .with_conn(|c| messages::search(c, "hide", None, 10))
+            .unwrap()
+            .is_empty());
+        assert_eq!(unread(b), 1);
+        let last: EventId = b
+            .store
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT last_message_id FROM conversations WHERE conversation_id = ?1",
+                    params![conv],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(last, one.event.id);
+        // ... while nothing was written to the log, nothing is queued for anyone,
+        // and the sender still has both.
+        assert_eq!(log(b, &conv), events_before);
+        assert_eq!(b.engine.pending_count(), 0);
+        assert_eq!(texts(a, &conv), vec!["keep this", "hide this on B"]);
+        assert!(b
+            .store
+            .with_conn(|c| deletions::status(c, &two.event.id))
+            .unwrap()
+            .is_none());
+        // A later edit by the sender still arrives and still is not shown.
+        a.engine
+            .author(
+                conv,
+                EventKind::MessageEdited,
+                cbor::encode(&MessageEdited {
+                    message_id: two.event.id,
+                    text: "edited".into(),
+                    mentions: vec![],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        flush(a, b, true);
+        assert_eq!(texts(b, &conv), vec!["keep this"]);
+        assert_eq!(log(a, &conv), log(b, &conv));
     }
 }

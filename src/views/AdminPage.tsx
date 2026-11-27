@@ -324,7 +324,10 @@ function Employees({ act }: { act: Act }) {
   return (
     <>
       {editing && <EmployeeEditor key={editing.employee_id} employee={editing} act={act} onClose={() => setEditing(null)} />}
-      <Section title="Employees" description="Deactivating an employee disconnects all of their devices everywhere the directory reaches.">
+      <Section
+        title="Employees"
+        description="Deactivating an employee disconnects all of their devices everywhere the directory reaches. The Channels column decides who may create department channels; a channel's members are always the people of its department."
+      >
         <table className="w-full text-[13px]">
           <thead className="text-[12px] text-muted text-left">
             <tr className="[&>th]:py-1.5 [&>th]:font-medium">
@@ -333,6 +336,7 @@ function Employees({ act }: { act: Act }) {
               <th>Department</th>
               <th>Designation</th>
               <th>Status</th>
+              <th title="May create department channels">Channels</th>
               <th />
             </tr>
           </thead>
@@ -347,6 +351,26 @@ function Employees({ act }: { act: Act }) {
                 <td>{e.designation}</td>
                 <td>
                   <Badge tone={e.status === "active" ? "success" : "danger"}>{e.status}</Badge>
+                </td>
+                <td>
+                  {(() => {
+                    const allowed = directory.channel_grants.some((g) => g.employee_id === e.employee_id && g.revoked_ms == null);
+                    return (
+                      <label
+                        className="inline-flex items-center gap-1.5 text-[12px] text-muted"
+                        title="Whether this employee may create department channels. Taking it away does not remove channels they already created."
+                      >
+                        <input
+                          type="checkbox"
+                          data-channel-creator={e.employee_id}
+                          checked={allowed}
+                          disabled={!allowed && e.status !== "active"}
+                          onChange={() => void act(() => api.admin.setChannelCreator(e.employee_id, !allowed))}
+                        />
+                        {allowed ? "May create" : "No"}
+                      </label>
+                    );
+                  })()}
                 </td>
                 <td className="text-right whitespace-nowrap">
                   <Button size="sm" variant="ghost" onClick={() => setEditing(e)}>

@@ -38,6 +38,28 @@ expire.
 An administrator computer must be on for anyone to join. Switch "accept enrollment"
 off when you are not expecting anyone.
 
+## 2a. Department channels
+
+A department channel is a standing conversation for one department. Nobody manages
+its members: whoever the directory lists in the department is in the channel. When
+you move someone to another department under Administration ▸ Employees ▸ Edit, they
+join the channels of the new department, with their history, and stop receiving those
+of the old one. Deactivating someone takes them out of every channel.
+
+Who may *create* channels is your decision: tick **Channels** for that person under
+Administration ▸ Employees. Nobody has it by default, including administrators; tick
+your own row if you want to create channels yourself. Unticking it stops that person
+creating new channels and leaves the ones they created in place.
+
+Things to know before you rely on it:
+
+* You, as administrator, are in a channel only if you are in its department. Creating
+  a channel for another department does not let you read it.
+* Moving someone out does not remove what their computer already received.
+* A person who joins a department sees the channel's earlier messages, except those
+  written by people who have since left the department.
+* A channel cannot be renamed or removed in this version.
+
 ## 3. Removing access
 
 * **Revoke a device** (lost laptop): that device is refused by every other device.

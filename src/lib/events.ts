@@ -3,6 +3,8 @@ import type { CoreEvent } from "./types";
 import { useNetworkStore } from "../stores/network";
 import { useIdentityStore } from "../stores/identity";
 import { useChatStore } from "../stores/chat";
+import { useBroadcastStore } from "../stores/broadcasts";
+import { useNotificationStore } from "../stores/notifications";
 
 export const CORE_EVENT = "core://event";
 
@@ -21,6 +23,11 @@ export async function subscribeCoreEvents(): Promise<UnlistenFn> {
         break;
       case "config_changed":
         net.onConfig(payload.data);
+        // The bell follows the reaction-notification preference.
+        void useNotificationStore.getState().load();
+        break;
+      case "notifications_changed":
+        useNotificationStore.getState().onChanged(payload.data);
         break;
       case "devices_changed":
         net.onDevices(payload.data);
@@ -33,7 +40,11 @@ export async function subscribeCoreEvents(): Promise<UnlistenFn> {
         break;
       case "identity_changed":
         // Enrolling or leaving changes which conversations exist.
-        if (id.status?.state !== payload.data.state) void chat.load();
+        if (id.status?.state !== payload.data.state) {
+          void chat.load();
+          void useBroadcastStore.getState().load();
+          void useNotificationStore.getState().load();
+        }
         id.onStatus(payload.data);
         break;
       case "enrollments_changed":
@@ -47,6 +58,7 @@ export async function subscribeCoreEvents(): Promise<UnlistenFn> {
         break;
       case "messages_changed":
         chat.onMessagesChanged(payload.data.conversation_id);
+        useBroadcastStore.getState().onMessagesChanged(payload.data.conversation_id);
         break;
       case "typing":
         chat.onTyping(payload.data.conversation_id, payload.data.employee_id, payload.data.typing);

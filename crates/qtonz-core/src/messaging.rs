@@ -15,7 +15,7 @@ use qtonz_proto::events::{
 };
 use qtonz_proto::sync::{Ack, EventsBatch, SyncOffer};
 use qtonz_proto::{ConversationId, DeviceId, EmployeeId, EventId, Frame, FrameType};
-use qtonz_store::repo::{conversations, directory, events as events_repo, messages};
+use qtonz_store::repo::{channels, conversations, directory, events as events_repo, messages};
 use qtonz_sync::{SyncEngine, SyncError};
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,6 +89,13 @@ impl AppCore {
                     info!(peer = %from.short(), events = n, "sync: sending events the peer lacks");
                 }
                 self.send_batches(from, reply.batches).await;
+                // The offer showed that the peer holds a broadcast: its status changed.
+                for conv in &reply.changed {
+                    self.bus.emit(CoreEvent::MessagesChanged {
+                        conversation_id: conv.to_string(),
+                        new_messages: 0,
+                    });
+                }
                 // The peer holds something we do not: show it our side, once.
                 if reply.peer_ahead && !is_reply {
                     let back = self
@@ -107,6 +114,10 @@ impl AppCore {
     }
 
     pub(crate) async fn on_events(&self, from: DeviceId, batch: EventsBatch) {
+        let had_deletion = batch
+            .events
+            .iter()
+            .any(|e| e.kind == EventKind::MessageDeleted);
         let res = self
             .sync_run(move |s| s.receive_batch(from, &batch.events))
             .await;
@@ -162,6 +173,19 @@ impl AppCore {
                 conversation_id: conv.to_string(),
                 new_messages: out.new_messages as u32,
             });
+        }
+        // A message was deleted for everyone: its files go with it.
+        if had_deletion && self.purge_deleted_files().await > 0 {
+            for conv in &out.conversations {
+                self.bus.emit(CoreEvent::MessagesChanged {
+                    conversation_id: conv.to_string(),
+                    new_messages: 0,
+                });
+            }
+        }
+        // Somebody reacted to a message of ours.
+        if out.notifications > 0 {
+            self.emit_notifications(out.notifications).await;
         }
         for d in out.relay_targets {
             self.drain_queue(d).await;
@@ -260,7 +284,8 @@ impl AppCore {
         self.store
             .run(|c| {
                 Ok(c.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM conversations WHERE kind = 'group')",
+                    // Groups and broadcasts: everything that more than two people share.
+                    "SELECT EXISTS (SELECT 1 FROM conversations WHERE kind != 'dm')",
                     [],
                     |r| r.get::<_, bool>(0),
                 )?)
@@ -483,6 +508,8 @@ impl AppCore {
             cbor::encode(&body)?,
         )
         .await?;
+        // On this device the files of the message go at once.
+        self.purge_deleted_files().await;
         Ok(())
     }
 
@@ -541,25 +568,44 @@ impl AppCore {
     pub async fn conversations(&self) -> Vec<ConversationView> {
         let me = self.employee_id().map(|e| e.to_string());
         let me_q = me.clone().unwrap_or_default();
-        let (rows, users, read) = self
+        let (rows, users, read, channel_departments) = self
             .store
             .run(move |c| {
                 // A group shows up once its creating event has been applied.
+                // Broadcasts are not conversations to write in: they have their own
+                // list (`AppCore::broadcasts`).
                 let rows: Vec<_> = conversations::list(c)?
                     .into_iter()
-                    .filter(|r| r.kind != "group" || r.title.is_some())
+                    .filter(|r| !qtonz_store::repo::broadcasts::is_kind(&r.kind))
+                    // A group or a channel shows up once its creating event is applied.
+                    .filter(|r| {
+                        (r.kind != "group" && r.kind != channels::KIND) || r.title.is_some()
+                    })
                     .collect();
                 let mut read = std::collections::HashMap::new();
                 for r in &rows {
                     // "Read" in a group means read by every other member.
-                    let v = if r.kind == "group" {
+                    let v = if r.kind == "group" || r.kind == channels::KIND {
                         messages::read_by_all_others(c, &r.conversation_id, &me_q)?
                     } else {
                         messages::read_by_others(c, &r.conversation_id, &me_q)?
                     };
                     read.insert(r.conversation_id, v);
                 }
-                Ok((rows, directory::list_users(c)?, read))
+                // Channel -> the name of its department.
+                let departments = directory::list_departments(c)?;
+                let channel_departments: std::collections::HashMap<_, _> = channels::all(c)?
+                    .into_iter()
+                    .map(|(conv, d)| {
+                        let name = departments
+                            .iter()
+                            .find(|x| x.department_id == d)
+                            .map(|x| x.name.clone())
+                            .unwrap_or(d);
+                        (conv, name)
+                    })
+                    .collect();
+                Ok((rows, directory::list_users(c)?, read, channel_departments))
             })
             .await
             .unwrap_or_default();
@@ -587,6 +633,7 @@ impl AppCore {
                         .map(|u| u.display_name.clone())
                         .unwrap_or_else(|| p.clone()),
                     (None, Some(t)) => t.clone(),
+                    // Never a person's name: only a `dm` is titled after an employee.
                     (None, None) => "Conversation".into(),
                 };
                 let peer_connected = match &peer {
@@ -603,6 +650,8 @@ impl AppCore {
                     .map(|m| row.members.iter().any(|x| x == m))
                     .unwrap_or(false);
                 ConversationView {
+                    department_name: channel_departments.get(&row.conversation_id).cloned(),
+                    source: crate::source::of_kind(&row.kind).to_string(),
                     row,
                     peer_employee: peer,
                     display_title,

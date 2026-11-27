@@ -4,6 +4,8 @@ Decentralized, peer-to-peer internal messenger for Qtonz Infosoft Pvt Ltd. No ce
 
 **Current status: Phase 11 — packaging, built on Windows** (2026-11-14: Windows setup program and MSI with firewall rules, start at sign-in, optional signed updater, release workflow; macOS and Ubuntu packages are configured but have not been built). Installing and deploying: [docs/ops/deployment.md](docs/ops/deployment.md). Production testing (Phase 12) is in progress: results so far, all from one Windows PC, are in [tests/scenarios/RESULTS.md](tests/scenarios/RESULTS.md) and [docs/ops/security-checklist.md](docs/ops/security-checklist.md). Guides: [user](docs/user/user-guide.md), [administrator](docs/user/admin-guide.md). It has not been tested on two computers, on macOS or on Ubuntu, and is not a 1.0 release.
 
+**Enhancements in progress** ([docs/08-enhancements.md](docs/08-enhancements.md)): company and department broadcasts, Active Employees, reaction notifications, source badges, a full emoji picker, delete for me, and a startup screen, built one module at a time. Modules E1 (Active Employees), E2 (source badges: Direct / Group on the conversation list, header, search results and in notification wording) E3 (company-wide broadcast: a Broadcast screen, delivery and read status per recipient, `qtonz-cli broadcast ...`) E4 (broadcasts to departments and to chosen people, open to every employee) and E4b (department channels whose members follow the signed directory; creating one needs a permission an administrator grants) and E5 (up to ten files in a broadcast, no programs or scripts, fetched and verified like any attachment) were built on 2026-11-21, and E6 (a bell and a history of who reacted to your messages, with preferences and a sound) and E7 (a full emoji picker with search, recently used and skin tones, and Noto Color Emoji bundled so that emoji look the same; checked on Windows only) and E8 (delete for me; delete for everyone with the files and with a per-device status that claims only what has been confirmed) and E9 (a startup screen that shows the real start-up steps, opens the main screen without waiting for absent computers, and works offline; with it the Qtonz logo and a new application icon) on 2026-11-22. All nine modules are built; none has been run on a second computer or as an installed build. **The protocol version is now 3 (raised by E3 and again by E4b): these builds do not connect to earlier builds, so all computers are updated together** ([deployment](docs/ops/deployment.md) §8).
+
 New installations announce themselves to the office networks 192.168.2, 192.168.5, 10.5.50, 192.168.40, 192.168.50, 192.168.60 and 192.168.70 (each `/24`) in addition to their own network; the list is editable in Network Settings.
 
 Earlier: **Phase 10 — administration and diagnostics** (built 2026-11-14: organization policy that takes effect on every device, departments, remote reading of a device's security log by an administrator, diagnostics report).
@@ -26,6 +28,7 @@ Prerequisites: Rust stable (MSVC toolchain on Windows), Node 20+, and the [Tauri
 npm install
 cargo test --workspace --exclude qtonz-connect   # Rust unit tests (45 in Phase 2)
 npm run typecheck                                 # TypeScript
+npm test                                          # frontend logic tests (Node's test runner)
 npm run tauri dev                                 # desktop app with hot reload
 npm run tauri build                               # native installer for this OS
 ```
@@ -65,6 +68,9 @@ cargo run -p qtonz-cli -- backup now                # also: backup list, backup 
 cargo run -p qtonz-cli -- group create --name "Design" --member QT-0002 --member QT-0003   # prints the group id
 cargo run -p qtonz-cli -- group send <group-id> "hello team"
 cargo run -p qtonz-cli -- group info <group-id>     # also: group add|remove|leave|admin|rename
+cargo run -p qtonz-cli -- broadcast send "Office closed on Friday"   # to every active employee; --department DEV or --to QT-0002 narrow it; --file plan.pdf attaches files; also: broadcast list|status|read|react|delete
+cargo run -p qtonz-cli -- admin channel-creator QT-0002             # let an employee create department channels (--revoke takes it away)
+cargo run -p qtonz-cli -- channel create --department DEV --name "Releases"   # also: channel list, channel send <id> "text"
 cargo run -p qtonz-cli -- send-file QT-0002 ./plan.pdf --caption "Draft"   # or a conversation id; keeps serving the file for 30 s
 cargo run -p qtonz-cli -- files <conversation-id>   # files and whether they are on this device
 cargo run -p qtonz-cli -- fetch <message-id> <attachment-id>
@@ -108,4 +114,6 @@ See [docs/06-project-structure.md](docs/06-project-structure.md). In short: `cra
 
 ## Stack
 
-Tauri 2 · Rust (tokio, rustls, rusqlite, ed25519-dalek) · React 18 + TypeScript · Tailwind CSS · SQLite
+Tauri 2 · Rust (tokio, rustls, rusqlite, ed25519-dalek) · React 19 + TypeScript · Tailwind CSS · SQLite
+
+Bundled third-party material: Noto Color Emoji (SIL Open Font License 1.1) and the emoji list of `@emoji-mart/data` (MIT); the licence texts are in `public/licenses/` and ship with the application.

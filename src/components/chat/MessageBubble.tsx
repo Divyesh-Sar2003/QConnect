@@ -4,6 +4,7 @@ import { Check, CheckCheck, Clock, CornerUpLeft, Pencil, SmilePlus, Star, Trash2
 import { formatTime } from "../../lib/format";
 import type { MessageRow } from "../../lib/types";
 import { EmojiPicker, QUICK_REACTIONS } from "./EmojiPicker";
+import { DeletionProgress } from "./DeletionProgress";
 import { AttachmentView } from "./AttachmentView";
 
 export interface BubbleActions {
@@ -92,6 +93,7 @@ export const MessageBubble = memo(function MessageBubble({
   actions: BubbleActions;
 }) {
   const [picker, setPicker] = useState(false);
+  const [pickerUp, setPickerUp] = useState(false);
   const deleted = m.deleted_ms != null;
   const reactions = groupReactions(m);
 
@@ -111,7 +113,7 @@ export const MessageBubble = memo(function MessageBubble({
               picker && "!flex",
             )}
           >
-            {QUICK_REACTIONS.slice(0, 4).map((e) => (
+            {QUICK_REACTIONS.slice(0, 6).map((e) => (
               <button
                 key={e}
                 type="button"
@@ -128,7 +130,15 @@ export const MessageBubble = memo(function MessageBubble({
                 {e}
               </button>
             ))}
-            <IconButton title="More reactions" onClick={() => setPicker((p) => !p)}>
+            <IconButton
+              title="More reactions"
+              onClick={() => {
+                // Open towards the side of the window that has room for it.
+                const at = document.querySelector(`[data-mid="${m.message_id}"]`)?.getBoundingClientRect().top ?? 0;
+                setPickerUp(at > window.innerHeight * 0.55);
+                setPicker((p) => !p);
+              }}
+            >
               <SmilePlus size={15} />
             </IconButton>
             <IconButton title="Reply" onClick={() => actions.onReply(m)}>
@@ -142,16 +152,20 @@ export const MessageBubble = memo(function MessageBubble({
                 <Pencil size={14} />
               </IconButton>
             )}
-            {(mine || canModerate) && (
-              <IconButton
-                title={mine ? "Delete for everyone" : "Delete for everyone (as group administrator)"}
-                onClick={() => actions.onDelete(m)}
-              >
-                <Trash2 size={14} className="text-danger" />
-              </IconButton>
-            )}
+            <IconButton
+              title={
+                mine
+                  ? "Delete: for me or for everyone"
+                  : canModerate
+                    ? "Delete: for me, or for everyone as group administrator"
+                    : "Delete for me"
+              }
+              onClick={() => actions.onDelete(m)}
+            >
+              <Trash2 size={14} className="text-danger" />
+            </IconButton>
             {picker && (
-              <div className={clsx("absolute top-9 z-20", mine ? "right-0" : "left-0")}>
+              <div className={clsx("absolute z-20", pickerUp ? "bottom-9" : "top-9", mine ? "right-0" : "left-0")}>
                 <EmojiPicker
                   onClose={() => setPicker(false)}
                   onPick={(e) => {
@@ -193,7 +207,15 @@ export const MessageBubble = memo(function MessageBubble({
           )}
           {!deleted && m.attachments.map((a) => <AttachmentView key={a.attachment_id} a={a} mine={mine} />)}
           {deleted ? (
-            <span className="italic">This message was deleted</span>
+            <span className="italic">
+              This message was deleted
+              {m.deletion_targets > 0 && (
+                <>
+                  {" · "}
+                  <DeletionProgress messageId={m.message_id} targets={m.deletion_targets} confirmed={m.deletion_confirmed} />
+                </>
+              )}
+            </span>
           ) : m.text ? (
             <span className="selectable whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
               <TextWithMentions text={m.text} names={m.mentions.map(realNameOf)} mine={mine} />

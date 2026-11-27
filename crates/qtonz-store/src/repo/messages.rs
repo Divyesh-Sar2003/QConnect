@@ -53,8 +53,8 @@ pub fn insert(conn: &Connection, m: &NewMessage<'_>) -> Result<bool, StoreError>
 pub fn refresh_last_message(conn: &Connection, conv: &ConversationId) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE conversations SET
-           last_message_id = (SELECT message_id FROM messages WHERE conversation_id = ?1 ORDER BY lamport DESC, created_ms DESC, message_id DESC LIMIT 1),
-           last_message_ms = (SELECT created_ms FROM messages WHERE conversation_id = ?1 ORDER BY lamport DESC, created_ms DESC, message_id DESC LIMIT 1)
+           last_message_id = (SELECT m.message_id FROM messages m WHERE m.conversation_id = ?1 AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id) ORDER BY m.lamport DESC, m.created_ms DESC, m.message_id DESC LIMIT 1),
+           last_message_ms = (SELECT m.created_ms FROM messages m WHERE m.conversation_id = ?1 AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id) ORDER BY m.lamport DESC, m.created_ms DESC, m.message_id DESC LIMIT 1)
          WHERE conversation_id = ?1",
         params![conv],
     )?;
@@ -189,7 +189,8 @@ pub fn recompute_unread(
 ) -> Result<u32, StoreError> {
     let marker = read_marker(conn, conv, me)?;
     let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND deleted_ms IS NULL AND sender_employee != ?2 AND lamport > ?3",
+        "SELECT COUNT(*) FROM messages m WHERE m.conversation_id = ?1 AND m.deleted_ms IS NULL AND m.sender_employee != ?2 AND m.lamport > ?3
+           AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)",
         params![conv, me, marker as i64],
         |r| r.get(0),
     )?;
@@ -266,6 +267,11 @@ pub struct MessageRow {
     pub mentions: Vec<String>,
     /// Files sent with the message (empty once the message is deleted).
     pub attachments: Vec<super::attachments::AttachmentRow>,
+    /// For a message this device deleted for everyone: the other devices the
+    /// deletion was sent to, and how many of them have confirmed it. Both are 0 for
+    /// every other message, including one somebody else deleted.
+    pub deletion_targets: u32,
+    pub deletion_confirmed: u32,
 }
 
 /// One attachment row's local state: (file, message, state, path, sniffed type, verified).
@@ -392,7 +398,9 @@ const ROW_COLUMNS: &str = "m.message_id, m.conversation_id, m.sender_employee, m
         (SELECT COUNT(*) FROM message_receipts r WHERE r.message_id = m.message_id),
         (SELECT p.sender_employee FROM messages p WHERE p.message_id = m.reply_to),
         (SELECT p.text FROM messages p WHERE p.message_id = m.reply_to),
-        m.mentions";
+        m.mentions,
+        (SELECT COUNT(*) FROM deletion_targets t JOIN message_deletions d ON d.event_id = t.event_id WHERE d.message_id = m.message_id),
+        (SELECT COUNT(*) FROM deletion_targets t JOIN message_deletions d ON d.event_id = t.event_id WHERE d.message_id = m.message_id AND t.confirmed_ms IS NOT NULL)";
 
 fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
@@ -417,6 +425,8 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
             .and_then(|j| serde_json::from_str(&j).ok())
             .unwrap_or_default(),
         attachments: vec![],
+        deletion_targets: r.get::<_, i64>(16)? as u32,
+        deletion_confirmed: r.get::<_, i64>(17)? as u32,
     })
 }
 
@@ -450,6 +460,7 @@ pub fn list(
     let sql = format!(
         "SELECT {ROW_COLUMNS} FROM messages m
          WHERE m.conversation_id = ?1 AND (?2 IS NULL OR m.lamport < ?2)
+           AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)
          ORDER BY m.lamport DESC, m.created_ms DESC, m.message_id DESC LIMIT ?3"
     );
     let mut st = conn.prepare_cached(&sql)?;
@@ -490,7 +501,9 @@ pub fn set_starred(conn: &Connection, id: &EventId, starred: bool) -> Result<boo
 pub fn starred(conn: &Connection, limit: u32) -> Result<Vec<MessageRow>, StoreError> {
     let sql = format!(
         "SELECT {ROW_COLUMNS} FROM messages m
-         WHERE m.is_starred = 1 AND m.deleted_ms IS NULL ORDER BY m.created_ms DESC LIMIT ?1"
+         WHERE m.is_starred = 1 AND m.deleted_ms IS NULL
+           AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)
+         ORDER BY m.created_ms DESC LIMIT ?1"
     );
     let mut st = conn.prepare_cached(&sql)?;
     let mut rows: Vec<MessageRow> = st
@@ -526,6 +539,11 @@ pub struct SearchHit {
     pub message: MessageRow,
     /// Excerpt with the matched words wrapped in U+0001 … U+0002.
     pub snippet: String,
+    /// Kind of the conversation the message is in (`dm`, `group`, …), so that a
+    /// result can say where it comes from without a second lookup.
+    pub conversation_kind: String,
+    /// The stored title: a group's name; `None` for a direct conversation.
+    pub conversation_title: Option<String>,
 }
 
 /// Turn free text into an FTS5 query: every word must match, the last one as a
@@ -559,21 +577,33 @@ pub fn search(
         return Ok(vec![]);
     };
     let sql = format!(
-        "SELECT {ROW_COLUMNS}, snippet(messages_fts, 0, char(1), char(2), char(8230), 14)
+        "SELECT {ROW_COLUMNS}, snippet(messages_fts, 0, char(1), char(2), char(8230), 14), c.kind, c.title
          FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+         JOIN conversations c ON c.conversation_id = m.conversation_id
          WHERE messages_fts MATCH ?1 AND m.deleted_ms IS NULL AND (?2 IS NULL OR m.conversation_id = ?2)
+           AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)
          ORDER BY m.created_ms DESC LIMIT ?3"
     );
     let mut st = conn.prepare_cached(&sql)?;
-    let pairs: Vec<(MessageRow, String)> = st
-        .query_map(params![q, conv, limit], |r| Ok((map_row(r)?, r.get(16)?)))?
+    type Extra = (String, String, Option<String>);
+    let pairs: Vec<(MessageRow, Extra)> = st
+        .query_map(params![q, conv, limit], |r| {
+            Ok((map_row(r)?, (r.get(18)?, r.get(19)?, r.get(20)?)))
+        })?
         .collect::<Result<_, _>>()?;
-    let (mut rows, snippets): (Vec<MessageRow>, Vec<String>) = pairs.into_iter().unzip();
+    let (mut rows, extras): (Vec<MessageRow>, Vec<Extra>) = pairs.into_iter().unzip();
     load_reactions(conn, &mut rows)?;
     Ok(rows
         .into_iter()
-        .zip(snippets)
-        .map(|(message, snippet)| SearchHit { message, snippet })
+        .zip(extras)
+        .map(
+            |(message, (snippet, conversation_kind, conversation_title))| SearchHit {
+                message,
+                snippet,
+                conversation_kind,
+                conversation_title,
+            },
+        )
         .collect())
 }
 

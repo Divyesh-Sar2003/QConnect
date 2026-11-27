@@ -1,13 +1,16 @@
 import { clsx } from "clsx";
 import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router";
 import { BellOff, Check, Pin, Search, SquarePen, Star, Users, X } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
 import { formatListTime } from "../../lib/format";
-import type { ConversationView, MessageRow, SearchHit } from "../../lib/types";
+import type { ConversationView, MessageRow, MessageSource, SearchHit } from "../../lib/types";
 import { employeePresence, useChatStore } from "../../stores/chat";
 import { useIdentityStore } from "../../stores/identity";
 import { Button, Input } from "../ui";
 import { Avatar, PresenceMenu } from "./Avatar";
+import { SourceBadge, sourceOfKind } from "./SourceBadge";
+import { NewChannelForm } from "./NewChannelForm";
 
 const TITLES: Record<string, string> = {
   all: "All Messages",
@@ -22,7 +25,7 @@ const EMPTY_TEXT: Record<string, string> = {
   unread: "Nothing unread.",
   starred: "No starred messages. Stars stay on this device.",
   dm: "No direct messages yet.",
-  groups: "No groups yet. Create one with the pencil button.",
+  groups: "No groups or department channels yet. Create a group with the pencil button.",
 };
 
 /** Render an FTS snippet: matched words sit between U+0001 and U+0002. */
@@ -67,6 +70,12 @@ export function ConversationList({ filter }: { filter: string }) {
   const [shareHistory, setShareHistory] = useState(false);
   const [creating, setCreating] = useState(false);
   const createGroup = useChatStore((s) => s.createGroup);
+  const navigate = useNavigate();
+  const [channelMode, setChannelMode] = useState(false);
+  // The channel permission, as the signed directory on this computer states it.
+  const canCreateChannel = useIdentityStore(
+    (s) => s.directory?.channel_grants.some((g) => g.employee_id === s.status?.employee_id && g.revoked_ms == null) ?? false,
+  );
 
   useEffect(() => {
     if (filter === "starred") void loadStarred();
@@ -98,6 +107,9 @@ export function ConversationList({ filter }: { filter: string }) {
     employeeId === me ? "You" : (employees?.find((e) => e.employee_id === employeeId)?.display_name ?? employeeId);
   const titleOf = (conversationId: string) =>
     conversations.find((c) => c.conversation_id === conversationId)?.display_title ?? "Conversation";
+  /** Source of a message shown outside its conversation; `unknown` if the conversation is not listed. */
+  const sourceOf = (conversationId: string): MessageSource =>
+    conversations.find((c) => c.conversation_id === conversationId)?.source ?? "unknown";
 
   const shown = useMemo(() => {
     switch (filter) {
@@ -106,7 +118,7 @@ export function ConversationList({ filter }: { filter: string }) {
       case "dm":
         return conversations.filter((c) => c.kind === "dm");
       case "groups":
-        return conversations.filter((c) => c.kind === "group");
+        return conversations.filter((c) => c.kind === "group" || c.kind === "channel");
       default:
         return conversations;
     }
@@ -149,14 +161,17 @@ export function ConversationList({ filter }: { filter: string }) {
       {picking ? (
         <>
           <div className="px-4 pb-2 flex gap-1.5">
-            {(["Direct message", "Group"] as const).map((label, i) => (
+            {(canCreateChannel ? (["Direct message", "Group", "Channel"] as const) : (["Direct message", "Group"] as const)).map((label, i) => (
               <button
                 key={label}
                 type="button"
-                onClick={() => setGroupMode(i === 1)}
+                onClick={() => {
+                  setGroupMode(i === 1);
+                  setChannelMode(i === 2);
+                }}
                 className={clsx(
                   "flex-1 h-8 rounded-lg text-[12.5px] font-medium border",
-                  groupMode === (i === 1)
+                  (channelMode ? 2 : groupMode ? 1 : 0) === i
                     ? "border-brand-500 bg-brand-500/10 text-brand-500"
                     : "border-[var(--border-strong)] text-muted hover:bg-[var(--surface-2)]",
                 )}
@@ -165,6 +180,14 @@ export function ConversationList({ filter }: { filter: string }) {
               </button>
             ))}
           </div>
+          {channelMode && (
+            <NewChannelForm
+              onCreated={() => {
+                setPicking(false);
+                setChannelMode(false);
+              }}
+            />
+          )}
           {groupMode && (
             <div className="px-4 pb-2 flex flex-col gap-2">
               <Input placeholder="Group name" maxLength={80} value={groupName} onChange={(e) => setGroupName(e.target.value)} />
@@ -180,7 +203,7 @@ export function ConversationList({ filter }: { filter: string }) {
               </label>
             </div>
           )}
-          <div className="px-4 pb-2">
+          <div className={clsx("px-4 pb-2", channelMode && "hidden")}>
             <Input
               autoFocus={!groupMode}
               placeholder="Name, employee ID or department"
@@ -220,7 +243,7 @@ export function ConversationList({ filter }: { filter: string }) {
                   </button>
                 );
               })}
-            {!groupMode && (
+            {!groupMode && !channelMode && (
               <>
             {people.length === 0 && (
               <div className="px-4 py-8 text-center text-[12.5px] text-muted">
@@ -310,10 +333,20 @@ export function ConversationList({ filter }: { filter: string }) {
                 {hits.map((h) => (
                   <MessageItem
                     key={h.message.message_id}
-                    title={titleOf(h.message.conversation_id)}
+                    title={
+                      h.conversation_kind.startsWith("broadcast_")
+                        ? "Broadcast"
+                        : (h.conversation_title ?? titleOf(h.message.conversation_id))
+                    }
+                    source={sourceOfKind(h.conversation_kind)}
                     who={nameOf(h.message.sender_employee)}
                     time={h.message.created_ms}
-                    onClick={() => void open(h.message.conversation_id, h.message.message_id)}
+                    onClick={() =>
+                      // A broadcast is not a conversation to write in: it opens in its own screen.
+                      h.conversation_kind.startsWith("broadcast_")
+                        ? void navigate("/broadcasts", { state: { focus: h.message.conversation_id } })
+                        : void open(h.message.conversation_id, h.message.message_id)
+                    }
                   >
                     <Snippet text={h.snippet} />
                   </MessageItem>
@@ -326,6 +359,7 @@ export function ConversationList({ filter }: { filter: string }) {
                   <MessageItem
                     key={m.message_id}
                     title={titleOf(m.conversation_id)}
+                    source={sourceOf(m.conversation_id)}
                     who={nameOf(m.sender_employee)}
                     time={m.created_ms}
                     starred
@@ -346,7 +380,7 @@ export function ConversationList({ filter }: { filter: string }) {
                     me={me}
                     typing={Object.keys(typing[c.conversation_id] ?? {}).some((e) => e !== me)}
                     presence={employeePresence(peers, c.peer_employee)}
-                    lastSenderName={c.kind === "group" && c.last_sender ? nameOf(c.last_sender) : undefined}
+                    lastSenderName={(c.kind === "group" || c.kind === "channel") && c.last_sender ? nameOf(c.last_sender) : undefined}
                     onClick={() => void open(c.conversation_id)}
                   />
                 ))}
@@ -388,7 +422,9 @@ function ConversationItem({
           // A message without text that is not deleted is a file.
           c.last_text == null ? "This message was deleted" : c.last_text === "" ? "📎 File" : c.last_text
         }`
-      : c.kind === "group" && !c.i_am_member
+      : c.kind === "channel" && !c.i_am_member
+        ? "You are no longer in this department"
+        : c.kind === "group" && !c.i_am_member
         ? "You are no longer a member"
         : "No messages yet";
   return (
@@ -406,6 +442,7 @@ function ConversationItem({
           <span className={clsx("flex-1 truncate text-[13.5px]", c.unread_count > 0 ? "font-semibold" : "font-medium")}>
             {c.display_title}
           </span>
+          <SourceBadge source={c.source} />
           {c.is_pinned && <Pin size={12} className="text-faint shrink-0" />}
           {c.is_muted && <BellOff size={12} className="text-faint shrink-0" />}
           <span className="text-[11px] text-faint shrink-0">{formatListTime(c.last_message_ms)}</span>
@@ -437,6 +474,7 @@ function ConversationItem({
 
 function MessageItem({
   title,
+  source,
   who,
   time,
   starred,
@@ -444,6 +482,7 @@ function MessageItem({
   children,
 }: {
   title: string;
+  source: MessageSource;
   who: string;
   time: number;
   starred?: boolean;
@@ -454,7 +493,9 @@ function MessageItem({
     <button type="button" onClick={onClick} className="w-full px-2.5 py-2 rounded-xl text-left hover:bg-[var(--surface-2)]">
       <span className="flex items-center gap-1.5">
         {starred && <Star size={12} className="fill-warning text-warning shrink-0" />}
-        <span className="flex-1 truncate text-[12.5px] font-medium">{title}</span>
+        <span className="min-w-0 truncate text-[12.5px] font-medium">{title}</span>
+        <SourceBadge source={source} />
+        <span className="flex-1" />
         <span className="text-[11px] text-faint shrink-0">{formatListTime(time)}</span>
       </span>
       <span className="block mt-0.5 text-[12.5px] text-muted line-clamp-2 break-words">

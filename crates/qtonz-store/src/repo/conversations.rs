@@ -41,6 +41,18 @@ pub fn ensure_dm(
     Ok(())
 }
 
+/// The stored title: a group's or a channel's name.
+pub fn title(conn: &Connection, conv: &ConversationId) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT title FROM conversations WHERE conversation_id = ?1",
+            params![conv],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 pub fn is_member(
     conn: &Connection,
     conv: &ConversationId,
@@ -117,7 +129,9 @@ pub fn bump_lamport(
 pub struct ConversationRow {
     #[ts(type = "string")]
     pub conversation_id: ConversationId,
-    /// `dm` | `group`
+    /// `dm` | `group` today; `broadcast_all` | `broadcast_dept` | `broadcast_custom`
+    /// are reserved for the broadcast modules. Anything else was written by a newer
+    /// build and is shown as "Other", never as a direct conversation.
     pub kind: String,
     pub title: Option<String>,
     pub members: Vec<String>,
