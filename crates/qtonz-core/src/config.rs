@@ -111,12 +111,35 @@ impl Default for AppConfig {
     }
 }
 
+/// Longest device name the configuration accepts, in characters.
+pub const DEVICE_NAME_MAX: usize = 48;
+
 pub fn default_device_name() -> String {
-    hostname::get()
-        .ok()
-        .and_then(|h| h.into_string().ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "qtonz-device".to_string())
+    device_name_from_host(
+        hostname::get()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .as_deref(),
+    )
+}
+
+/// The device name proposed for a host name. A host name may be longer than a
+/// device name may be (macOS and Linux allow far more than 48 characters); a default
+/// that the configuration then refuses would stop every later change of settings.
+fn device_name_from_host(host: Option<&str>) -> String {
+    let name: String = host
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(DEVICE_NAME_MAX)
+        .collect();
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        "qtonz-device".to_string()
+    } else {
+        name
+    }
 }
 
 impl AppConfig {
@@ -193,7 +216,7 @@ impl AppConfig {
                 field: "device_name".into(),
                 message: "device name is empty".into(),
             });
-        } else if self.device_name.chars().count() > 48 {
+        } else if self.device_name.chars().count() > DEVICE_NAME_MAX {
             issues.push(ConfigIssue {
                 field: "device_name".into(),
                 message: "device name is longer than 48 characters".into(),
@@ -206,6 +229,24 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_host_name_gives_a_device_name_the_configuration_accepts() {
+        let long = format!("{}.local", "build-machine-".repeat(8));
+        let name = device_name_from_host(Some(&long));
+        assert_eq!(name.chars().count(), DEVICE_NAME_MAX);
+        let cfg = AppConfig {
+            device_name: name,
+            ..AppConfig::default()
+        };
+        assert!(cfg.validate().iter().all(|i| i.field != "device_name"));
+        assert_eq!(
+            device_name_from_host(Some("  RECEPTION-PC ")),
+            "RECEPTION-PC"
+        );
+        assert_eq!(device_name_from_host(Some("   ")), "qtonz-device");
+        assert_eq!(device_name_from_host(None), "qtonz-device");
+    }
 
     #[test]
     fn load_creates_default_then_roundtrips() {

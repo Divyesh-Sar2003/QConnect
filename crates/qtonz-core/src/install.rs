@@ -81,10 +81,14 @@ pub fn install_kind(
     if text.contains("/target/debug/") || text.contains("/target/release/") {
         return InstallKind::Development;
     }
-    let dir = exe.parent().unwrap_or(Path::new(""));
     match os {
         "windows" => {
-            if exists(&dir.join("uninstall.exe")) {
+            // Built from the text, not with `Path::join`: the answer for a Windows
+            // path must not depend on the system this code runs on (the tests run
+            // on every platform, and `\` separates folders only on Windows).
+            let raw = exe.to_string_lossy();
+            let folder = raw.rfind(['\\', '/']).map(|i| &raw[..i]).unwrap_or("");
+            if exists(Path::new(&format!("{folder}\\uninstall.exe"))) {
                 InstallKind::WindowsSetup
             } else if text.contains("/program files") {
                 InstallKind::WindowsMsi
