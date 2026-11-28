@@ -6,6 +6,9 @@ interface UiState {
   theme: Theme;
   setTheme: (t: Theme) => void;
   applyTheme: () => void;
+  /** Goes up by one on every "Refresh"; screens that fetch for themselves depend on it. */
+  refreshTick: number;
+  bumpRefresh: () => void;
 }
 
 export const useUiStore = create<UiState>((set, get) => ({
@@ -15,4 +18,6 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({ theme });
   },
   applyTheme: () => applyThemeToDocument(get().theme),
+  refreshTick: 0,
+  bumpRefresh: () => set((s) => ({ refreshTick: s.refreshTick + 1 })),
 }));

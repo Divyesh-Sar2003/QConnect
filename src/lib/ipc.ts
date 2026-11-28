@@ -37,6 +37,9 @@ function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 /** Typed wrappers — one per Tauri command (`area_verb`). */
 export const api = {
   appInfo: () => call<AppInfo>("app_info"),
+  /** Profile: installation details and device identity, both read-only (module F6). */
+  installationInfo: () => call<T.InstallationInfo>("installation_info"),
+  deviceIdentity: () => call<T.DeviceIdentityInfo>("device_identity"),
 
   /** Self-update from an internal server; `supported` is false in ordinary builds. */
   update: {
@@ -83,6 +86,8 @@ export const api = {
       call<string>("org_export_key", { passphrase, path }),
     enrollStart: (req: T.JoinRequest) => call<void>("enroll_start", { req }),
     enrollCancel: () => call<void>("enroll_cancel"),
+    /** Change your own display name (module F7). Rejects with the reason when it is refused. */
+    changeDisplayName: (name: string) => call<void>("identity_change_display_name", { name }),
     connectedPeers: () => call<T.ConnectedPeer[]>("peers_connected"),
     directory: () => call<T.DirectoryView>("directory_view"),
     /** Every active employee with live presence, last seen and devices. */
@@ -109,7 +114,13 @@ export const api = {
     /** Grant or withdraw the permission to create department channels. */
     setChannelCreator: (employeeId: string, allowed: boolean) =>
       call<void>("admin_set_channel_creator", { employeeId, allowed }),
+    /** Display-name changes this device has received, newest first. */
+    nameChanges: (limit = 200) => call<T.NameChangeView[]>("admin_name_changes", { limit }),
+    /** Make this administrator device the one that allocates employee IDs. */
+    takeRegistrationAuthority: () => call<void>("admin_take_registration_authority"),
     policy: () => call<T.PolicyBundle>("policy_current"),
+    /** Set or replace the settings password; resolves to the new policy version. */
+    setSettingsPassword: (password: string) => call<number>("admin_set_settings_password", { password }),
     /** Signs and publishes; resolves to the new version. */
     publishPolicy: (bundle: T.PolicyBundle) => call<number>("admin_publish_policy", { bundle }),
     /** Read a connected device's security log. That device records the read. */
@@ -186,6 +197,8 @@ export const api = {
       call<string>("messages_send", { conversationId, text, replyTo, mentions }),
     edit: (conversationId: string, messageId: string, text: string) =>
       call<void>("messages_edit", { conversationId, messageId, text }),
+    /** Every text the message has had, oldest first; empty if it was never edited. */
+    history: (messageId: string) => call<T.MessageRevision[]>("messages_history", { messageId }),
     /** Delete for everyone: the author, or in a group one of its administrators. */
     delete: (conversationId: string, messageId: string) =>
       call<void>("messages_delete", { conversationId, messageId }),
@@ -245,6 +258,16 @@ export const api = {
     /** Rejects with `ConfigIssue[]` when validation fails. */
     update: (config: AppConfig) => call<AppConfig>("config_update", { config }),
     validate: (config: AppConfig) => call<ConfigIssue[]>("config_validate", { config }),
+  },
+
+  /** Module F2: the administrator session that opens Network Settings and Network Devices. */
+  lock: {
+    status: () => call<T.SettingsLockStatus>("settings_lock_status"),
+    /** Rejects with a message on a wrong password or during a waiting time. */
+    unlock: (password: string) => call<T.SettingsLockStatus>("settings_unlock", { password }),
+    lockNow: () => call<T.SettingsLockStatus>("settings_lock_now"),
+    /** Activity on a guarded screen: renews an open session, never opens one. */
+    touch: () => call<T.SettingsLockStatus>("settings_lock_touch"),
   },
 };
 

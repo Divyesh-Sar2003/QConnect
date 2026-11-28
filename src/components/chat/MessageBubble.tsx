@@ -6,10 +6,16 @@ import type { MessageRow } from "../../lib/types";
 import { EmojiPicker, QUICK_REACTIONS } from "./EmojiPicker";
 import { DeletionProgress } from "./DeletionProgress";
 import { AttachmentView } from "./AttachmentView";
+import { InlineEditor } from "./EditHistory";
 
 export interface BubbleActions {
   onReply: (m: MessageRow) => void;
   onEdit: (m: MessageRow) => void;
+  /** Save the inline edit; resolves to an error text, or null when accepted. */
+  onSaveEdit: (m: MessageRow, text: string) => Promise<string | null>;
+  onCancelEdit: () => void;
+  /** Show the earlier texts of an edited message. */
+  onHistory: (m: MessageRow) => void;
   onDelete: (m: MessageRow) => void;
   onReact: (m: MessageRow, emoji: string, remove: boolean) => void;
   onStar: (m: MessageRow) => void;
@@ -75,7 +81,10 @@ export const MessageBubble = memo(function MessageBubble({
   senderName,
   canModerate = false,
   realNameOf,
+  editing = false,
 }: {
+  /** This message is being edited in place (module F4). */
+  editing?: boolean;
   /** Directory name of an employee (never "You"): how mentions are written. */
   realNameOf: (employeeId: string) => string;
   /** Shown above the bubble: the sender, in a group, at the start of their run. */
@@ -105,7 +114,7 @@ export const MessageBubble = memo(function MessageBubble({
       <div className={clsx("relative max-w-[72%] min-w-0 flex flex-col", mine ? "items-end" : "items-start")}>
         {senderName && <span className="ml-3 mb-0.5 text-[11.5px] font-medium text-muted">{senderName}</span>}
         {/* Hover actions */}
-        {!deleted && (
+        {!deleted && !editing && (
           <div
             className={clsx(
               "absolute -top-7 z-10 hidden group-hover:flex items-center gap-0.5 rounded-lg bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] px-1 py-0.5",
@@ -148,7 +157,7 @@ export const MessageBubble = memo(function MessageBubble({
               <Star size={15} className={m.is_starred ? "fill-warning text-warning" : undefined} />
             </IconButton>
             {mine && (
-              <IconButton title="Edit" onClick={() => actions.onEdit(m)}>
+              <IconButton title={m.text ? "Edit" : "Edit (this message has no text)"} onClick={() => m.text && actions.onEdit(m)}>
                 <Pencil size={14} />
               </IconButton>
             )}
@@ -216,6 +225,13 @@ export const MessageBubble = memo(function MessageBubble({
                 </>
               )}
             </span>
+          ) : editing ? (
+            <InlineEditor
+              initial={m.text ?? ""}
+              tone={mine ? "mine" : "plain"}
+              onSave={(text) => actions.onSaveEdit(m, text)}
+              onCancel={actions.onCancelEdit}
+            />
           ) : m.text ? (
             <span className="selectable whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
               <TextWithMentions text={m.text} names={m.mentions.map(realNameOf)} mine={mine} />
@@ -228,7 +244,17 @@ export const MessageBubble = memo(function MessageBubble({
             )}
           >
             {m.is_starred && <Star size={10} className="fill-current" />}
-            {m.edited_ms != null && !deleted && <span title={new Date(m.edited_ms).toLocaleString()}>edited</span>}
+            {m.edited_ms != null && !deleted && (
+              <button
+                type="button"
+                data-testid="edited-mark"
+                className="underline-offset-2 hover:underline"
+                title={`Edited ${new Date(m.edited_ms).toLocaleString()} · click for the edit history`}
+                onClick={() => actions.onHistory(m)}
+              >
+                (Edited)
+              </button>
+            )}
             <span title={new Date(m.created_ms).toLocaleString()}>{formatTime(m.created_ms)}</span>
             {mine && !deleted && <Receipt m={m} readByOthers={readByOthers} />}
           </span>

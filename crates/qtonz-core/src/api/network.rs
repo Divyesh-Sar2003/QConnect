@@ -40,6 +40,10 @@ pub struct NetworkStatus {
     pub active_transfers: u32,
     #[ts(type = "number")]
     pub uptime_secs: u64,
+    /// Cut down for a locked device: addresses, interface names, ports and device
+    /// counts are withheld (see `crate::lock`).
+    #[serde(default)]
+    pub restricted: bool,
 }
 
 pub struct StatusInputs<'a> {
@@ -74,5 +78,6 @@ pub fn compute_status(input: StatusInputs<'_>) -> NetworkStatus {
         pending_messages: 0,
         active_transfers: 0,
         uptime_secs: input.uptime_secs,
+        restricted: false,
     }
 }

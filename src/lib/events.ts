@@ -5,6 +5,7 @@ import { useIdentityStore } from "../stores/identity";
 import { useChatStore } from "../stores/chat";
 import { useBroadcastStore } from "../stores/broadcasts";
 import { useNotificationStore } from "../stores/notifications";
+import { useLockStore } from "../stores/lock";
 
 export const CORE_EVENT = "core://event";
 
@@ -25,6 +26,9 @@ export async function subscribeCoreEvents(): Promise<UnlistenFn> {
         net.onConfig(payload.data);
         // The bell follows the reaction-notification preference.
         void useNotificationStore.getState().load();
+        break;
+      case "settings_lock":
+        useLockStore.getState().onStatus(payload.data);
         break;
       case "notifications_changed":
         useNotificationStore.getState().onChanged(payload.data);

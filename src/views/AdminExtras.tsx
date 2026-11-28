@@ -5,6 +5,7 @@ import { Badge, Button, Field, Input, Section, Toggle } from "../components/ui";
 import { api, errorMessage } from "../lib/ipc";
 import { formatClock } from "../lib/format";
 import type { AuditRow, DeviceView, EmployeeRecord, PolicyBundle } from "../lib/types";
+import { useLockStore } from "../stores/lock";
 import { useIdentityStore } from "../stores/identity";
 
 export type Act = (f: () => Promise<unknown>, done?: string) => Promise<void>;
@@ -190,6 +191,19 @@ export function PolicyEditor({ act }: { act: Act }) {
   const [p, setP] = useState<PolicyBundle | null>(null);
   const [networks, setNetworks] = useState("");
   const [seeds, setSeeds] = useState("");
+  const passwordSet = useLockStore((s) => s.status?.password_set ?? false);
+  const [pw, setPw] = useState("");
+  const [pw2, setPw2] = useState("");
+  const pwProblem =
+    pw.length === 0
+      ? undefined
+      : pw.length < 10
+        ? "At least 10 characters."
+        : pw.length > 128
+          ? "At most 128 characters."
+          : pw.trim() !== pw
+            ? "Must not begin or end with a space."
+            : undefined;
 
   useEffect(() => {
     api.admin.policy().then(
@@ -270,6 +284,74 @@ export function PolicyEditor({ act }: { act: Act }) {
           onChange={(v) => setP({ ...p, share_history_on_join: v })}
         />
         <p className="text-[12px] text-faint">Files have no size limit and transfers are not throttled.</p>
+      </Section>
+
+      <Section
+        title="Network settings lock"
+        description="Network Settings and Network Devices open on any computer of the organization only with the administrator password, and close again after the time set here without activity."
+      >
+        <div className="grid grid-cols-2 gap-4">
+          <Field
+            label="Lock after (minutes without activity)"
+            hint="1 to 60. Published with the policy below."
+          >
+            <Input
+              type="number"
+              min={1}
+              max={60}
+              value={p.settings_lock_minutes}
+              onChange={(e) =>
+                setP({ ...p, settings_lock_minutes: Math.min(60, Math.max(1, Number(e.target.value) || 1)) })
+              }
+            />
+          </Field>
+          <Field label="Administrator password">
+            <div className="h-9 flex items-center text-sm" data-testid="settings-password-state">
+              {passwordSet ? (
+                <Badge tone="success">Set</Badge>
+              ) : (
+                <Badge tone="warning">Not set: the screens stay closed on every enrolled computer</Badge>
+              )}
+            </div>
+          </Field>
+          <Field label={passwordSet ? "New password" : "Password"} hint="At least 10 characters." error={pwProblem}>
+            <Input
+              type="password"
+              autoComplete="new-password"
+              value={pw}
+              invalid={!!pwProblem}
+              onChange={(e) => setPw(e.target.value)}
+            />
+          </Field>
+          <Field label="Repeat it" error={pw2 && pw !== pw2 ? "The two entries differ." : undefined}>
+            <Input
+              type="password"
+              autoComplete="new-password"
+              value={pw2}
+              invalid={!!pw2 && pw !== pw2}
+              onChange={(e) => setPw2(e.target.value)}
+            />
+          </Field>
+        </div>
+        <div className="mt-3 flex items-center justify-between gap-4">
+          <p className="text-[12px] text-faint">
+            Only a hash of the password (Argon2id) is published, inside the signed policy; the password itself is not
+            stored anywhere. Keep it in your password manager: it cannot be read back. Replacing it ends open sessions.
+          </p>
+          <Button
+            disabled={pw.length < 10 || pw !== pw2 || !!pwProblem}
+            onClick={() =>
+              void act(async () => {
+                await api.admin.setSettingsPassword(pw);
+                setPw("");
+                setPw2("");
+                await useLockStore.getState().load();
+              }, "Administrator password set. Connected computers have it now; the others receive it when they next connect.")
+            }
+          >
+            <KeyRound size={14} /> {passwordSet ? "Replace password" : "Set password"}
+          </Button>
+        </div>
       </Section>
 
       <div className="flex items-center justify-between">

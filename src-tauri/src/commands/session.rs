@@ -3,6 +3,22 @@ use qtonz_core::api::session::AppInfo;
 use tauri::State;
 
 // Tauri requires async commands that borrow `State` to return a `Result`.
+/// Profile: installation details (read-only).
+#[tauri::command]
+pub async fn installation_info(
+    state: tauri::State<'_, crate::state::CoreState>,
+) -> Result<qtonz_core::install::InstallationInfo, String> {
+    Ok(state.0.installation_info().await)
+}
+
+/// Profile: device identity (read-only).
+#[tauri::command]
+pub async fn device_identity(
+    state: tauri::State<'_, crate::state::CoreState>,
+) -> Result<qtonz_core::install::DeviceIdentityInfo, String> {
+    Ok(state.0.device_identity().await)
+}
+
 #[tauri::command]
 pub async fn app_info(state: State<'_, CoreState>) -> Result<AppInfo, String> {
     Ok(state.0.app_info().await)

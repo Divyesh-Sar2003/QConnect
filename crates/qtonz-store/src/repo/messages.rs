@@ -115,7 +115,66 @@ pub fn apply_delete(
         "UPDATE messages SET text = NULL, text_original = NULL, deleted_ms = ?3, deleted_by = ?2 WHERE message_id = ?1 AND deleted_ms IS NULL",
         params![id, by, deleted_ms as i64],
     )?;
+    // Earlier texts of a deleted message go with it.
+    conn.execute(
+        "DELETE FROM message_revisions WHERE message_id = ?1",
+        params![id],
+    )?;
     Ok(())
+}
+
+/// One text a message has had (module F4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevisionRow {
+    /// The edit event; the message id itself for the text it was first sent with.
+    pub event_id: EventId,
+    pub lamport: u64,
+    pub edited_ms: u64,
+    pub text: String,
+}
+
+/// Remember the text an edit event carries, and, the first time a message is
+/// edited, the text it had until then. Called for every valid edit, including one
+/// that loses against a newer edit. A second call for the same event changes nothing.
+pub fn record_revision(
+    conn: &Connection,
+    id: &EventId,
+    event_id: &EventId,
+    lamport: u64,
+    edited_ms: u64,
+    text: &str,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO message_revisions (message_id, event_id, lamport, edited_ms, text)
+         SELECT message_id, message_id, 0, created_ms, text FROM messages
+         WHERE message_id = ?1 AND edited_lamport IS NULL AND text IS NOT NULL AND deleted_ms IS NULL",
+        params![id],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO message_revisions (message_id, event_id, lamport, edited_ms, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, event_id, lamport as i64, edited_ms as i64, text],
+    )?;
+    Ok(())
+}
+
+/// The texts of a message in the order of the conflict rule: oldest first, the last
+/// one is the text in force.
+pub fn revisions(conn: &Connection, id: &EventId) -> Result<Vec<RevisionRow>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT event_id, lamport, edited_ms, text FROM message_revisions WHERE message_id = ?1
+         ORDER BY lamport, edited_ms, text",
+    )?;
+    let rows = st
+        .query_map(params![id], |r| {
+            Ok(RevisionRow {
+                event_id: r.get(0)?,
+                lamport: r.get::<_, i64>(1)? as u64,
+                edited_ms: r.get::<_, i64>(2)? as u64,
+                text: r.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// Last-writer-wins per (message, employee, emoji); `removed` rows are tombstones.

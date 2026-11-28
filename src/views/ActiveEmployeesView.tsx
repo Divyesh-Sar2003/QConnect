@@ -101,7 +101,6 @@ export function ActiveEmployeesView() {
         (!department || e.department_id === department) &&
         (!q ||
           e.display_name.toLowerCase().includes(q) ||
-          e.employee_id.toLowerCase().includes(q) ||
           e.designation.toLowerCase().includes(q) ||
           e.department_name.toLowerCase().includes(q)),
     );
@@ -208,9 +207,7 @@ export function ActiveEmployeesView() {
                     {e.is_self && <Badge>You</Badge>}
                   </div>
                   <div className="text-[12px] text-muted truncate">
-                    {e.employee_id}
-                    {e.designation ? ` · ${e.designation}` : ""}
-                    {e.department_name ? ` · ${e.department_name}` : ""}
+                    {[e.designation, e.department_name].filter(Boolean).join(" · ")}
                   </div>
                   <div className={clsx("text-[12px] truncate", e.presence === "offline" ? "text-faint" : "text-muted")}>
                     {statusLine(e, now)}
@@ -260,8 +257,6 @@ export function ActiveEmployeesView() {
             </div>
 
             <dl className="grid grid-cols-[110px_1fr] gap-y-2 text-[13px] selectable">
-              <dt className="text-muted">Employee ID</dt>
-              <dd>{profile.employee_id}</dd>
               <dt className="text-muted">Department</dt>
               <dd>{profile.department_name || profile.department_id || "—"}</dd>
               {profile.email && (
@@ -295,7 +290,7 @@ export function ActiveEmployeesView() {
                     <Laptop size={16} className={clsx("mt-0.5", d.connected ? "text-success" : "text-faint")} />
                     <div className="min-w-0 flex-1">
                       <div className="text-[13px] font-medium truncate">
-                        {d.device_name}
+                        {d.device_name || `Device ${profile.devices.indexOf(d) + 1}`}
                         {d.this_device && <span className="text-faint font-normal"> · this computer</span>}
                       </div>
                       <div className="text-[12px] text-muted">
@@ -308,9 +303,11 @@ export function ActiveEmployeesView() {
                             ? "Never seen by this computer"
                             : `Last seen ${timeAgo(d.last_seen_ms, now)}`}
                       </div>
-                      <div className="text-[11.5px] text-faint font-mono truncate" title={d.device_id}>
-                        {d.fingerprint}
-                      </div>
+                      {d.fingerprint && (
+                        <div className="text-[11.5px] text-faint font-mono truncate" title={d.device_id}>
+                          {d.fingerprint}
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}

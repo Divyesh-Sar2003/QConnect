@@ -102,8 +102,7 @@ enum Cmd {
         admin_host: Option<String>,
         #[arg(long)]
         admin_port: Option<u16>,
-        #[arg(long)]
-        employee: String,
+        /// Your name. The employee ID is allocated by the administrator's device.
         #[arg(long)]
         name: String,
         /// Pre-authorization token from IT (skips the SAS step).
@@ -358,8 +357,7 @@ enum OrgCmd {
     Create {
         #[arg(long)]
         name: String,
-        #[arg(long)]
-        employee: String,
+        /// Name of the creator, who becomes employee QPL001.
         #[arg(long)]
         display_name: String,
         #[arg(long, default_value = "IT")]
@@ -397,6 +395,10 @@ enum AdminCmd {
     /// session open, or approve from the desktop app).
     Approve {
         request_id: String,
+        /// An existing employee whose further device this is. Without it the
+        /// request is a new employee and gets the next ID.
+        #[arg(long, default_value = "")]
+        employee: String,
         #[arg(long, default_value = "")]
         department: String,
         #[arg(long, default_value = "")]
@@ -439,9 +441,10 @@ enum AdminCmd {
         #[arg(long)]
         revoke: bool,
     },
-    /// Create a pre-authorization token for an employee.
+    /// Create a pre-authorization token: for a new employee (who gets the next ID
+    /// now), or with `--employee` for a further device of an existing one.
     Preauth {
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         employee: String,
         #[arg(long)]
         display_name: String,
@@ -472,6 +475,15 @@ enum AdminCmd {
         /// New groups share earlier messages with people who join (true/false).
         #[arg(long)]
         share_history: Option<bool>,
+        /// Minutes without activity before the network settings lock again (1 to 60).
+        #[arg(long)]
+        lock_minutes: Option<u32>,
+    },
+    /// Set or replace the administrator password that opens Network Settings and
+    /// Network Devices on every device. Only its hash is published.
+    SettingsPassword {
+        #[arg(long)]
+        password: String,
     },
     /// Read the security log of a connected device.
     PullAudit {
@@ -821,7 +833,6 @@ async fn run() -> Result<()> {
         Cmd::Enroll {
             admin_host,
             admin_port,
-            employee,
             name,
             token,
             timeout,
@@ -829,7 +840,6 @@ async fn run() -> Result<()> {
             let core = AppCore::start(paths).await?;
             tokio::time::sleep(Duration::from_millis(500)).await;
             core.enroll_start(qtonz_core::api::identity::JoinRequest {
-                employee_id: employee,
                 display_name: name,
                 admin_host,
                 admin_port,
@@ -1772,7 +1782,6 @@ async fn org_cmd(paths: AppPaths, cmd: OrgCmd) -> Result<()> {
     match cmd {
         OrgCmd::Create {
             name,
-            employee,
             display_name,
             department,
             designation,
@@ -1781,7 +1790,6 @@ async fn org_cmd(paths: AppPaths, cmd: OrgCmd) -> Result<()> {
             let r = core
                 .org_create(qtonz_core::api::identity::CreateOrgRequest {
                     org_name: name,
-                    employee_id: employee,
                     display_name,
                     department_id: department.clone(),
                     department_name: department,
@@ -1789,7 +1797,7 @@ async fn org_cmd(paths: AppPaths, cmd: OrgCmd) -> Result<()> {
                     export_passphrase: passphrase,
                 })
                 .await?;
-            println!("organization created: {}\norganization key exported to: {}\nKEEP THAT FILE SAFE: without it no new devices can ever be enrolled.", r.org_id, r.export_path);
+            println!("organization created: {}\nyour employee ID: {}\norganization key exported to: {}\nKEEP THAT FILE SAFE: without it no new devices can ever be enrolled.", r.org_id, r.employee_id, r.export_path);
         }
         OrgCmd::Export { passphrase, path } => {
             let p = core.org_export_key(&passphrase, path).await?;
@@ -1840,6 +1848,7 @@ async fn admin_cmd(paths: AppPaths, cmd: AdminCmd) -> Result<()> {
         }
         AdminCmd::Approve {
             request_id,
+            employee,
             department,
             designation,
             admin,
@@ -1848,7 +1857,7 @@ async fn admin_cmd(paths: AppPaths, cmd: AdminCmd) -> Result<()> {
                 .admin_approve(
                     &request_id,
                     qtonz_identity::authorization::AuthorizationRequest {
-                        employee_id: String::new(),
+                        employee_id: employee,
                         display_name: String::new(),
                         department_id: department,
                         designation,
@@ -2023,6 +2032,7 @@ async fn admin_cmd(paths: AppPaths, cmd: AdminCmd) -> Result<()> {
                         email: String::new(),
                         is_admin: false,
                         status: "active".into(),
+                        name_revision: 0,
                     },
                     days,
                 )
@@ -2032,12 +2042,18 @@ async fn admin_cmd(paths: AppPaths, cmd: AdminCmd) -> Result<()> {
                 r.employee_id, r.token, days
             );
         }
+        AdminCmd::SettingsPassword { password } => {
+            let v = core.admin_set_settings_password(&password).await?;
+            println!("settings password set; policy v{v} published (it carries only the hash)");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         AdminCmd::Policy {
             networks,
             seeds,
             auto_download_mb,
             edit_window_min,
             share_history,
+            lock_minutes,
         } => {
             let mut p = core.current_policy().await;
             let list =
@@ -2046,7 +2062,8 @@ async fn admin_cmd(paths: AppPaths, cmd: AdminCmd) -> Result<()> {
                 || !seeds.is_empty()
                 || auto_download_mb.is_some()
                 || edit_window_min.is_some()
-                || share_history.is_some();
+                || share_history.is_some()
+                || lock_minutes.is_some();
             if !networks.is_empty() {
                 p.broadcast_targets = list(networks);
             }
@@ -2061,6 +2078,9 @@ async fn admin_cmd(paths: AppPaths, cmd: AdminCmd) -> Result<()> {
             }
             if let Some(v) = share_history {
                 p.share_history_on_join = v;
+            }
+            if let Some(v) = lock_minutes {
+                p.settings_lock_minutes = v;
             }
             if changing {
                 let v = core.admin_publish_policy(p.clone()).await?;

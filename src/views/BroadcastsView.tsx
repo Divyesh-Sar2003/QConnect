@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { UNKNOWN_EMPLOYEE } from "../lib/format";
 import { useLocation, useNavigate } from "react-router";
 import { clsx } from "clsx";
-import { Check, CheckCheck, Clock, Download, Megaphone, MessageSquare, Search, SmilePlus, Trash2, X } from "lucide-react";
+import { Check, CheckCheck, Clock, Download, Megaphone, MessageSquare, Pencil, Search, SmilePlus, Trash2, X } from "lucide-react";
+import { EditHistoryDialog, InlineEditor } from "../components/chat/EditHistory";
 import { AttachmentView } from "../components/chat/AttachmentView";
 import { DeletionProgress } from "../components/chat/DeletionProgress";
 import { BroadcastComposer } from "../components/broadcast/BroadcastComposer";
@@ -80,7 +82,7 @@ export function BroadcastsView() {
   }, [load]);
 
   const nameOf = (employeeId: string) =>
-    directory?.employees.find((e) => e.employee_id === employeeId)?.display_name ?? employeeId;
+    directory?.employees.find((e) => e.employee_id === employeeId)?.display_name ?? UNKNOWN_EMPLOYEE;
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -291,6 +293,9 @@ function BroadcastCard({
   onRemoveForMe: () => void;
   onReply: () => void;
 }) {
+  // Module F4: the sender can correct the text; anyone can read the earlier ones.
+  const [editing, setEditing] = useState(false);
+  const [history, setHistory] = useState(false);
   const deleted = b.deleted_ms != null;
   const unread = !b.mine && b.unread_count > 0 && !deleted;
   const [picker, setPicker] = useState(false);
@@ -334,8 +339,41 @@ function BroadcastCard({
           )}
         </p>
       ) : (
-        b.text && <p className="text-sm whitespace-pre-wrap break-words">{b.text}</p>
+        editing ? (
+          <InlineEditor
+            initial={b.text ?? ""}
+            onCancel={() => setEditing(false)}
+            onSave={async (text) => {
+              try {
+                // The text of a broadcast is the message that carries its own id.
+                await api.messages.edit(b.conversation_id, b.conversation_id, text);
+                setEditing(false);
+                return null;
+              } catch (e) {
+                return errorMessage(e);
+              }
+            }}
+          />
+        ) : (
+          b.text && (
+            <p className="text-sm whitespace-pre-wrap break-words">
+              {b.text}
+              {b.edited_ms != null && (
+                <button
+                  type="button"
+                  data-testid="edited-mark"
+                  className="ml-2 text-[11.5px] text-faint hover:underline"
+                  title={`Edited ${new Date(b.edited_ms).toLocaleString()} · click for the edit history`}
+                  onClick={() => setHistory(true)}
+                >
+                  (Edited)
+                </button>
+              )}
+            </p>
+          )
+        )
       )}
+      {history && <EditHistoryDialog messageId={b.conversation_id} onClose={() => setHistory(false)} />}
 
       {!deleted && b.attachments.length > 0 && <BroadcastFiles b={b} />}
 
@@ -428,6 +466,17 @@ function BroadcastCard({
         >
           Remove for me
         </Button>
+        {b.mine && !deleted && b.text && !editing && (
+          <Button
+            size="sm"
+            variant="ghost"
+            type="button"
+            onClick={() => setEditing(true)}
+            title="Correct the text. Recipients get the new text and can see the earlier one. Files cannot be changed."
+          >
+            <Pencil size={14} /> Edit
+          </Button>
+        )}
         {b.mine && !deleted && (
           <Button size="sm" variant="ghost" type="button" onClick={onDelete} title="Delete for everyone">
             <Trash2 size={14} /> Delete for everyone

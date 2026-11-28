@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api, errorMessage, isConfigIssues } from "../lib/ipc";
+import { isOpen, useLockStore } from "./lock";
 import type {
   AppConfig,
   ConfigIssue,
@@ -29,6 +30,8 @@ interface NetworkState {
   lastChange: IfaceChange | null;
 
   load: () => Promise<void>;
+  /** Drop what only an administrator session may see (the session ended). */
+  clearGuarded: () => void;
   refreshInterfaces: () => Promise<void>;
   /** Send a probe round and refresh the device list. */
   probeNow: () => Promise<void>;
@@ -46,7 +49,7 @@ interface NetworkState {
   loadConnections: () => Promise<void>;
 }
 
-export const useNetworkStore = create<NetworkState>((set) => ({
+export const useNetworkStore = create<NetworkState>((set, get) => ({
   interfaces: [],
   status: null,
   config: null,
@@ -64,18 +67,31 @@ export const useNetworkStore = create<NetworkState>((set) => ({
   load: async () => {
     set({ loading: true, error: null });
     try {
-      const [interfaces, status, config, devices, discoveryStats] = await Promise.all([
-        api.network.listInterfaces(),
+      // Interfaces, discovered devices and counters are answered only inside an
+      // administrator session (module F2); status and preferences always.
+      const lock = await api.lock.status();
+      useLockStore.getState().onStatus(lock);
+      const open = isOpen(lock);
+      const [status, config, interfaces, devices, discoveryStats] = await Promise.all([
         api.network.status(),
         api.config.get(),
-        api.devices.list(),
-        api.discovery.stats(),
+        open ? api.network.listInterfaces() : Promise.resolve([]),
+        open ? api.devices.list() : Promise.resolve([]),
+        open ? api.discovery.stats() : Promise.resolve(null),
       ]);
-      set({ interfaces, status, config, devices, discoveryStats, loading: false });
+      // An unchanged configuration keeps its object: forms that edit a copy of it
+      // start over when the object changes, and a reload must not wipe what the
+      // user has typed but not saved.
+      const prev = get().config;
+      const same = prev != null && JSON.stringify(prev) === JSON.stringify(config);
+      set({ interfaces, status, config: same ? prev : config, devices, discoveryStats, loading: false });
     } catch (e) {
       set({ loading: false, error: errorMessage(e) });
     }
   },
+
+  clearGuarded: () =>
+    set({ interfaces: [], devices: [], discoveryStats: null, connections: [], lastChange: null, issues: [], error: null }),
 
   refreshInterfaces: async () => {
     set({ refreshing: true });

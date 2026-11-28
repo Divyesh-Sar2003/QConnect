@@ -50,7 +50,7 @@ fn name_of(users: &[UserRow], employee: &str) -> String {
         .iter()
         .find(|u| u.employee_id == employee)
         .map(|u| u.display_name.clone())
-        .unwrap_or_else(|| employee.to_string())
+        .unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string())
 }
 
 fn to_view(
@@ -349,7 +349,7 @@ impl AppCore {
                 BroadcastRecipientView {
                     display_name: user
                         .map(|u| u.display_name.clone())
-                        .unwrap_or_else(|| r.employee_id.clone()),
+                        .unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string()),
                     department: user.and_then(|u| u.department_id.clone()).map(|d| {
                         departments
                             .iter()

@@ -21,8 +21,14 @@ pub fn bridge(app: AppHandle, core: Arc<AppCore>) {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    if let Err(e) = app.emit(CORE_EVENT, &ev) {
-                        warn!("emit failed: {e}");
+                    // Without an administrator session the page gets no network
+                    // details: some events are cut down, some are not sent.
+                    if let Some(out) =
+                        qtonz_core::lock::event_for_webview(ev.clone(), core.settings_open())
+                    {
+                        if let Err(e) = app.emit(CORE_EVENT, &out) {
+                            warn!("emit failed: {e}");
+                        }
                     }
                     if let CoreEvent::MessagesChanged {
                         conversation_id,

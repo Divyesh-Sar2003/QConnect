@@ -84,7 +84,7 @@ export function BroadcastComposer({
       (e) =>
         !q ||
         e.display_name.toLowerCase().includes(q) ||
-        e.employee_id.toLowerCase().includes(q) ||
+        e.designation.toLowerCase().includes(q) ||
         deptName(e.department_id).toLowerCase().includes(q),
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -264,8 +264,7 @@ export function BroadcastComposer({
                   />
                   <span className="flex-1 min-w-0 truncate">{e.display_name}</span>
                   <span className="text-[11.5px] text-faint shrink-0">
-                    {e.employee_id}
-                    {e.department_id ? ` · ${deptName(e.department_id)}` : ""}
+                    {[e.designation, e.department_id ? deptName(e.department_id) : ""].filter(Boolean).join(" · ")}
                   </span>
                 </label>
               </li>

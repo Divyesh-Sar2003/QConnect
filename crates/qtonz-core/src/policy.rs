@@ -85,7 +85,26 @@ impl AppCore {
             .map(|(v, b)| (v as u64, b))
     }
 
+    /// The directory with the names now in force: the newest signed directory, and
+    /// on top of it the name changes employees made themselves that it does not
+    /// carry yet (module F7). An administrator device that publishes this writes
+    /// those names into the signed directory.
     pub(crate) async fn current_directory(&self) -> DirectorySnapshot {
+        let mut dir = self.raw_directory().await;
+        let names = self.name_overrides().await;
+        for e in &mut dir.employees {
+            if let Some((name, revision)) = names.get(&e.employee_id) {
+                if *revision > e.name_revision {
+                    e.display_name = name.clone();
+                    e.name_revision = *revision;
+                }
+            }
+        }
+        dir
+    }
+
+    /// The newest signed directory exactly as it was signed.
+    pub(crate) async fn raw_directory(&self) -> DirectorySnapshot {
         let Some(pk) = self.trust.local().org_pubkey else {
             return DirectorySnapshot::default();
         };
@@ -158,7 +177,8 @@ impl AppCore {
             // Verify before storing: a bad signature must never be persisted.
             match doc.kind {
                 PolicyKind::DirectorySnapshot => {
-                    doc.verify_and_open::<DirectorySnapshot>(&org_pubkey, doc.kind)?;
+                    let snap = doc.verify_and_open::<DirectorySnapshot>(&org_pubkey, doc.kind)?;
+                    self.check_registrations(&snap, &doc, from).await?;
                 }
                 PolicyKind::RevocationList => {
                     doc.verify_and_open::<RevocationList>(&org_pubkey, doc.kind)?;
@@ -221,6 +241,61 @@ impl AppCore {
         Ok(true)
     }
 
+    /// Refuse a directory whose employee IDs do not hold together: an ID registered
+    /// twice, an employee without a registration, or an ID this device already
+    /// knows under a different registration (two allocations of one number). The
+    /// refusal is written to the security log, where administrators see it.
+    async fn check_registrations(
+        &self,
+        snap: &DirectorySnapshot,
+        doc: &SignedDocument,
+        from: Option<DeviceId>,
+    ) -> anyhow::Result<()> {
+        let known = self
+            .store
+            .run(dir_repo::registrations)
+            .await
+            .unwrap_or_default();
+        let problem = snap.registration_problem().or_else(|| {
+            snap.registrations.iter().find_map(|r| {
+                known
+                    .get(&r.employee_id)
+                    .filter(|k| **k != r.registration_id)
+                    .map(|_| {
+                        format!(
+                            "employee ID {} was already allocated under another registration (duplicate allocation)",
+                            r.employee_id
+                        )
+                    })
+            })
+        });
+        let Some(problem) = problem else {
+            return Ok(());
+        };
+        let now = qtonz_store::now_ms();
+        let issued_by = doc.issued_by;
+        let detail = format!("directory v{} refused: {problem}", doc.version);
+        let d2 = detail.clone();
+        let _ = self
+            .store
+            .run(move |c| {
+                audit::log(
+                    c,
+                    now,
+                    "security",
+                    "registration_conflict",
+                    Some(&issued_by),
+                    None,
+                    from.map(|f| f.short()).as_deref(),
+                    Some(&d2),
+                    "critical",
+                )
+            })
+            .await;
+        warn!("{detail}");
+        Err(anyhow!(detail))
+    }
+
     async fn apply_directory(
         &self,
         snap: &DirectorySnapshot,
@@ -265,9 +340,21 @@ impl AppCore {
                 Err(e) => warn!("directory carries an undecodable authorization: {e}"),
             }
         }
-        let employees = snap.employees.clone();
+        // A name an employee chose themself stands until the directory carries the
+        // same or a newer revision of it.
+        let names = self.name_overrides().await;
+        let mut employees = snap.employees.clone();
+        for e in &mut employees {
+            if let Some((name, revision)) = names.get(&e.employee_id) {
+                if *revision > e.name_revision {
+                    e.display_name = name.clone();
+                }
+            }
+        }
+        let effective = employees.clone();
         let departments = snap.departments.clone();
         let org_name = snap.org_name.clone();
+        let registrations = snap.registrations.clone();
         let channel_grants: Vec<(String, u64, Option<u64>)> = snap
             .channel_grants
             .iter()
@@ -304,6 +391,16 @@ impl AppCore {
                         now,
                     )?;
                 }
+                for r in &registrations {
+                    dir_repo::remember_registration(
+                        c,
+                        &r.employee_id,
+                        &r.registration_id,
+                        r.registered_ms as i64,
+                        &r.registered_by,
+                        v,
+                    )?;
+                }
                 dir_repo::prune_older_than(c, v)?;
                 let mut keep = Vec::new();
                 for row in &device_rows {
@@ -338,7 +435,7 @@ impl AppCore {
             l.directory_version = version;
             // Refresh our own display name / admin flag from the directory.
             if let Some(me) = l.employee_id.clone() {
-                if let Some(rec) = snap.employees.iter().find(|e| e.employee_id == me.as_str()) {
+                if let Some(rec) = effective.iter().find(|e| e.employee_id == me.as_str()) {
                     l.display_name = rec.display_name.clone();
                     l.is_admin = l.is_admin || rec.is_admin;
                 }
@@ -435,10 +532,19 @@ impl AppCore {
     async fn apply_policy(&self, bundle: &PolicyBundle, version: u64) -> anyhow::Result<()> {
         let now = qtonz_store::now_ms();
         let b = bundle.clone();
-        self.store
-            .run(move |c| settings::set(c, "policy_bundle", &b, "policy", now))
+        let previous: Option<PolicyBundle> = self
+            .store
+            .run(move |c| {
+                let old = settings::get::<PolicyBundle>(c, "policy_bundle").unwrap_or(None);
+                settings::set(c, "policy_bundle", &b, "policy", now)?;
+                Ok(old)
+            })
             .await?;
         self.trust.update_local(|l| l.policy_version = version);
+        // A session opened with a password that has since been replaced ends here.
+        if previous.and_then(|p| p.settings_password_hash) != bundle.settings_password_hash {
+            self.settings_password_changed().await;
+        }
         // Networks and peers named by the organization take effect at once, on top
         // of what this device has configured itself.
         self.apply_effective_discovery().await;
@@ -516,6 +622,23 @@ impl AppCore {
                 serial: d.auth_serial as u64,
                 status,
             });
+        }
+        // Names come from the directory table, which holds the names in force; the
+        // authorization of a device still carries the name it was issued with.
+        let names: std::collections::HashMap<String, String> = users
+            .iter()
+            .map(|u| (u.employee_id.clone(), u.display_name.clone()))
+            .collect();
+        for e in &mut entries {
+            if let Some(n) = names.get(e.employee_id.as_str()) {
+                e.display_name = n.clone();
+            }
+        }
+        if let Some(me) = self.trust.local().employee_id {
+            if let Some(n) = names.get(me.as_str()) {
+                let n = n.clone();
+                self.trust.update_local(|l| l.display_name = n);
+            }
         }
         let revoked: HashSet<u64> = revoked.into_iter().map(|s| s as u64).collect();
         let deactivated: HashSet<String> = users

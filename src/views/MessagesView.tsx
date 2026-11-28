@@ -44,7 +44,7 @@ export function MessagesView() {
           <EmptyState
             icon={<MessagesSquare size={40} strokeWidth={1.5} />}
             title="Select a conversation"
-            description={`You are ${status?.display_name ?? ""} (${status?.employee_id ?? ""}) in ${
+            description={`You are ${status?.display_name ?? ""} in ${
               status?.org_name ?? "your organization"
             }, with ${plural(peers.length, "device")} connected. Messages to people who are offline wait on this computer and are delivered when they are reachable.`}
           />

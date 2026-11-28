@@ -75,6 +75,15 @@ pub async fn messages_edit(
         .map_err(err)
 }
 
+/// Every text a message has had, oldest first; empty if it was never edited.
+#[tauri::command]
+pub async fn messages_history(
+    state: State<'_, CoreState>,
+    message_id: String,
+) -> Result<Vec<qtonz_core::api::messaging::MessageRevision>, String> {
+    state.0.message_history(&message_id).await.map_err(err)
+}
+
 #[tauri::command]
 pub async fn messages_delete(
     state: State<'_, CoreState>,

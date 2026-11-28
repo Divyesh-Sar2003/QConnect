@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { EditHistoryDialog } from "./EditHistory";
+import { UNKNOWN_EMPLOYEE } from "../../lib/format";
 import { ArrowDown, BellOff, BellRing, Pin, PinOff, Users } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
 import { dayKey, formatDay, plural } from "../../lib/format";
@@ -70,6 +72,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
 
   const [replyTo, setReplyTo] = useState<MessageRow | null>(null);
   const [editing, setEditing] = useState<MessageRow | null>(null);
+  const [historyOf, setHistoryOf] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<MessageRow | null>(null);
   const [highlight, setHighlight] = useState<string | null>(null);
   const [atBottom, setAtBottom] = useState(true);
@@ -81,7 +84,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
   const loadingOlder = useRef(false);
 
   const realNameOf = useCallback(
-    (employeeId: string) => employees?.find((e) => e.employee_id === employeeId)?.display_name ?? employeeId,
+    (employeeId: string) => employees?.find((e) => e.employee_id === employeeId)?.display_name ?? UNKNOWN_EMPLOYEE,
     [employees],
   );
   const nameOf = useCallback(
@@ -205,6 +208,19 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
         setReplyTo(null);
         setEditing(m);
       },
+      // Saved from the editor inside the bubble. The composer keeps whatever is
+      // being typed there.
+      onSaveEdit: async (m, text) => {
+        try {
+          await api.messages.edit(id, m.message_id, text);
+          setEditing(null);
+          return null;
+        } catch (e) {
+          return errorMessage(e);
+        }
+      },
+      onCancelEdit: () => setEditing(null),
+      onHistory: (m) => setHistoryOf(m.message_id),
       onDelete: (m) => setConfirmDelete(m),
       onReact: (m, emoji, remove) => {
         void api.messages.react(id, m.message_id, emoji, remove).catch((e) => setError(errorMessage(e)));
@@ -375,6 +391,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
                   senderName={isMulti && !mine && !compact ? realNameOf(m.sender_employee) : undefined}
                   canModerate={isGroup && iAmAdmin && member}
                   actions={actions}
+                  editing={editing?.message_id === m.message_id}
                 />
               </div>
             );
@@ -419,7 +436,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
           <Composer
             conversationId={id}
             replyTo={replyTo}
-            editing={editing}
+            editing={null}
             nameOf={nameOf}
             mentionable={mentionable}
             onClearReply={() => setReplyTo(null)}
@@ -429,6 +446,8 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
             }}
           />
         )}
+
+        {historyOf && <EditHistoryDialog messageId={historyOf} onClose={() => setHistoryOf(null)} />}
 
         {confirmDelete && (
           <div className="absolute inset-0 z-40 grid place-items-center bg-black/30" onClick={() => setConfirmDelete(null)}>

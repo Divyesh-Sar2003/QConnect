@@ -1,4 +1,5 @@
 import { clsx } from "clsx";
+import { UNKNOWN_EMPLOYEE } from "../../lib/format";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { BellOff, Check, Pin, Search, SquarePen, Star, Users, X } from "lucide-react";
@@ -104,7 +105,7 @@ export function ConversationList({ filter }: { filter: string }) {
   }, [query, setError]);
 
   const nameOf = (employeeId: string) =>
-    employeeId === me ? "You" : (employees?.find((e) => e.employee_id === employeeId)?.display_name ?? employeeId);
+    employeeId === me ? "You" : (employees?.find((e) => e.employee_id === employeeId)?.display_name ?? UNKNOWN_EMPLOYEE);
   const titleOf = (conversationId: string) =>
     conversations.find((c) => c.conversation_id === conversationId)?.display_title ?? "Conversation";
   /** Source of a message shown outside its conversation; `unknown` if the conversation is not listed. */
@@ -132,7 +133,7 @@ export function ConversationList({ filter }: { filter: string }) {
         (e) =>
           !f ||
           e.display_name.toLowerCase().includes(f) ||
-          e.employee_id.toLowerCase().includes(f) ||
+          e.designation.toLowerCase().includes(f) ||
           e.department_id.toLowerCase().includes(f),
       )
       .sort((a, b) => a.display_name.localeCompare(b.display_name));
@@ -230,7 +231,9 @@ export function ConversationList({ filter }: { filter: string }) {
                     <Avatar id={e.employee_id} name={e.display_name} size={36} />
                     <span className="flex-1 min-w-0">
                       <span className="block text-[13.5px] font-medium truncate">{e.display_name}</span>
-                      <span className="block text-[12px] text-muted truncate">{e.employee_id}</span>
+                      <span className="block text-[12px] text-muted truncate">
+                        {[e.designation, e.department_id].filter(Boolean).join(" · ")}
+                      </span>
                     </span>
                     <span
                       className={clsx(
@@ -266,8 +269,7 @@ export function ConversationList({ filter }: { filter: string }) {
                 <span className="min-w-0">
                   <span className="block text-[13.5px] font-medium truncate">{e.display_name}</span>
                   <span className="block text-[12px] text-muted truncate">
-                    {e.employee_id}
-                    {e.designation ? ` · ${e.designation}` : ""}
+                    {[e.designation, e.department_id].filter(Boolean).join(" · ")}
                   </span>
                 </span>
               </button>

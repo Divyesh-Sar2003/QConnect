@@ -126,6 +126,23 @@ export interface NetworkStatus {
   pending_messages: number;
   active_transfers: number;
   uptime_secs: number;
+  /** Cut down for a locked device: no addresses, interface names, ports or device counts. */
+  restricted: boolean;
+}
+
+/** Module F2: what the page needs to draw the settings lock. Nothing secret. */
+export interface SettingsLockStatus {
+  /** False on a device that is not enrolled: nothing is locked there. */
+  required: boolean;
+  password_set: boolean;
+  unlocked: boolean;
+  seconds_left: number;
+  lock_minutes: number;
+  failed_attempts: number;
+  /** Seconds until another password may be tried (0 = now). */
+  retry_after_secs: number;
+  /** This device holds the organization key and can set the password. */
+  is_admin_device: boolean;
 }
 
 export interface AppInfo {
@@ -272,7 +289,6 @@ export interface IdentityStatus {
 
 export interface CreateOrgRequest {
   org_name: string;
-  employee_id: string;
   display_name: string;
   department_id: string;
   department_name: string;
@@ -282,11 +298,13 @@ export interface CreateOrgRequest {
 
 export interface CreateOrgResult {
   org_id: string;
+  /** The ID allocated to the creator: always the first one. */
+  employee_id: string;
   export_path: string;
 }
 
+/** No employee ID: the registration authority allocates it on approval (module F5). */
 export interface JoinRequest {
-  employee_id: string;
   display_name: string;
   admin_host: string | null;
   admin_port: number | null;
@@ -349,6 +367,8 @@ export interface EmployeeRecord {
   email: string;
   is_admin: boolean;
   status: string;
+  /** How often the display name has been changed (module F7). Set by the core. */
+  name_revision?: number;
 }
 
 export interface DepartmentRecord {
@@ -380,6 +400,22 @@ export interface DirectoryView {
   channel_grants: ChannelGrant[];
   devices: DeviceView[];
   versions: DocumentVersions;
+  /** The administrator device (hex id) that allocates employee IDs, if any. */
+  registration_authority: string | null;
+  is_registration_authority: boolean;
+  /** The ID the next new employee will get. */
+  next_employee_id: string;
+  /** Every ID ever allocated, including those of deactivated employees. */
+  registrations: RegistrationRecord[];
+}
+
+/** Module F5: proof that an employee ID was allocated once, by the registration authority. */
+export interface RegistrationRecord {
+  employee_id: string;
+  registration_id: string;
+  registered_ms: number;
+  /** Device id (hex) of the authority that allocated it. */
+  registered_by: string;
 }
 
 export interface PeerInfo {
@@ -557,6 +593,7 @@ export type CoreEvent =
   | { type: "presence_changed"; data: OwnPresence }
   | { type: "transfers_changed"; data: TransferView[] }
   /** `new`: created by this change; `sound`: whether a sound is due for it. */
+  | { type: "settings_lock"; data: SettingsLockStatus }
   | { type: "notifications_changed"; data: { unread: number; new: number; sound: boolean } };
 
 /* ---- Enhancement E6: reaction notifications ---- */
@@ -910,6 +947,10 @@ export interface PolicyBundle {
   message_edit_window_min: number;
   require_admin_passphrase: boolean;
   enrollment_requires_admin_online: boolean;
+  /** Always null in the page: the hash of the settings password stays in the core. */
+  settings_password_hash: string | null;
+  /** Minutes without administrator activity before the network settings lock (1 to 60). */
+  settings_lock_minutes: number;
 }
 
 export interface ImportOrgKeyRequest {
@@ -969,4 +1010,88 @@ export interface BackupInfo {
   file_name: string;
   size_bytes: number;
   modified_ms: number;
+}
+
+/* ---- Module F4: edit history ---- */
+
+/** One text a message has had. Revision 0 is the text it was first sent with. */
+export interface MessageRevision {
+  revision: number;
+  original: boolean;
+  /** The text the message shows now. */
+  current: boolean;
+  text: string;
+  edited_ms: number;
+}
+
+/* ---- Module F6: Profile, installation details and device identity ---- */
+
+export type InstallKind =
+  | "windows_setup"
+  | "windows_msi"
+  | "macos_bundle"
+  | "linux_deb"
+  | "linux_rpm"
+  | "linux_app_image"
+  | "development"
+  | "portable";
+
+/** Read from the running system; a value that cannot be determined is null. */
+export interface InstallationInfo {
+  app_name: string;
+  app_version: string;
+  /** Git commit of the build; empty when it was built without git. */
+  build_commit: string;
+  build_ms: number | null;
+  protocol_version: number;
+  os_name: string;
+  os_version: string;
+  arch: string;
+  install_kind: InstallKind;
+  install_kind_label: string;
+  install_dir: string;
+  /** When the installation folder was created; null if not installed or not recorded. */
+  installed_ms: number | null;
+  /** When the application first ran on this computer. */
+  first_run_ms: number | null;
+  /** When the running version first started here after an earlier one; null = no update yet. */
+  last_update_ms: number | null;
+  previous_version: string | null;
+  data_dir: string;
+  logs_dir: string;
+  enrollment_state: string;
+  engine_running: boolean;
+  connected_devices: number;
+  uptime_secs: number;
+}
+
+export interface DeviceIdentityInfo {
+  device_id: string;
+  fingerprint: string;
+  device_name: string;
+  os_name: string;
+  /** `none` | `pending` | `enrolled` */
+  registration: string;
+  /** `none` | `active` | `expired` | `revoked` */
+  authorization_status: string;
+  authorization: AuthorizationSummary | null;
+  key_protection: string;
+  created_ms: number | null;
+  connected_devices: number;
+}
+
+/* ---- Module F7: display name change ---- */
+
+/** One name change an employee made, as Administration lists it. */
+export interface NameChangeView {
+  employee_id: string;
+  old_name: string;
+  new_name: string;
+  revision: number;
+  /** When the employee made the change, by the clock of their device. */
+  changed_ms: number;
+  device_id: string;
+  device_name: string;
+  /** When this device received it. */
+  received_ms: number;
 }

@@ -131,6 +131,32 @@ pub fn clear_membership(conn: &Connection, now_ms: i64) -> Result<(), StoreError
     Ok(())
 }
 
+/* ------------------------------------------------------- version history */
+
+/// Record that `version` has started on this computer. Only its first start counts.
+pub fn note_version(
+    conn: &Connection,
+    version: &str,
+    build: &str,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO app_versions (version, build, first_run_ms) VALUES (?1, ?2, ?3)",
+        params![version, build, now_ms],
+    )?;
+    Ok(())
+}
+
+/// The versions that have run here with the time each first started, oldest first.
+pub fn version_history(conn: &Connection) -> Result<Vec<(String, i64)>, StoreError> {
+    let mut st = conn
+        .prepare("SELECT version, first_run_ms FROM app_versions ORDER BY first_run_ms, version")?;
+    let rows = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

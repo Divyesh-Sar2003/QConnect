@@ -307,3 +307,20 @@ pub struct EventDump {
     pub kind: String,
     pub body_len: usize,
 }
+
+/// One text a message has had (module F4). The revision number is the position in
+/// the order the conflict rule uses, so every device holding the same edits shows
+/// the same number for the same text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MessageRevision {
+    pub revision: u32,
+    /// The text the message was first sent with.
+    pub original: bool,
+    /// The text the message shows now.
+    pub current: bool,
+    pub text: String,
+    /// When this text was written (the sending time for the original).
+    #[ts(type = "number")]
+    pub edited_ms: u64,
+}

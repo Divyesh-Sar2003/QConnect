@@ -466,24 +466,45 @@ impl AppCore {
         // The organization policy limits how long a message stays editable. The
         // limit is checked where the edit is authored, against this device's clock.
         let window_min = self.current_policy().await.message_edit_window_min as u64;
-        if window_min > 0 {
-            let id = Self::parse_msg(message_id)?;
-            let created = self
-                .store
-                .run(move |c| Ok(messages::get(c, &id)?.map(|m| m.created_ms)))
-                .await?;
-            if let Some(created) = created {
-                if crate::now_ms().saturating_sub(created) > window_min * 60_000 {
-                    bail!(
-                        "this message can no longer be edited (the limit is {window_min} minutes)"
-                    );
+        let id = Self::parse_msg(message_id)?;
+        let text = Self::check_text(text)?;
+        let (existing, users) = self
+            .store
+            .run(move |c| {
+                Ok((
+                    messages::get(c, &id)?,
+                    qtonz_store::repo::directory::list_users(c)?,
+                ))
+            })
+            .await?;
+        let mut mentions = vec![];
+        if let Some(m) = &existing {
+            if window_min > 0 && crate::now_ms().saturating_sub(m.created_ms) > window_min * 60_000
+            {
+                bail!("this message can no longer be edited (the limit is {window_min} minutes)");
+            }
+            if m.deleted_ms.is_some() {
+                bail!("this message was deleted");
+            }
+            if m.text.as_deref() == Some(text.as_str()) {
+                bail!("the text is unchanged");
+            }
+            // People mentioned before stay mentioned while their name is still
+            // written in the text; an edit does not mention anyone new.
+            for who in &m.mentions {
+                let still = users
+                    .iter()
+                    .find(|u| &u.employee_id == who)
+                    .is_some_and(|u| text.contains(&format!("@{}", u.display_name)));
+                if still {
+                    mentions.push(EmployeeId::new(who));
                 }
             }
         }
         let body = MessageEdited {
-            message_id: Self::parse_msg(message_id)?,
-            text: Self::check_text(text)?,
-            mentions: vec![],
+            message_id: id,
+            text,
+            mentions,
         };
         self.author(
             Self::parse_conv(conversation_id)?,
@@ -492,6 +513,39 @@ impl AppCore {
         )
         .await?;
         Ok(())
+    }
+
+    /// Every text a message has had, oldest first (module F4). Empty for a message
+    /// that was never edited or that has been deleted. Anyone who holds the message
+    /// may read it: the history only exists on devices of the conversation.
+    pub async fn message_history(
+        &self,
+        message_id: &str,
+    ) -> anyhow::Result<Vec<crate::api::messaging::MessageRevision>> {
+        let id = Self::parse_msg(message_id)?;
+        let (rows, current) = self
+            .store
+            .run(move |c| {
+                Ok((
+                    messages::revisions(c, &id)?,
+                    messages::get(c, &id)?.and_then(|m| m.text),
+                ))
+            })
+            .await?;
+        let has_original = rows.first().is_some_and(|r| r.event_id == id);
+        let last = rows.len().saturating_sub(1);
+        Ok(rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| crate::api::messaging::MessageRevision {
+                // The original text is revision 0; edits count from 1.
+                revision: if has_original { i as u32 } else { i as u32 + 1 },
+                original: r.event_id == id,
+                current: i == last && current.as_deref() == Some(r.text.as_str()),
+                text: r.text,
+                edited_ms: r.edited_ms,
+            })
+            .collect())
     }
 
     pub async fn delete_message(

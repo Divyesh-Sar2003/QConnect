@@ -9,7 +9,7 @@
     "build": "tsc --noEmit -p tsconfig.json && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
-    "test": "node --test src/lib/emoji.test.ts",
+    "test": "node --test src/lib/emoji.test.ts src/lib/contextMenu.test.ts src/lib/lockTime.test.ts src/lib/displayName.test.ts",
     "gen-emoji-font": "node scripts/gen-emoji-font-css.mjs",
     "tauri": "tauri",
     "gen-types": "node scripts/gen-types.mjs"

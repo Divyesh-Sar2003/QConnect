@@ -22,6 +22,8 @@ import { NotificationsView } from "./views/NotificationsView";
 import { useNotificationStore } from "./stores/notifications";
 import { StartupScreen } from "./views/StartupScreen";
 import { WifiOff } from "lucide-react";
+import { AppContextMenu } from "./components/layout/AppContextMenu";
+import { SettingsLockGate } from "./components/layout/SettingsLockGate";
 
 /**
  * The startup screen first, the application once the core is running. Nothing of the
@@ -34,7 +36,13 @@ export default function App() {
   useEffect(() => {
     applyTheme();
   }, [applyTheme]);
-  return ready ? <MainApp /> : <StartupScreen onReady={() => setReady(true)} />;
+  return (
+    <>
+      {ready ? <MainApp /> : <StartupScreen onReady={() => setReady(true)} />}
+      {/* The only right-click menu of the application, on every screen. */}
+      <AppContextMenu ready={ready} />
+    </>
+  );
 }
 
 function MainApp() {
@@ -90,8 +98,22 @@ function MainApp() {
               <Route path="/notifications" element={<NotificationsView />} />
               <Route path="/employees" element={<ActiveEmployeesView />} />
               <Route path="/departments" element={<Navigate to="/employees" replace />} />
-              <Route path="/network/devices" element={<NetworkDevicesPage />} />
-              <Route path="/network/settings/*" element={<NetworkSettingsPage />} />
+              <Route
+                path="/network/devices"
+                element={
+                  <SettingsLockGate title="Network Devices">
+                    <NetworkDevicesPage />
+                  </SettingsLockGate>
+                }
+              />
+              <Route
+                path="/network/settings/*"
+                element={
+                  <SettingsLockGate title="Network Settings">
+                    <NetworkSettingsPage />
+                  </SettingsLockGate>
+                }
+              />
               <Route path="/profile" element={<ProfilePage />} />
               <Route path="/admin" element={<AdminPage />} />
               <Route path="*" element={<Navigate to="/messages/all" replace />} />

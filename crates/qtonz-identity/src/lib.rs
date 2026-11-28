@@ -13,9 +13,11 @@ pub mod device_key;
 pub mod documents;
 pub mod error;
 pub mod keystore;
+pub mod name_change;
 pub mod org_key;
 pub mod preauth;
 pub mod sas;
+pub mod settings_password;
 pub mod tls_cert;
 pub mod verify;
 

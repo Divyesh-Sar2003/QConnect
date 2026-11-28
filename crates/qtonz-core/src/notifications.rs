@@ -59,7 +59,7 @@ impl AppCore {
                 .iter()
                 .find(|u| u.employee_id == id)
                 .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| id.to_string())
+                .unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string())
         };
         rows.into_iter()
             .zip(peers)

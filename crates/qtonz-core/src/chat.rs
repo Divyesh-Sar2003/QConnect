@@ -334,7 +334,7 @@ impl AppCore {
             .iter()
             .find(|u| u.employee_id == last.sender_employee)
             .map(|u| u.display_name.clone())
-            .unwrap_or(last.sender_employee);
+            .unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string());
         let title = crate::source::notification_title(
             source,
             &sender,

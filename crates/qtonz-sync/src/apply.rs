@@ -308,6 +308,15 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
             if m.deleted {
                 return Ok(Step::Applied); // delete wins
             }
+            // Kept for the edit history whether or not it wins below.
+            messages::record_revision(
+                conn,
+                &body.message_id,
+                &e.id,
+                e.lamport,
+                e.created_ms,
+                &body.text,
+            )?;
             let new = (e.lamport, e.created_ms);
             let wins = match (m.edited_lamport, m.edited_ms) {
                 (Some(l), Some(t)) => {

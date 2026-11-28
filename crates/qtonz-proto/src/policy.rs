@@ -36,3 +36,10 @@ pub struct PolicyAck {
     pub kind: PolicyKind,
     pub version: u64,
 }
+
+/// Display-name changes, each an encoded record signed by one of the employee's own
+/// devices. Opaque here; `qtonz-identity` defines and verifies the records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameChanges {
+    pub records: Vec<serde_bytes::ByteBuf>,
+}

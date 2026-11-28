@@ -87,3 +87,9 @@ export function formatClock(ms: number): string {
   if (!ms) return "—";
   return new Date(ms).toLocaleTimeString();
 }
+
+/**
+ * Shown where a message names someone the directory no longer lists. The employee ID
+ * is never shown outside Administration (module F3), so it cannot stand in.
+ */
+export const UNKNOWN_EMPLOYEE = "Former employee";

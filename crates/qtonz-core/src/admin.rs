@@ -77,7 +77,6 @@ impl AppCore {
         }
         for (name, v) in [
             ("organization name", &req.org_name),
-            ("employee id", &req.employee_id),
             ("display name", &req.display_name),
             ("department id", &req.department_id),
         ] {
@@ -89,12 +88,21 @@ impl AppCore {
             bail!("the export passphrase must be at least 8 characters");
         }
         let now = crate::now_ms();
+        let me = self.key.device_id();
         let mut org = OrgKey::create();
+        // The creator's device is the registration authority and allocates the
+        // first employee ID to its own user.
+        let mut directory = DirectorySnapshot {
+            org_name: req.org_name.trim().to_string(),
+            registration_authority: Some(me.to_hex()),
+            ..Default::default()
+        };
+        let employee_id = directory.register_employee(&me, now).employee_id;
         let cert = DeviceAuthorization::issue(
             &mut org,
             &self.key.public_key_bytes(),
             &AuthorizationRequest {
-                employee_id: req.employee_id.clone(),
+                employee_id: employee_id.clone(),
                 display_name: req.display_name.clone(),
                 department_id: req.department_id.clone(),
                 designation: req.designation.clone(),
@@ -106,31 +114,26 @@ impl AppCore {
             self.key.device_id(),
             now,
         )?;
-        let directory = DirectorySnapshot {
-            org_name: req.org_name.trim().to_string(),
-            employees: vec![EmployeeRecord {
-                employee_id: req.employee_id.trim().into(),
-                display_name: req.display_name.trim().into(),
-                department_id: req.department_id.trim().into(),
-                designation: req.designation.trim().into(),
-                email: String::new(),
-                is_admin: true,
-                status: "active".into(),
-            }],
-            departments: vec![DepartmentRecord {
-                department_id: req.department_id.trim().into(),
-                name: if req.department_name.trim().is_empty() {
-                    req.department_id.trim().into()
-                } else {
-                    req.department_name.trim().into()
-                },
-                description: String::new(),
-            }],
-            authorizations: vec![ByteBuf::from(cert.encode()?)],
-            preauth: vec![],
-            channel_grants: vec![],
-        };
-        let me = self.key.device_id();
+        directory.employees = vec![EmployeeRecord {
+            employee_id: employee_id.clone(),
+            display_name: req.display_name.trim().into(),
+            department_id: req.department_id.trim().into(),
+            designation: req.designation.trim().into(),
+            email: String::new(),
+            is_admin: true,
+            status: "active".into(),
+            name_revision: 0,
+        }];
+        directory.departments = vec![DepartmentRecord {
+            department_id: req.department_id.trim().into(),
+            name: if req.department_name.trim().is_empty() {
+                req.department_id.trim().into()
+            } else {
+                req.department_name.trim().into()
+            },
+            description: String::new(),
+        }];
+        directory.authorizations = vec![ByteBuf::from(cert.encode()?)];
         let d_doc =
             SignedDocument::sign(&org, PolicyKind::DirectorySnapshot, 1, me, now, &directory)?;
         let r_doc = SignedDocument::sign(
@@ -184,6 +187,7 @@ impl AppCore {
         info!(org = %org.org_id().short(), "organization created");
         Ok(CreateOrgResult {
             org_id: org.org_id().to_hex(),
+            employee_id,
             export_path: export_path.display().to_string(),
         })
     }
@@ -365,7 +369,20 @@ impl AppCore {
         Ok(v)
     }
 
+    /// Publish a policy edited by an administrator. The settings password is not
+    /// part of what can be edited this way: its hash is carried over from the policy
+    /// in force (see `admin_set_settings_password`).
     pub async fn admin_publish_policy(&self, bundle: PolicyBundle) -> anyhow::Result<u64> {
+        let mut bundle = bundle;
+        bundle.settings_password_hash = self.current_policy().await.settings_password_hash;
+        bundle.settings_lock_minutes = bundle.lock_minutes();
+        let v = self.publish_policy_signed(bundle).await?;
+        self.audit_admin("policy_published", Some(format!("v{v}")), None)
+            .await;
+        Ok(v)
+    }
+
+    pub(crate) async fn publish_policy_signed(&self, bundle: PolicyBundle) -> anyhow::Result<u64> {
         let org = self.load_org_key()?;
         let v = self
             .latest_document(PolicyKind::PolicyBundle)
@@ -382,8 +399,6 @@ impl AppCore {
             &bundle,
         )?;
         self.apply_document(&doc.encode()?, None).await?;
-        self.audit_admin("policy_published", Some(format!("v{v}")), None)
-            .await;
         Ok(v)
     }
 
@@ -393,7 +408,48 @@ impl AppCore {
         device_pubkey: &[u8; 32],
         req: &AuthorizationRequest,
     ) -> anyhow::Result<DeviceAuthorization> {
+        // One at a time: two requests approved at the same moment must not read
+        // the same counter.
+        let _one_at_a_time = self.registration.lock().await;
         let mut org = self.load_org_key()?;
+        let mut dir = self.current_directory().await;
+        let mut req = req.clone();
+        req.employee_id = req.employee_id.trim().to_string();
+        let registered = if req.employee_id.is_empty() {
+            // A new employee: the next ID, allocated here and nowhere else.
+            self.require_registration_authority(&dir)?;
+            if req.display_name.trim().is_empty() {
+                bail!("a display name is required for a new employee");
+            }
+            let rec = dir.register_employee(&self.key.device_id(), crate::now_ms());
+            req.employee_id = rec.employee_id.clone();
+            Some(rec)
+        } else {
+            // A further device of somebody who already has an ID.
+            if !dir.is_registered(&req.employee_id) {
+                bail!(
+                    "{} is not a registered employee ID; a new employee gets the next ID automatically",
+                    req.employee_id
+                );
+            }
+            if let Some(e) = dir
+                .employees
+                .iter()
+                .find(|e| e.employee_id == req.employee_id)
+            {
+                // The name is the one the directory has, not the one typed on the
+                // new device.
+                req.display_name = e.display_name.clone();
+                if req.department_id.trim().is_empty() {
+                    req.department_id = e.department_id.clone();
+                }
+                if req.designation.trim().is_empty() {
+                    req.designation = e.designation.clone();
+                }
+            }
+            None
+        };
+        let req = &req;
         let cert = DeviceAuthorization::issue(
             &mut org,
             device_pubkey,
@@ -402,7 +458,6 @@ impl AppCore {
             crate::now_ms(),
         )?;
         org.save(&self.keystore)?;
-        let mut dir = self.current_directory().await;
         dir.authorizations.retain(|a| {
             DeviceAuthorization::decode(a)
                 .map(|c| c.device_id != cert.device_id)
@@ -434,6 +489,7 @@ impl AppCore {
                 email: String::new(),
                 is_admin: cert.is_admin(),
                 status: "active".into(),
+                name_revision: 0,
             }),
         }
         if !cert.department_id.is_empty()
@@ -452,7 +508,63 @@ impl AppCore {
         dir.preauth
             .retain(|p| p.employee_id != cert.employee_id.as_str());
         self.publish_directory(&org, dir).await?;
+        if let Some(rec) = registered {
+            self.audit_admin(
+                "employee_registered",
+                Some(rec.employee_id.clone()),
+                Some(format!(
+                    "{} · registration {}",
+                    cert.display_name, rec.registration_id
+                )),
+            )
+            .await;
+            info!(employee = %rec.employee_id, "employee ID allocated");
+        }
         Ok(cert)
+    }
+
+    /// Only the device the directory names may allocate employee IDs. Two devices
+    /// allocating on their own could hand out the same number.
+    pub(crate) fn require_registration_authority(
+        &self,
+        dir: &DirectorySnapshot,
+    ) -> anyhow::Result<()> {
+        let me = self.key.device_id().to_hex();
+        match dir.registration_authority.as_deref() {
+            Some(a) if a == me => Ok(()),
+            Some(a) => bail!(
+                "only the registration authority (device {}) can register a new employee. Approve the request there. No ID has been allocated.",
+                DeviceId::from_hex(a)
+                    .map(|d| d.fingerprint())
+                    .unwrap_or_else(|_| a.to_string())
+            ),
+            None => bail!(
+                "this organization has no registration authority; make an administrator device the authority first. No ID has been allocated."
+            ),
+        }
+    }
+
+    /// Move the registration authority to this administrator device. To be used
+    /// when the previous authority is gone for good: while both devices exist only
+    /// the one named in the newest directory allocates.
+    pub async fn admin_take_registration_authority(&self) -> anyhow::Result<()> {
+        let _one_at_a_time = self.registration.lock().await;
+        let org = self.load_org_key()?;
+        let mut dir = self.current_directory().await;
+        let me = self.key.device_id().to_hex();
+        if dir.registration_authority.as_deref() == Some(me.as_str()) {
+            return Ok(());
+        }
+        let before = dir.registration_authority.replace(me.clone());
+        dir.next_employee_seq = dir.next_seq();
+        self.publish_directory(&org, dir).await?;
+        self.audit_admin(
+            "registration_authority_moved",
+            Some(me),
+            before.map(|b| format!("from {b}")),
+        )
+        .await;
+        Ok(())
     }
 
     /* -------------------------------------------------------- admin ops */
@@ -560,13 +672,32 @@ impl AppCore {
             bail!("employee id and display name are required");
         }
         let mut dir = self.current_directory().await;
+        if !dir.is_registered(&rec.employee_id) {
+            bail!(
+                "{} is not a registered employee ID. A new employee gets an ID when their device is approved or a token is created for them.",
+                rec.employee_id
+            );
+        }
+        let mut rec = rec;
         match dir
             .employees
             .iter_mut()
             .find(|e| e.employee_id == rec.employee_id)
         {
-            Some(e) => *e = rec.clone(),
-            None => dir.employees.push(rec.clone()),
+            Some(e) => {
+                // A name set by an administrator counts as the next revision, so
+                // that it stands against the name the employee chose before it.
+                rec.name_revision = if e.display_name == rec.display_name {
+                    e.name_revision
+                } else {
+                    e.name_revision + 1
+                };
+                *e = rec.clone();
+            }
+            None => {
+                rec.name_revision = 0;
+                dir.employees.push(rec.clone());
+            }
         }
         if !rec.department_id.is_empty()
             && !dir
@@ -633,13 +764,31 @@ impl AppCore {
         rec: EmployeeRecord,
         valid_days: u32,
     ) -> anyhow::Result<PreAuthResult> {
+        let _one_at_a_time = self.registration.lock().await;
         let org = self.load_org_key()?;
-        if rec.employee_id.trim().is_empty() {
-            bail!("employee id is required");
-        }
+        let mut rec = rec;
+        rec.employee_id = rec.employee_id.trim().to_string();
         let token = preauth::generate_token();
         let expires_ms = crate::now_ms() + valid_days.max(1) as u64 * 86_400_000;
         let mut dir = self.current_directory().await;
+        if rec.employee_id.is_empty() {
+            // A token for somebody new: their ID is allocated now, by the authority.
+            self.require_registration_authority(&dir)?;
+            if rec.display_name.trim().is_empty() {
+                bail!("a display name is required for a new employee");
+            }
+            rec.employee_id = dir
+                .register_employee(&self.key.device_id(), crate::now_ms())
+                .employee_id;
+            if rec.status.is_empty() {
+                rec.status = "active".into();
+            }
+        } else if !dir.is_registered(&rec.employee_id) {
+            bail!(
+                "{} is not a registered employee ID; leave the ID empty for a new employee",
+                rec.employee_id
+            );
+        }
         if !dir
             .employees
             .iter()
@@ -752,6 +901,7 @@ impl AppCore {
                 authorization: cert.map(|c| c.summary()),
             });
         }
+        let next_employee_id = qtonz_identity::documents::format_employee_id(snap.next_seq());
         DirectoryView {
             org_name: snap.org_name,
             employees: snap.employees,
@@ -759,6 +909,11 @@ impl AppCore {
             channel_grants: snap.channel_grants,
             devices: views,
             versions: self.our_versions(),
+            is_registration_authority: snap.registration_authority.as_deref()
+                == Some(self.key.device_id().to_hex().as_str()),
+            next_employee_id,
+            registration_authority: snap.registration_authority,
+            registrations: snap.registrations,
         }
     }
 

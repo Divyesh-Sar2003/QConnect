@@ -97,7 +97,6 @@ pub struct IdentityStatus {
 #[ts(export)]
 pub struct CreateOrgRequest {
     pub org_name: String,
-    pub employee_id: String,
     pub display_name: String,
     pub department_id: String,
     pub department_name: String,
@@ -110,13 +109,16 @@ pub struct CreateOrgRequest {
 #[ts(export)]
 pub struct CreateOrgResult {
     pub org_id: String,
+    /// The ID allocated to the creator: always the first one.
+    pub employee_id: String,
     pub export_path: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct JoinRequest {
-    pub employee_id: String,
+    /// The name the person asks for. The employee ID is not asked for: the
+    /// registration authority allocates it on approval.
     pub display_name: String,
     /// Administrator host/IP (optional: discovered devices are tried otherwise).
     pub admin_host: Option<String>,
@@ -180,6 +182,14 @@ pub struct DirectoryView {
     pub channel_grants: Vec<ChannelGrant>,
     pub devices: Vec<DeviceView>,
     pub versions: DocumentVersions,
+    /// The administrator device (hex id) that allocates employee IDs, if any.
+    pub registration_authority: Option<String>,
+    /// This device is that authority.
+    pub is_registration_authority: bool,
+    /// The ID the next new employee will get.
+    pub next_employee_id: String,
+    /// Every ID ever allocated, including those of deactivated employees.
+    pub registrations: Vec<qtonz_identity::documents::RegistrationRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]

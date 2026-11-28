@@ -49,6 +49,8 @@ pub enum CoreEvent {
     TransfersChanged(Vec<crate::api::messaging::TransferView>),
     /// This device's own presence changed (chosen by the user, or idle detection).
     PresenceChanged(crate::api::messaging::OwnPresence),
+    /// The settings lock opened, closed, or a wrong password was entered.
+    SettingsLock(crate::lock::SettingsLockStatus),
     /// The notifications of this device changed (a reaction arrived, some were read).
     NotificationsChanged {
         /// Unread, as the bell shows it.

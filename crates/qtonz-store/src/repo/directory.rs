@@ -181,3 +181,164 @@ mod tests {
         .unwrap();
     }
 }
+
+/* ------------------------------------------------ employee registrations */
+
+/// Employee ID to registration id, for every allocation this device has seen.
+pub fn registrations(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<String, String>, StoreError> {
+    let mut st = conn.prepare("SELECT employee_id, registration_id FROM employee_registrations")?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Remember an allocation. An ID already known keeps the registration it has.
+pub fn remember_registration(
+    conn: &Connection,
+    employee_id: &str,
+    registration_id: &str,
+    registered_ms: i64,
+    registered_by: &str,
+    version: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO employee_registrations (employee_id, registration_id, registered_ms, registered_by, first_seen_version) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![employee_id, registration_id, registered_ms, registered_by, version],
+    )?;
+    Ok(())
+}
+
+/* ---------------------------------------------------------- name changes */
+
+/// The newest accepted name change of one employee.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameRow {
+    pub employee_id: String,
+    pub display_name: String,
+    pub revision: u64,
+    pub changed_ms: i64,
+    pub device_id: qtonz_proto::DeviceId,
+    /// The signed record, as received.
+    pub record: Vec<u8>,
+}
+
+fn name_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NameRow> {
+    Ok(NameRow {
+        employee_id: r.get(0)?,
+        display_name: r.get(1)?,
+        revision: r.get::<_, i64>(2)? as u64,
+        changed_ms: r.get(3)?,
+        device_id: r.get(4)?,
+        record: r.get(5)?,
+    })
+}
+
+const NAME_SQL: &str =
+    "SELECT employee_id, display_name, revision, changed_ms, device_id, record FROM name_changes";
+
+pub fn name_change(conn: &Connection, employee_id: &str) -> Result<Option<NameRow>, StoreError> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            &format!("{NAME_SQL} WHERE employee_id = ?1"),
+            rusqlite::params![employee_id],
+            name_row,
+        )
+        .optional()?)
+}
+
+pub fn name_changes(conn: &Connection) -> Result<Vec<NameRow>, StoreError> {
+    let mut st = conn.prepare(&format!("{NAME_SQL} ORDER BY employee_id"))?;
+    let rows = st.query_map([], name_row)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The display name the directory table holds for an employee.
+pub fn user_name(conn: &Connection, employee_id: &str) -> Result<Option<String>, StoreError> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT display_name FROM users WHERE employee_id = ?1",
+            rusqlite::params![employee_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Put a name change in force: remember the record, write the name where names are
+/// read from, and add it to the history.
+pub fn store_name_change(
+    conn: &Connection,
+    row: &NameRow,
+    old_name: &str,
+    received_ms: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO name_changes (employee_id, display_name, revision, changed_ms, device_id, record)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(employee_id) DO UPDATE SET display_name = excluded.display_name, revision = excluded.revision,
+           changed_ms = excluded.changed_ms, device_id = excluded.device_id, record = excluded.record",
+        rusqlite::params![
+            row.employee_id,
+            row.display_name,
+            row.revision as i64,
+            row.changed_ms,
+            row.device_id,
+            row.record
+        ],
+    )?;
+    conn.execute(
+        "UPDATE users SET display_name = ?2, updated_ms = ?3 WHERE employee_id = ?1",
+        rusqlite::params![row.employee_id, row.display_name, received_ms],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO name_change_history (employee_id, revision, old_name, new_name, changed_ms, device_id, received_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            row.employee_id,
+            row.revision as i64,
+            old_name,
+            row.display_name,
+            row.changed_ms,
+            row.device_id,
+            received_ms
+        ],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameHistoryRow {
+    pub employee_id: String,
+    pub revision: u64,
+    pub old_name: String,
+    pub new_name: String,
+    pub changed_ms: i64,
+    pub device_id: qtonz_proto::DeviceId,
+    pub received_ms: i64,
+}
+
+/// Accepted name changes, newest first.
+pub fn name_history(conn: &Connection, limit: u32) -> Result<Vec<NameHistoryRow>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT employee_id, revision, old_name, new_name, changed_ms, device_id, received_ms
+         FROM name_change_history ORDER BY received_ms DESC, id DESC LIMIT ?1",
+    )?;
+    let rows = st
+        .query_map(rusqlite::params![limit], |r| {
+            Ok(NameHistoryRow {
+                employee_id: r.get(0)?,
+                revision: r.get::<_, i64>(1)? as u64,
+                old_name: r.get(2)?,
+                new_name: r.get(3)?,
+                changed_ms: r.get(4)?,
+                device_id: r.get(5)?,
+                received_ms: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}

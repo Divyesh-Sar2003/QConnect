@@ -19,8 +19,11 @@ pub mod employees;
 pub mod enrollment;
 pub mod files;
 pub mod groups;
+pub mod install;
+pub mod lock;
 pub mod logging;
 pub mod messaging;
+pub mod names;
 pub mod notifications;
 pub mod paths;
 pub mod platform;
@@ -33,6 +36,10 @@ pub use app::AppCore;
 pub use bus::{CoreEvent, EventBus};
 pub use config::{AppConfig, Theme, UiConfig};
 pub use paths::AppPaths;
+
+/// Stands in for the name of someone the directory no longer lists. An employee ID
+/// is never shown outside Administration (`docs/09` §2.5).
+pub const UNKNOWN_EMPLOYEE: &str = "Former employee";
 
 /// Application version (from the workspace manifest).
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

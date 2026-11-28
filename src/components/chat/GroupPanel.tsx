@@ -36,7 +36,7 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
     const f = filter.trim().toLowerCase();
     return (employees ?? [])
       .filter((e) => e.status === "active" && !inGroup.has(e.employee_id))
-      .filter((e) => !f || e.display_name.toLowerCase().includes(f) || e.employee_id.toLowerCase().includes(f))
+      .filter((e) => !f || e.display_name.toLowerCase().includes(f) || e.designation.toLowerCase().includes(f))
       .sort((a, b) => a.display_name.localeCompare(b.display_name));
   }, [employees, info.members, filter]);
 
@@ -179,7 +179,9 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
                     {m.display_name}
                     {self && <span className="text-faint font-normal"> (you)</span>}
                   </span>
-                  <span className="block text-[11.5px] text-muted">{m.employee_id}</span>
+                  <span className="block text-[11.5px] text-muted">
+                    {(employees ?? []).find((e) => e.employee_id === m.employee_id)?.designation ?? ""}
+                  </span>
                 </span>
                 {m.role === "admin" && <Badge tone="brand">Admin</Badge>}
                 {admin && !self && (

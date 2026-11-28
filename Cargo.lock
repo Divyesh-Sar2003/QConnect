@@ -3747,6 +3747,7 @@ dependencies = [
  "tokio",
  "tracing",
  "user-idle",
+ "zeroize",
 ]
 
 [[package]]
@@ -3759,6 +3760,7 @@ dependencies = [
  "hostname",
  "image",
  "ipnet",
+ "os_info",
  "qtonz-files",
  "qtonz-identity",
  "qtonz-net",
@@ -3777,6 +3779,7 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

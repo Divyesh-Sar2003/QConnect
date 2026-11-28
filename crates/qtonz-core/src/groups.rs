@@ -149,7 +149,7 @@ impl AppCore {
                         .iter()
                         .find(|u| u.employee_id == m.employee_id)
                         .map(|u| u.display_name.clone())
-                        .unwrap_or_else(|| m.employee_id.clone()),
+                        .unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string()),
                     employee_id: m.employee_id,
                     role: m.role,
                 })

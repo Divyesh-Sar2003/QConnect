@@ -19,6 +19,7 @@ import { useIdentityStore } from "../../stores/identity";
 import { totalUnread, useChatStore } from "../../stores/chat";
 import { unreadBroadcasts, useBroadcastStore } from "../../stores/broadcasts";
 import { useNotificationStore } from "../../stores/notifications";
+import { isOpen, useLockStore } from "../../stores/lock";
 
 const items: { to: string; label: string; icon: LucideIcon; end?: boolean }[] = [
   { to: "/messages/all", label: "All Messages", icon: Inbox },
@@ -36,6 +37,11 @@ const items: { to: string; label: string; icon: LucideIcon; end?: boolean }[] = 
 export function NavRail() {
   const isAdmin = useIdentityStore((s) => s.status?.is_admin ?? false);
   const pendingCount = useIdentityStore((s) => s.pending.length);
+  // Network Devices is an administrator's screen: listed on an administrator device
+  // and while an administrator session is open (or before enrollment, when nothing
+  // is locked). The core guards its data either way.
+  const lockOpen = useLockStore((s) => isOpen(s.status));
+  const shown = items.filter((i) => i.to !== "/network/devices" || isAdmin || lockOpen);
   const unread = useChatStore((s) => totalUnread(s.conversations));
   const unreadBroadcast = useBroadcastStore((s) => unreadBroadcasts(s.broadcasts));
   // Which rail entries carry a count.
@@ -57,7 +63,7 @@ export function NavRail() {
       >
         Q
       </div>
-      {items.map(({ to, label, icon: Icon }) => (
+      {shown.map(({ to, label, icon: Icon }) => (
         <NavLink
           key={to}
           to={to}

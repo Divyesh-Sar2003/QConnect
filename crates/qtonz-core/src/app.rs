@@ -93,6 +93,10 @@ pub struct AppCore {
     pex_snapshot: Arc<StdMutex<Vec<Shareable>>>,
     pex_targets: RwLock<Vec<SocketAddrV4>>,
     pex_attempted: StdMutex<HashMap<DeviceId, Instant>>,
+    /// The administrator session that opens the network settings (in memory only).
+    pub(crate) lock: crate::lock::SettingsLock,
+    /// One employee-ID allocation at a time on this device (`docs/09` §2.4).
+    pub(crate) registration: tokio::sync::Mutex<()>,
     started: Instant,
 }
 
@@ -316,6 +320,8 @@ impl AppCore {
             pex_snapshot: Arc::new(StdMutex::new(Vec::new())),
             pex_targets: RwLock::new(Vec::new()),
             pex_attempted: StdMutex::new(HashMap::new()),
+            lock: Default::default(),
+            registration: tokio::sync::Mutex::new(()),
             started: Instant::now(),
         });
 
@@ -336,6 +342,8 @@ impl AppCore {
         core.spawn_learned_consumer(learned_rx);
         core.spawn_restricted_consumer(restricted_rx);
         core.spawn_queue_ticker();
+        core.spawn_lock_watch();
+        core.note_version_started().await;
         // Files of messages that were deleted while this device could not remove them.
         core.purge_deleted_files().await;
         core.spawn_group_relay(relay_rx);
@@ -495,7 +503,9 @@ impl AppCore {
                 }
             },
             employee_id: l.employee_id.map(|e| e.to_string()),
-            display_name: cert.as_ref().map(|c| c.display_name.clone()),
+            // The name in force (an employee may have changed theirs since the
+            // authorization was issued); department and designation as authorized.
+            display_name: cert.as_ref().map(|_| l.display_name.clone()),
             department_id: cert.as_ref().map(|c| c.department_id.clone()),
             designation: cert.as_ref().map(|c| c.designation.clone()),
             device_id: self.key.device_id().to_hex(),
@@ -533,7 +543,7 @@ impl AppCore {
         self.store
             .run(move |c| {
                 identity_repo::clear_membership(c, now)?;
-                c.execute_batch("DELETE FROM trusted_peers; DELETE FROM devices; DELETE FROM users; DELETE FROM departments; DELETE FROM policy_documents; DELETE FROM revocations; DELETE FROM policy_acks; DELETE FROM enrollment_requests;")?;
+                c.execute_batch("DELETE FROM trusted_peers; DELETE FROM devices; DELETE FROM users; DELETE FROM departments; DELETE FROM policy_documents; DELETE FROM revocations; DELETE FROM policy_acks; DELETE FROM enrollment_requests; DELETE FROM employee_registrations; DELETE FROM name_changes; DELETE FROM name_change_history;")?;
                 Ok(())
             })
             .await?;
@@ -1393,6 +1403,10 @@ impl AppCore {
         s
     }
 
+    pub(crate) fn uptime_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
     pub async fn app_info(&self) -> AppInfo {
         let cfg = self.config.read().await;
         AppInfo {
@@ -1547,6 +1561,9 @@ impl AppCore {
                             .unwrap()
                             .insert(info.device_id, info.presence);
                         core.push_documents_to(info.device_id).await;
+                        // After the directory: a name change is accepted only from
+                        // a device the receiver already knows.
+                        core.push_names_to(info.device_id).await;
                         core.sync_on_connected(info.device_id).await;
                         if info.capabilities.iter().any(|c| c == CAP_PEX) {
                             if let Ok(f) = Frame::new(FrameType::Peers, &core.our_peers()) {
@@ -1619,6 +1636,13 @@ impl AppCore {
                         FrameType::PolicyAck => {
                             if let Ok(a) = frame.decode_payload::<PolicyAck>() {
                                 core.on_policy_ack(device_id, a).await;
+                            }
+                        }
+                        FrameType::NameChanges => {
+                            if let Ok(n) =
+                                frame.decode_payload::<qtonz_proto::policy::NameChanges>()
+                            {
+                                core.on_name_changes(device_id, n).await;
                             }
                         }
                         FrameType::Peers => {
@@ -1826,7 +1850,6 @@ mod tests {
         let (n, _, _) = core_with(dn, "new-pc").await;
         a.org_create(CreateOrgRequest {
             org_name: "Qtonz Test".into(),
-            employee_id: "QT-0001".into(),
             display_name: "Admin".into(),
             department_id: "IT".into(),
             department_name: "IT".into(),
@@ -1836,7 +1859,6 @@ mod tests {
         .await
         .unwrap();
         n.enroll_start(JoinRequest {
-            employee_id: "QT-0002".into(),
             display_name: "Newbie".into(),
             admin_host: Some("127.0.0.1".into()),
             admin_port: Some(ta),
@@ -1907,6 +1929,601 @@ mod tests {
         panic!("expected {want:?}, got {:?}", texts(core, conv).await);
     }
 
+    /// Module F2: the settings lock on an administrator device and on an employee's
+    /// device, with the password hash arriving through the signed policy.
+    #[tokio::test]
+    async fn settings_lock_opens_only_with_the_administrator_password() {
+        let (da, dn) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // Not enrolled: nothing is locked (decision D4).
+        let (fresh, _, _) = core_with(tempfile::tempdir().unwrap().path(), "fresh-pc").await;
+        assert!(!fresh.settings_lock_status().await.required);
+        assert!(fresh.require_settings_session().await.is_ok());
+        fresh.shutdown().await;
+
+        let (a, n) = enrolled_pair(da.path(), dn.path()).await;
+        // Enrolled, no password yet: locked everywhere, and there is nothing to enter.
+        for core in [&a, &n] {
+            let s = core.settings_lock_status().await;
+            assert!(s.required && !s.password_set && !s.unlocked);
+            assert!(core.require_settings_session().await.is_err());
+            assert!(core.settings_unlock("anything at all").await.is_err());
+        }
+        assert_eq!(n.settings_lock_status().await.failed_attempts, 0);
+
+        // Only an administrator device can set it, and not a weak one.
+        assert!(n
+            .admin_set_settings_password("long enough 123")
+            .await
+            .is_err());
+        assert!(a.admin_set_settings_password("short").await.is_err());
+        a.admin_set_settings_password("long enough 123")
+            .await
+            .unwrap();
+        let stored = a.current_policy().await.settings_password_hash.unwrap();
+        assert!(stored.starts_with("$argon2id$") && !stored.contains("long enough"));
+
+        // The employee's device receives the hash with the policy.
+        let n2 = n.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let n = n2.clone();
+                    Box::pin(async move { n.settings_lock_status().await.password_set })
+                },
+                10
+            )
+            .await,
+            "the policy did not reach the employee's device"
+        );
+
+        // Wrong passwords are counted and audited; the lock stays shut.
+        assert!(n.settings_unlock("long enough 124").await.is_err());
+        assert!(n.settings_unlock("").await.is_err());
+        let s = n.settings_lock_status().await;
+        assert_eq!(
+            (s.failed_attempts, s.unlocked, s.retry_after_secs),
+            (2, false, 0)
+        );
+        assert!(!n.settings_open());
+
+        // The right one opens a session and clears the count.
+        let s = n.settings_unlock("long enough 123").await.unwrap();
+        assert!(s.unlocked && s.failed_attempts == 0);
+        assert!(s.seconds_left > 4 * 60 && s.seconds_left <= 5 * 60);
+        assert!(n.require_settings_session().await.is_ok());
+        assert!(n.settings_open());
+        let log = n.audit_recent(Some("security".into()), 50).await;
+        assert!(log.iter().any(|r| r.action == "settings_unlocked"));
+        assert_eq!(
+            log.iter()
+                .filter(|r| r.action == "settings_unlock_failed")
+                .count(),
+            2
+        );
+        assert!(log
+            .iter()
+            .all(|r| !r.detail.clone().unwrap_or_default().contains("long enough")));
+
+        // Lock now.
+        assert!(!n.settings_lock_now().await.unlocked);
+        assert!(n.require_settings_session().await.is_err());
+
+        // After five wrong passwords a waiting time applies, even to the right one.
+        for _ in 0..5 {
+            assert!(n.settings_unlock("wrong wrong wrong").await.is_err());
+        }
+        let s = n.settings_lock_status().await;
+        assert_eq!(s.failed_attempts, 5);
+        assert!(s.retry_after_secs > 0 && s.retry_after_secs <= 30);
+        let e = n.settings_unlock("long enough 123").await.unwrap_err();
+        assert!(e.contains("Too many"), "{e}");
+        assert!(!n.settings_open());
+
+        // A session ends when the administrator replaces the password, and the
+        // waiting time of the old one does not outlive it on the administrator's own
+        // device. Publishing an ordinary policy keeps the password.
+        a.settings_unlock("long enough 123").await.unwrap();
+        let mut edited = a.current_policy().await;
+        edited.settings_password_hash = None;
+        edited.settings_lock_minutes = 500;
+        edited.auto_download_mb = 3;
+        a.admin_publish_policy(edited).await.unwrap();
+        let p = a.current_policy().await;
+        assert_eq!(p.settings_password_hash.as_deref(), Some(stored.as_str()));
+        assert_eq!(p.settings_lock_minutes, 60, "brought inside its bounds");
+        assert!(
+            a.settings_open(),
+            "an ordinary policy change keeps the session"
+        );
+        a.admin_set_settings_password("another one 4567")
+            .await
+            .unwrap();
+        assert!(!a.settings_open());
+        assert!(a.settings_unlock("long enough 123").await.is_err());
+        assert!(a.settings_unlock("another one 4567").await.is_ok());
+        a.shutdown().await;
+        n.shutdown().await;
+    }
+
+    /// Module F5: employee IDs are allocated by one device, in order, and a second
+    /// allocation of the same ID is refused by every device that saw the first.
+    #[tokio::test]
+    async fn employee_ids_come_from_the_registration_authority() {
+        use qtonz_identity::documents::{EmployeeRecord, SignedDocument};
+        use qtonz_proto::policy::PolicyKind;
+        let (da, dn, dc) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, n) = enrolled_pair(da.path(), dn.path()).await;
+        // The creator is QPL001, the first to join QPL002; nobody typed either.
+        let view = a.directory_view().await;
+        assert_eq!(
+            a.identity_status().await.employee_id.as_deref(),
+            Some("QPL001")
+        );
+        assert_eq!(
+            n.identity_status().await.employee_id.as_deref(),
+            Some("QPL002")
+        );
+        assert!(view.is_registration_authority);
+        assert_eq!(view.next_employee_id, "QPL003");
+        assert_eq!(view.registrations.len(), 2);
+        assert_eq!(view.registrations[1].registered_by, a.device_id().to_hex());
+        let log = a.audit_recent(Some("admin".into()), 50).await;
+        assert!(log
+            .iter()
+            .any(|r| r.action == "employee_registered" && r.subject.as_deref() == Some("QPL002")));
+
+        // A typed ID is never accepted for somebody new.
+        let typed = EmployeeRecord {
+            employee_id: "QPL050".into(),
+            display_name: "Typed".into(),
+            department_id: "IT".into(),
+            designation: "".into(),
+            email: "".into(),
+            is_admin: false,
+            status: "active".into(),
+            name_revision: 0,
+        };
+        assert!(a.admin_upsert_employee(typed.clone()).await.is_err());
+        assert!(a.admin_create_preauth(typed, 1).await.is_err());
+
+        // A second administrator device is not the authority: it cannot register a
+        // new employee, and says so without allocating anything.
+        let key = a
+            .org_export_key("correct horse battery", None)
+            .await
+            .unwrap();
+        n.org_import_key(crate::api::identity::ImportOrgKeyRequest {
+            path: key,
+            passphrase: "correct horse battery".into(),
+            employee_id: None,
+            display_name: None,
+            department_id: None,
+            designation: None,
+        })
+        .await
+        .unwrap();
+        assert!(!n.directory_view().await.is_registration_authority);
+        let tn = n.config().await.discovery.messaging_port;
+        let (c, _, _) = core_with(dc.path(), "third-pc").await;
+        c.enroll_start(JoinRequest {
+            display_name: "Somebody Else".into(),
+            admin_host: Some("127.0.0.1".into()),
+            admin_port: Some(tn),
+            token: None,
+        })
+        .await
+        .unwrap();
+        let n2 = n.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let n = n2.clone();
+                    Box::pin(async move { !n.pending_enrollments().await.is_empty() })
+                },
+                10
+            )
+            .await
+        );
+        let pending = n.pending_enrollments().await;
+        assert_eq!(pending[0].row.requested_employee, None);
+        let approve = |employee: &str| AuthorizationRequest {
+            employee_id: employee.into(),
+            display_name: "".into(),
+            department_id: "".into(),
+            designation: "".into(),
+            roles: vec![],
+            device_name: "".into(),
+            platform: "".into(),
+            expires_days: None,
+        };
+        let e = n
+            .admin_approve(&pending[0].row.request_id, approve(""))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("registration authority"), "{e}");
+        assert_eq!(
+            n.pending_enrollments().await.len(),
+            1,
+            "the request still waits"
+        );
+        assert_eq!(n.directory_view().await.next_employee_id, "QPL003");
+        assert!(n
+            .admin_approve(&pending[0].row.request_id, approve("QPL404"))
+            .await
+            .is_err());
+        // It can approve a further device of an existing employee: the ID and the
+        // name are the ones the directory has, not what the new device asked for.
+        let s = n
+            .admin_approve(&pending[0].row.request_id, approve("QPL002"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (s.employee_id.as_str(), s.display_name.as_str()),
+            ("QPL002", "Newbie")
+        );
+        let c2 = c.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let c = c2.clone();
+                    Box::pin(async move { c.identity_status().await.state == "enrolled" })
+                },
+                10
+            )
+            .await
+        );
+        assert_eq!(
+            c.identity_status().await.employee_id.as_deref(),
+            Some("QPL002")
+        );
+        assert_eq!(n.directory_view().await.registrations.len(), 2);
+
+        // The authority moves to the second device; from then on only it allocates.
+        n.admin_take_registration_authority().await.unwrap();
+        let a2 = a.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let a = a2.clone();
+                    Box::pin(async move { !a.directory_view().await.is_registration_authority })
+                },
+                10
+            )
+            .await,
+            "the first device did not learn that it is no longer the authority"
+        );
+        let dora = EmployeeRecord {
+            employee_id: "".into(),
+            display_name: "Dora".into(),
+            department_id: "DEV".into(),
+            designation: "".into(),
+            email: "".into(),
+            is_admin: false,
+            status: "active".into(),
+            name_revision: 0,
+        };
+        assert!(a.admin_create_preauth(dora.clone(), 1).await.is_err());
+        let token = n.admin_create_preauth(dora, 1).await.unwrap();
+        assert_eq!(token.employee_id, "QPL003");
+        assert_eq!(n.directory_view().await.next_employee_id, "QPL004");
+
+        // Somebody signs a directory in which QPL003 is a different registration
+        // (as two devices allocating on their own would). Every device that saw the
+        // first one refuses it and records why.
+        let a3 = a.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let a = a3.clone();
+                    Box::pin(async move { a.directory_view().await.registrations.len() == 3 })
+                },
+                10
+            )
+            .await
+        );
+        let before = a.directory_view().await.versions.directory;
+        let mut forged = n.current_directory().await;
+        forged.registrations[2].registration_id = "00112233445566778899aabbccddeeff".into();
+        let doc = SignedDocument::sign(
+            &n.load_org_key().unwrap(),
+            PolicyKind::DirectorySnapshot,
+            before + 1,
+            n.device_id(),
+            crate::now_ms(),
+            &forged,
+        )
+        .unwrap();
+        let e = a
+            .apply_document(&doc.encode().unwrap(), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("duplicate allocation"), "{e}");
+        assert_eq!(a.directory_view().await.versions.directory, before);
+        let log = a.audit_recent(Some("security".into()), 50).await;
+        let entry = log
+            .iter()
+            .find(|r| r.action == "registration_conflict")
+            .expect("the refusal is in the security log");
+        assert_eq!(entry.severity, "critical");
+        assert!(entry.detail.clone().unwrap().contains("QPL003"));
+        a.shutdown().await;
+        n.shutdown().await;
+        c.shutdown().await;
+    }
+
+    /// Module F7: an employee changes their own display name. It reaches every
+    /// device, is written into the directory by the registration authority, is
+    /// recorded, and cannot be used to change anything or anyone else.
+    #[tokio::test]
+    async fn an_employee_changes_their_own_display_name() {
+        use qtonz_identity::name_change::NameChange;
+        let (da, dn, dc) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, n) = enrolled_pair(da.path(), dn.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
+        let name_of = |core: Arc<AppCore>, id: &'static str| async move {
+            core.directory_view()
+                .await
+                .employees
+                .into_iter()
+                .find(|e| e.employee_id == id)
+                .map(|e| e.display_name)
+                .unwrap_or_default()
+        };
+        let conv = a.open_dm("QPL002").await.unwrap();
+        a.send_message(&conv, "hello", None).await.unwrap();
+        wait_texts(&n, &conv, &["hello"], 10).await;
+        assert_eq!(a.conversations().await[0].display_title, "Newbie");
+
+        // Refused before anything is signed: too short, a control character, a name
+        // somebody else has (whatever its case or spacing), the name one already has.
+        for bad in ["N", "Ni\tna", "admin", " CAROL ", "Newbie"] {
+            assert!(n.change_display_name(bad).await.is_err(), "{bad:?}");
+        }
+        assert!(n.name_change_history(10).await.is_empty());
+
+        let before = a.directory_view().await.versions.directory;
+        n.change_display_name("  Nina   Patel ").await.unwrap();
+        // At once on the device that made it, including what it announces of itself.
+        assert_eq!(
+            n.identity_status().await.display_name.as_deref(),
+            Some("Nina Patel")
+        );
+        // On the others as soon as they receive it; old messages show the new name.
+        until(
+            "the administrator and Carol see the new name",
+            10,
+            || async {
+                name_of(a.clone(), "QPL002").await == "Nina Patel"
+                    && name_of(c.clone(), "QPL002").await == "Nina Patel"
+            },
+        )
+        .await;
+        assert_eq!(a.conversations().await[0].display_title, "Nina Patel");
+        let active = a.employees_active().await;
+        assert!(active.iter().any(|e| e.display_name == "Nina Patel"));
+        assert!(!active.iter().any(|e| e.display_name == "Newbie"));
+        // The registration authority wrote it into a signed directory.
+        until("the directory carries the name", 10, || async {
+            let raw = a.raw_directory().await;
+            let e = raw
+                .employees
+                .iter()
+                .find(|e| e.employee_id == "QPL002")
+                .unwrap();
+            e.display_name == "Nina Patel" && e.name_revision == 1
+        })
+        .await;
+        assert!(a.directory_view().await.versions.directory > before);
+        // Nothing else about the employee moved.
+        let e = a
+            .directory_view()
+            .await
+            .employees
+            .into_iter()
+            .find(|e| e.employee_id == "QPL002")
+            .unwrap();
+        assert_eq!(
+            (e.department_id.as_str(), e.designation.as_str(), e.is_admin),
+            ("DEV", "Engineer", false)
+        );
+        assert_eq!(
+            n.identity_status().await.employee_id.as_deref(),
+            Some("QPL002")
+        );
+
+        // Recorded on every device, with the device it was made on.
+        for core in [&a, &n, &c] {
+            let h = core.name_change_history(10).await;
+            assert_eq!(h.len(), 1);
+            assert_eq!(
+                (
+                    h[0].employee_id.as_str(),
+                    h[0].old_name.as_str(),
+                    h[0].new_name.as_str(),
+                    h[0].revision
+                ),
+                ("QPL002", "Newbie", "Nina Patel", 1)
+            );
+            assert_eq!(h[0].device_id, n.device_id().to_hex());
+            let log = core.audit_recent(Some("directory".into()), 20).await;
+            assert!(log.iter().any(|r| r.action == "display_name_changed"));
+        }
+
+        // Not again within ten minutes; and nobody else may take the name now.
+        let e = n
+            .change_display_name("Nina P")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("minute"), "{e}");
+        assert!(c.change_display_name("nina patel").await.is_err());
+
+        // Carol's device signs a change for Nina. Signed correctly, by a device of
+        // the organization, and refused everywhere: it is not a device of Nina's.
+        let org = a.trust.local().org_id;
+        let forged =
+            NameChange::sign(&c.key, org, "QPL002", "Carol Was Here", 2, crate::now_ms()).unwrap();
+        for core in [&a, &n] {
+            let e = core
+                .accept_name_change(forged.clone(), Some(c.device_id()))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not of QPL002"), "{e}");
+        }
+        // The same over the wire: refused, logged, name unchanged.
+        a.on_name_changes(
+            c.device_id(),
+            qtonz_proto::policy::NameChanges {
+                records: vec![serde_bytes::ByteBuf::from(forged.encode().unwrap())],
+            },
+        )
+        .await;
+        assert_eq!(name_of(a.clone(), "QPL002").await, "Nina Patel");
+        assert!(a
+            .audit_recent(Some("security".into()), 20)
+            .await
+            .iter()
+            .any(|r| r.action == "name_change_refused"));
+        // A record altered after signing does not verify.
+        let mut altered =
+            NameChange::sign(&n.key, org, "QPL002", "Nina Q", 2, crate::now_ms()).unwrap();
+        altered.display_name = "Administrator".into();
+        assert!(a
+            .accept_name_change(altered, Some(n.device_id()))
+            .await
+            .is_err());
+
+        // An old record arriving again changes nothing.
+        let old = NameChange::sign(&n.key, org, "QPL002", "Newbie Again", 1, 5).unwrap();
+        assert!(!a
+            .accept_name_change(old, Some(n.device_id()))
+            .await
+            .unwrap());
+        assert_eq!(name_of(a.clone(), "QPL002").await, "Nina Patel");
+
+        // A name set by an administrator stands against the one the employee chose.
+        let mut rec = a
+            .directory_view()
+            .await
+            .employees
+            .into_iter()
+            .find(|e| e.employee_id == "QPL002")
+            .unwrap();
+        rec.display_name = "Nina P. (Accounts)".into();
+        a.admin_upsert_employee(rec).await.unwrap();
+        until(
+            "Nina's device shows the administrator's choice",
+            10,
+            || async {
+                n.identity_status().await.display_name.as_deref() == Some("Nina P. (Accounts)")
+                    && name_of(c.clone(), "QPL002").await == "Nina P. (Accounts)"
+            },
+        )
+        .await;
+        a.shutdown().await;
+        n.shutdown().await;
+        c.shutdown().await;
+    }
+
+    /// Module F4: every text of an edited message is kept, with the same revision
+    /// numbers on both devices; a broadcast can be edited by its sender; deleting a
+    /// message removes its history.
+    #[tokio::test]
+    async fn edits_keep_a_history_on_every_device() {
+        let (da, dn) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, n) = enrolled_pair(da.path(), dn.path()).await;
+        let conv = a.open_dm("QPL002").await.unwrap();
+        let m = a.send_message(&conv, "first", None).await.unwrap();
+        wait_texts(&n, &conv, &["first"], 10).await;
+        assert!(a.message_history(&m).await.unwrap().is_empty());
+        assert!(
+            a.edit_message(&conv, &m, "first").await.is_err(),
+            "unchanged"
+        );
+
+        a.edit_message(&conv, &m, "second").await.unwrap();
+        a.edit_message(&conv, &m, "third").await.unwrap();
+        wait_texts(&n, &conv, &["third"], 10).await;
+        for core in [&a, &n] {
+            let h = core.message_history(&m).await.unwrap();
+            let seen: Vec<(u32, &str, bool, bool)> = h
+                .iter()
+                .map(|r| (r.revision, r.text.as_str(), r.original, r.current))
+                .collect();
+            assert_eq!(
+                seen,
+                vec![
+                    (0, "first", true, false),
+                    (1, "second", false, false),
+                    (2, "third", false, true)
+                ]
+            );
+            assert!(core.messages(&conv, None, 10).await.unwrap()[0]
+                .edited_ms
+                .is_some());
+        }
+        // Only the author edits; the history is not changed by a refused attempt.
+        assert!(n.edit_message(&conv, &m, "hijack").await.is_err());
+        assert_eq!(n.message_history(&m).await.unwrap().len(), 3);
+
+        // Deleted for everyone: the earlier texts go too, on both devices.
+        a.delete_message(&conv, &m).await.unwrap();
+        wait_texts(&n, &conv, &["<deleted>"], 10).await;
+        assert!(a.message_history(&m).await.unwrap().is_empty());
+        assert!(n.message_history(&m).await.unwrap().is_empty());
+
+        // A broadcast: its sender can correct the text, a recipient cannot.
+        let b = a.broadcast_everyone("Office closes at 5").await.unwrap();
+        let n2 = n.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let n = n2.clone();
+                    Box::pin(async move { !n.broadcasts().await.is_empty() })
+                },
+                10
+            )
+            .await
+        );
+        assert!(n.edit_message(&b, &b, "Office closes at 9").await.is_err());
+        a.edit_message(&b, &b, "Office closes at 6").await.unwrap();
+        let n3 = n.clone();
+        assert!(
+            wait_for(
+                move || {
+                    let n = n3.clone();
+                    Box::pin(async move {
+                        let l = n.broadcasts().await;
+                        l[0].row.text.as_deref() == Some("Office closes at 6")
+                            && l[0].row.edited_ms.is_some()
+                    })
+                },
+                10
+            )
+            .await,
+            "the edited broadcast did not arrive"
+        );
+        let h = n.message_history(&b).await.unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(
+            (h[0].text.as_str(), h[0].original),
+            ("Office closes at 5", true)
+        );
+        a.shutdown().await;
+        n.shutdown().await;
+    }
+
     /// Phase 6 on one host: live delivery with ACK and receipts, edit, read marker,
     /// queueing while the peer is offline, delivery after it restarts (no loss, no
     /// duplicates), and restore from an older backup without reusing sequence numbers.
@@ -1917,9 +2534,9 @@ mod tests {
         let (a, n) = enrolled_pair(da.path(), dn.path()).await;
 
         // Live delivery.
-        let conv = a.open_dm("QT-0002").await.unwrap();
-        assert!(a.open_dm("QT-0001").await.is_err(), "no DM with yourself");
-        assert!(a.open_dm("QT-9999").await.is_err(), "unknown employee");
+        let conv = a.open_dm("QPL002").await.unwrap();
+        assert!(a.open_dm("QPL001").await.is_err(), "no DM with yourself");
+        assert!(a.open_dm("QPL999").await.is_err(), "unknown employee");
         let m1 = a.send_message(&conv, "hello", None).await.unwrap();
         wait_texts(&n, &conv, &["hello"], 10).await;
         let nc = n.conversations().await;
@@ -2060,7 +2677,6 @@ mod tests {
         let ta = a.config().await.discovery.messaging_port;
         let (n, _, _) = core_with(dir, device).await;
         n.enroll_start(JoinRequest {
-            employee_id: employee.into(),
             display_name: display.into(),
             admin_host: Some("127.0.0.1".into()),
             admin_port: Some(ta),
@@ -2074,7 +2690,8 @@ mod tests {
                 .pending_enrollments()
                 .await
                 .into_iter()
-                .find(|p| p.row.requested_employee.as_deref() == Some(employee))
+                // The request names nobody: it is found by the name asked for.
+                .find(|p| p.row.requested_name.as_deref() == Some(display))
             {
                 request_id = Some(p.row.request_id);
                 break;
@@ -2141,9 +2758,9 @@ mod tests {
             tempfile::tempdir().unwrap(),
         );
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
-        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
         until("B knows Carol from the directory", 15, || async {
-            b.users().await.iter().any(|u| u.employee_id == "QT-0003")
+            b.users().await.iter().any(|u| u.employee_id == "QPL003")
         })
         .await;
 
@@ -2151,7 +2768,7 @@ mod tests {
             .create_group(CreateGroupRequest {
                 name: "Design".into(),
                 description: "Screens and flows".into(),
-                members: vec!["QT-0002".into(), "QT-0003".into()],
+                members: vec!["QPL002".into(), "QPL003".into()],
                 permissions: None,
             })
             .await
@@ -2169,7 +2786,7 @@ mod tests {
             .create_group(CreateGroupRequest {
                 name: "X".into(),
                 description: String::new(),
-                members: vec!["QT-9999".into()],
+                members: vec!["QPL999".into()],
                 permissions: None,
             })
             .await
@@ -2186,7 +2803,7 @@ mod tests {
         let info = c.group_info(&gid).await.unwrap();
         assert_eq!(info.members.len(), 3);
         assert_eq!(info.my_role.as_deref(), Some("member"));
-        assert_eq!(info.created_by, "QT-0001");
+        assert_eq!(info.created_by, "QPL001");
         assert_eq!(info.description, "Screens and flows");
 
         // Make it a star: B and C refuse each other's device (a local block, as a
@@ -2215,12 +2832,12 @@ mod tests {
         );
 
         // Members cannot administer; an administrator can hand the role on.
-        assert!(c.group_add_member(&gid, "QT-0002").await.is_err());
+        assert!(c.group_add_member(&gid, "QPL002").await.is_err());
         assert!(b
             .group_update(&gid, Some("Mine".into()), None, None)
             .await
             .is_err());
-        a.group_set_admin(&gid, "QT-0002", true).await.unwrap();
+        a.group_set_admin(&gid, "QPL002", true).await.unwrap();
         until("B is an administrator", 10, || async {
             b.group_info(&gid).await.unwrap().my_role.as_deref() == Some("admin")
         })
@@ -2248,7 +2865,7 @@ mod tests {
             &gid,
             "@Carol please review",
             None,
-            &["QT-0003".into(), "QT-7777".into()],
+            &["QPL003".into(), "QPL777".into()],
         )
         .await
         .unwrap();
@@ -2261,7 +2878,7 @@ mod tests {
             "B is muted and not mentioned"
         );
         let last = c.messages(&gid, None, 10).await.unwrap().pop().unwrap();
-        assert_eq!(last.mentions, vec!["QT-0003".to_string()]);
+        assert_eq!(last.mentions, vec!["QPL003".to_string()]);
         // Without a mention the title names the group and the body names the sender:
         // neither can be mistaken for a direct message.
         b.set_conversation_muted(&gid, false).await.unwrap();
@@ -2282,7 +2899,7 @@ mod tests {
         assert_eq!(hits[0].conversation_title.as_deref(), Some("Design Team"));
 
         // Carol is removed: she learns of it, keeps the history, receives nothing more.
-        a.group_remove_member(&gid, "QT-0003").await.unwrap();
+        a.group_remove_member(&gid, "QPL003").await.unwrap();
         until("C knows it was removed", 10, || async {
             c.conversations()
                 .await
@@ -2370,8 +2987,8 @@ mod tests {
             tempfile::tempdir().unwrap(),
         );
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
-        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
-        let dm = a.open_dm("QT-0002").await.unwrap();
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
+        let dm = a.open_dm("QPL002").await.unwrap();
         let pst = a.port_self_test().await;
         assert!(
             pst.checks
@@ -2499,7 +3116,7 @@ mod tests {
 
         // A group of three, with B and C connected to each other as well.
         until("B knows Carol from the directory", 20, || async {
-            b.users().await.iter().any(|u| u.employee_id == "QT-0003")
+            b.users().await.iter().any(|u| u.employee_id == "QPL003")
                 && b.trust.get(&c.device_id()).is_some()
         })
         .await;
@@ -2523,7 +3140,7 @@ mod tests {
             .create_group(CreateGroupRequest {
                 name: "Launch".into(),
                 description: String::new(),
-                members: vec!["QT-0002".into(), "QT-0003".into()],
+                members: vec!["QPL002".into(), "QPL003".into()],
                 permissions: None,
             })
             .await
@@ -2613,7 +3230,7 @@ mod tests {
             tempfile::tempdir().unwrap(),
         );
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
-        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
         let (b_id, c_id) = (b.device_id().to_hex(), c.device_id().to_hex());
         until("everyone has directory v3", 15, || async {
             b.identity_status().await.versions.directory == 3
@@ -2717,7 +3334,7 @@ mod tests {
             .iter()
             .find(|r| r.action == "audit_read_by_admin")
             .expect("the read is logged on the device that was read");
-        assert_eq!(read.actor_employee.as_deref(), Some("QT-0001"));
+        assert_eq!(read.actor_employee.as_deref(), Some("QPL001"));
 
         // Departments: one in use cannot be removed, an empty one can.
         a.admin_upsert_department(qtonz_identity::documents::DepartmentRecord {
@@ -2732,7 +3349,7 @@ mod tests {
         assert!(a.admin_remove_department("OPS").await.is_err());
 
         // Deactivating Carol disconnects her device everywhere and keeps it out.
-        a.admin_set_employee_status("QT-0003", false).await.unwrap();
+        a.admin_set_employee_status("QPL003", false).await.unwrap();
         until(
             "Carol's device is disconnected from A and B",
             10,
@@ -2742,7 +3359,7 @@ mod tests {
                         .connected_peers()
                         .await
                         .iter()
-                        .any(|p| p.info.employee_id.as_str() == "QT-0003")
+                        .any(|p| p.info.employee_id.as_str() == "QPL003")
             },
         )
         .await;
@@ -2751,10 +3368,10 @@ mod tests {
             !a.connected_peers()
                 .await
                 .iter()
-                .any(|p| p.info.employee_id.as_str() == "QT-0003"),
+                .any(|p| p.info.employee_id.as_str() == "QPL003"),
             "a deactivated employee's device must not reconnect"
         );
-        assert!(a.open_dm("QT-0003").await.is_err());
+        assert!(a.open_dm("QPL003").await.is_err());
 
         // The diagnostics report is one file with the expected sections and no secrets.
         let path = a.diagnostics_export().await.unwrap();
@@ -2807,7 +3424,7 @@ mod tests {
             tempfile::tempdir().unwrap(),
         );
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
-        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
         let find = |list: &[crate::api::identity::EmployeeStatus], id: &str| {
             list.iter()
                 .find(|e| e.employee_id == id)
@@ -2827,13 +3444,13 @@ mod tests {
         // Everyone in the directory is listed, sorted by name, with their details.
         let names: Vec<&str> = list.iter().map(|e| e.display_name.as_str()).collect();
         assert_eq!(names, vec!["Admin", "Carol", "Newbie"]);
-        let me = find(&list, "QT-0001");
+        let me = find(&list, "QPL001");
         assert!(me.is_self && me.is_admin);
         assert_eq!(me.presence, "online");
         assert_eq!(me.department_name, "IT");
         assert_eq!(me.designation, "Administrator");
         assert!(me.devices.iter().any(|d| d.this_device && d.connected));
-        let carol = find(&list, "QT-0003");
+        let carol = find(&list, "QPL003");
         assert_eq!(carol.devices.len(), 1);
         assert_eq!(carol.devices[0].device_name, "third-pc");
         assert!(carol.devices[0].connected && !carol.devices[0].this_device);
@@ -2842,7 +3459,7 @@ mod tests {
         // A status change is the one the device itself reports on its connection.
         b.set_presence("busy").await.unwrap();
         until("A sees Newbie busy", 5, || async {
-            find(&a.employees_active().await, "QT-0002").presence == "busy"
+            find(&a.employees_active().await, "QPL002").presence == "busy"
         })
         .await;
 
@@ -2851,10 +3468,10 @@ mod tests {
         c.shutdown().await;
         drop(c);
         until("A sees Carol offline", 10, || async {
-            find(&a.employees_active().await, "QT-0003").presence == "offline"
+            find(&a.employees_active().await, "QPL003").presence == "offline"
         })
         .await;
-        let carol = find(&a.employees_active().await, "QT-0003");
+        let carol = find(&a.employees_active().await, "QPL003");
         assert!(!carol.devices[0].connected);
         assert_eq!(carol.devices[0].presence, "offline");
         assert_eq!(carol.devices[0].connected_since_ms, None);
@@ -2864,10 +3481,7 @@ mod tests {
             "last seen {seen} is not about when she left ({before})"
         );
         // Newbie is still there and still busy.
-        assert_eq!(
-            find(&a.employees_active().await, "QT-0002").presence,
-            "busy"
-        );
+        assert_eq!(find(&a.employees_active().await, "QPL002").presence, "busy");
 
         // Last seen survives a restart of this device; presence does not.
         let paths = a.paths.clone();
@@ -2875,11 +3489,11 @@ mod tests {
         drop(a);
         let a = AppCore::start(paths).await.unwrap();
         let list = a.employees_active().await;
-        let carol = find(&list, "QT-0003");
+        let carol = find(&list, "QPL003");
         assert_eq!(carol.presence, "offline");
         assert_eq!(carol.last_seen_ms, Some(seen));
         // Nobody is shown as present merely because they were before the restart.
-        let newbie = find(&list, "QT-0002");
+        let newbie = find(&list, "QPL002");
         if newbie.presence != "offline" {
             assert!(
                 a.connected_peers().await.len() == 1,
@@ -2887,7 +3501,7 @@ mod tests {
             );
         }
         until("Newbie is back after the restart", 15, || async {
-            find(&a.employees_active().await, "QT-0002").presence == "busy"
+            find(&a.employees_active().await, "QPL002").presence == "busy"
         })
         .await;
         a.shutdown().await;
@@ -2899,7 +3513,7 @@ mod tests {
         let da = tempfile::tempdir().unwrap();
         let dn = tempfile::tempdir().unwrap();
         let (a, n) = enrolled_pair(da.path(), dn.path()).await;
-        let conv = a.open_dm("QT-0002").await.unwrap();
+        let conv = a.open_dm("QPL002").await.unwrap();
         let m1 = a
             .send_message(&conv, "budget meeting at 3", None)
             .await
@@ -2956,7 +3570,7 @@ mod tests {
         })
         .await
         .expect("typing event");
-        assert_eq!(got, (conv.clone(), "QT-0001".to_string(), true));
+        assert_eq!(got, (conv.clone(), "QPL001".to_string(), true));
         assert_eq!(a.dump_events(&conv).await.unwrap().len(), 1);
 
         // Search and stars are local to the device.
@@ -3042,7 +3656,6 @@ mod tests {
         let created = a
             .org_create(CreateOrgRequest {
                 org_name: "Qtonz Test".into(),
-                employee_id: "QT-0001".into(),
                 display_name: "Admin".into(),
                 department_id: "IT".into(),
                 department_name: "IT".into(),
@@ -3060,7 +3673,6 @@ mod tests {
 
         // N joins via A's address.
         n.enroll_start(JoinRequest {
-            employee_id: "QT-0002".into(),
             display_name: "Newbie".into(),
             admin_host: Some("127.0.0.1".into()),
             admin_port: Some(ta),
@@ -3110,14 +3722,19 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(summary.employee_id, "QT-0002");
+        assert_eq!(summary.employee_id, "QPL002");
 
         let n2 = n.clone();
         assert!(
             wait_for(
                 move || {
                     let n = n2.clone();
-                    Box::pin(async move { n.identity_status().await.state == "enrolled" })
+                    // Membership is stored first and the documents of the approval are
+                    // applied right after it: wait for both.
+                    Box::pin(async move {
+                        let s = n.identity_status().await;
+                        s.state == "enrolled" && s.versions.directory >= 2
+                    })
                 },
                 10
             )
@@ -3125,7 +3742,7 @@ mod tests {
             "N not enrolled"
         );
         let ns = n.identity_status().await;
-        assert_eq!(ns.employee_id.as_deref(), Some("QT-0002"));
+        assert_eq!(ns.employee_id.as_deref(), Some("QPL002"));
         assert_eq!(ns.org_id, a.identity_status().await.org_id);
         assert_eq!(
             ns.versions.directory, 2,
@@ -3148,7 +3765,7 @@ mod tests {
             "peers did not connect"
         );
         let ap = a.connected_peers().await;
-        assert_eq!(ap[0].info.employee_id.as_str(), "QT-0002");
+        assert_eq!(ap[0].info.employee_id.as_str(), "QPL002");
         assert_eq!(a.network_status().await.peers_online, 1);
 
         // Directory view on A lists both devices; N's device is connected.
@@ -3157,7 +3774,7 @@ mod tests {
         assert!(dv
             .devices
             .iter()
-            .any(|d| d.employee_id == "QT-0002" && d.connected));
+            .any(|d| d.employee_id == "QPL002" && d.connected));
 
         // Revoke N: connection drops on both sides within 2 s, N's trust is revoked.
         let n_id = n.device_id().to_hex();
@@ -3180,7 +3797,7 @@ mod tests {
         let nd = dv
             .devices
             .iter()
-            .find(|d| d.employee_id == "QT-0002")
+            .find(|d| d.employee_id == "QPL002")
             .unwrap();
         assert_eq!(nd.status, "revoked");
         // N cannot reconnect: wait a few seconds and confirm.
@@ -3215,7 +3832,7 @@ mod tests {
             tempfile::tempdir().unwrap(),
         );
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
-        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
         until("everyone is connected to A", 15, || async {
             a.connected_peers().await.len() == 2
         })
@@ -3289,11 +3906,11 @@ mod tests {
                 .cloned()
                 .unwrap()
         };
-        assert!(who(&st, "QT-0002").delivered_ms.is_some() && who(&st, "QT-0002").connected);
-        assert_eq!(who(&st, "QT-0002").read_ms, None);
-        assert_eq!(who(&st, "QT-0003").delivered_ms, None);
-        assert!(!who(&st, "QT-0003").connected);
-        assert_eq!(who(&st, "QT-0003").display_name, "Carol");
+        assert!(who(&st, "QPL002").delivered_ms.is_some() && who(&st, "QPL002").connected);
+        assert_eq!(who(&st, "QPL002").read_ms, None);
+        assert_eq!(who(&st, "QPL003").delivered_ms, None);
+        assert!(!who(&st, "QPL003").connected);
+        assert_eq!(who(&st, "QPL003").display_name, "Carol");
         assert!(
             a.network_status().await.pending_messages >= 1,
             "Carol's copy must stay queued"
@@ -3309,8 +3926,8 @@ mod tests {
         })
         .await;
         let st = a.broadcast_status(&id).await.unwrap();
-        assert!(who(&st, "QT-0002").read_ms.is_some());
-        assert_eq!(st.broadcast.reactions[0].employee_id, "QT-0002");
+        assert!(who(&st, "QPL002").read_ms.is_some());
+        assert_eq!(st.broadcast.reactions[0].employee_id, "QPL002");
         assert_eq!(
             st.broadcast.row.delivered_count, 1,
             "still nothing from Carol"
@@ -3373,7 +3990,7 @@ mod tests {
         );
         // Admin is in IT; Newbie and Carol are in DEV.
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
-        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
         until("everyone knows everyone", 20, || async {
             b.users().await.len() == 3
                 && c.users().await.len() == 3
@@ -3409,7 +4026,7 @@ mod tests {
             a.broadcast_send(none).await.is_err(),
             "no department chosen"
         );
-        for bad in [vec!["QT-0001"], vec!["QT-9999"], vec![]] {
+        for bad in [vec!["QPL001"], vec!["QPL999"], vec![]] {
             let req = SendBroadcastRequest {
                 audience: "selected".into(),
                 departments: vec![],
@@ -3480,7 +4097,7 @@ mod tests {
                 .iter()
                 .map(|r| r.employee_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["QT-0003"]
+            vec!["QPL003"]
         );
 
         // Chosen people: Carol only. Naming yourself or someone twice changes nothing.
@@ -3488,7 +4105,7 @@ mod tests {
             .broadcast_send(SendBroadcastRequest {
                 audience: "selected".into(),
                 departments: vec![],
-                recipients: vec!["QT-0003".into(), "QT-0001".into(), " QT-0003 ".into()],
+                recipients: vec!["QPL003".into(), "QPL001".into(), " QPL003 ".into()],
                 text: "Please see me at 4".into(),
                 files: vec![],
             })
@@ -3552,7 +4169,7 @@ mod tests {
         );
         // Admin is in IT; Newbie and Carol are in DEV.
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
-        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
         until("everyone is connected to everyone", 20, || async {
             b.users().await.len() == 3
                 && c.users().await.len() == 3
@@ -3575,11 +4192,11 @@ mod tests {
         let refused = b.channel_create(req("Releases")).await.unwrap_err();
         assert!(refused.to_string().contains("permission"), "{refused}");
         // Only an administrator can grant it.
-        assert!(b.admin_set_channel_creator("QT-0002", true).await.is_err());
-        assert!(a.admin_set_channel_creator("QT-9999", true).await.is_err());
+        assert!(b.admin_set_channel_creator("QPL002", true).await.is_err());
+        assert!(a.admin_set_channel_creator("QPL999", true).await.is_err());
 
-        a.admin_set_channel_creator("QT-0002", true).await.unwrap();
-        a.admin_set_channel_creator("QT-0002", true).await.unwrap(); // already granted
+        a.admin_set_channel_creator("QPL002", true).await.unwrap();
+        a.admin_set_channel_creator("QPL002", true).await.unwrap(); // already granted
         assert_eq!(a.directory_view().await.channel_grants.len(), 1);
         until("Newbie's device has the permission", 10, || async {
             b.channel_can_create().await
@@ -3609,7 +4226,7 @@ mod tests {
         assert_eq!(hers.source, "channel");
         assert_eq!(hers.display_title, "Releases");
         assert_eq!(hers.department_name.as_deref(), Some("DEV"));
-        assert_eq!(hers.row.members, vec!["QT-0002", "QT-0003"]);
+        assert_eq!(hers.row.members, vec!["QPL002", "QPL003"]);
         assert!(hers.i_am_member);
 
         b.send_message(&id, "Release 2.4 is cut", None)
@@ -3644,7 +4261,7 @@ mod tests {
             .await
             .employees
             .into_iter()
-            .find(|e| e.employee_id == "QT-0001")
+            .find(|e| e.employee_id == "QPL001")
             .unwrap();
         me.department_id = "DEV".into();
         a.admin_upsert_employee(me).await.unwrap();
@@ -3659,7 +4276,7 @@ mod tests {
         .await;
         assert_eq!(
             channel(b.conversations().await, &id).unwrap().row.members,
-            vec!["QT-0001", "QT-0002", "QT-0003"]
+            vec!["QPL001", "QPL002", "QPL003"]
         );
 
         // Carol is moved out: she keeps what she has, gets nothing new, cannot post.
@@ -3668,7 +4285,7 @@ mod tests {
             .await
             .employees
             .into_iter()
-            .find(|e| e.employee_id == "QT-0003")
+            .find(|e| e.employee_id == "QPL003")
             .unwrap();
         carol.department_id = "IT".into();
         a.admin_upsert_employee(carol).await.unwrap();
@@ -3690,7 +4307,7 @@ mod tests {
         assert!(c.send_message(&id, "Still here?", None).await.is_err());
 
         // Withdrawing the permission stops new channels and keeps the existing one.
-        a.admin_set_channel_creator("QT-0002", false).await.unwrap();
+        a.admin_set_channel_creator("QPL002", false).await.unwrap();
         until("Newbie's device lost the permission", 10, || async {
             !b.channel_can_create().await
         })
@@ -3728,7 +4345,7 @@ mod tests {
             tempfile::tempdir().unwrap(),
         );
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
-        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
         until("everyone is connected to everyone", 30, || async {
             b.users().await.len() == 3
                 && b.connected_peers().await.len() == 2
@@ -3811,7 +4428,7 @@ mod tests {
         let id = a
             .broadcast_send(req(
                 "selected",
-                &["QT-0002"],
+                &["QPL002"],
                 "Documents for the audit",
                 &list,
             ))
@@ -3963,7 +4580,7 @@ mod tests {
         let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
         let mut events = a.bus().subscribe();
-        let dm = a.open_dm("QT-0002").await.unwrap();
+        let dm = a.open_dm("QPL002").await.unwrap();
         let hello = a
             .send_message(&dm, "Release 2.4 is out", None)
             .await
@@ -3994,7 +4611,7 @@ mod tests {
         assert_eq!(list.len(), 1);
         let n = &list[0];
         assert_eq!(n.row.kind, "reaction");
-        assert_eq!(n.row.actor.as_deref(), Some("QT-0002"));
+        assert_eq!(n.row.actor.as_deref(), Some("QPL002"));
         assert_eq!(n.actor_name, "Newbie");
         assert_eq!(n.row.emoji.as_deref(), Some("🔥"));
         assert_eq!(n.source, "direct");
@@ -4128,7 +4745,7 @@ mod tests {
             tempfile::tempdir().unwrap(),
         );
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
-        let c = join_org(&a, dc.path(), "third-pc", "QT-0003", "Carol").await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
         until("everyone is connected to everyone", 30, || async {
             b.users().await.len() == 3
                 && b.connected_peers().await.len() == 2
@@ -4139,7 +4756,7 @@ mod tests {
             .create_group(CreateGroupRequest {
                 name: "Payroll".into(),
                 description: String::new(),
-                members: vec!["QT-0002".into(), "QT-0003".into()],
+                members: vec!["QPL002".into(), "QPL003".into()],
                 permissions: None,
             })
             .await
@@ -4264,11 +4881,11 @@ mod tests {
                 .cloned()
                 .unwrap()
         };
-        assert!(of(&st, "QT-0002").confirmed_ms.is_some() && of(&st, "QT-0002").connected);
+        assert!(of(&st, "QPL002").confirmed_ms.is_some() && of(&st, "QPL002").connected);
         // Carol's computer is off: not confirmed, and said so.
-        assert_eq!(of(&st, "QT-0003").confirmed_ms, None);
-        assert!(!of(&st, "QT-0003").connected);
-        assert_eq!(of(&st, "QT-0003").device_name, "third-pc");
+        assert_eq!(of(&st, "QPL003").confirmed_ms, None);
+        assert!(!of(&st, "QPL003").connected);
+        assert_eq!(of(&st, "QPL003").device_name, "third-pc");
         let row = a.messages(&gid, None, 10).await.unwrap().pop().unwrap();
         assert_eq!((row.deletion_targets, row.deletion_confirmed), (2, 1));
         // Newbie's device knows of the deletion and claims nothing about the others.
@@ -4416,7 +5033,7 @@ mod tests {
     async fn startup_without_a_network_still_opens_stored_conversations() {
         let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (a, b) = enrolled_pair(da.path(), db.path()).await;
-        let dm = a.send_dm("QT-0002", "See you at the stand-up").await;
+        let dm = a.send_dm("QPL002", "See you at the stand-up").await;
         assert!(dm.is_ok());
         until("B has the message", 10, || async {
             b.conversations()
@@ -4433,7 +5050,7 @@ mod tests {
             b.connected_peers().await.is_empty()
         })
         .await;
-        b.send_dm("QT-0001", "Running late").await.unwrap();
+        b.send_dm("QPL001", "Running late").await.unwrap();
         b.shutdown().await;
         drop(b);
 
@@ -4485,7 +5102,7 @@ mod tests {
         assert_eq!(texts, vec!["See you at the stand-up", "Running late"]);
         assert_eq!(b.search_messages("stand", None, 5).await.unwrap().len(), 1);
         // Writing still works; it waits like everything else.
-        b.send_dm("QT-0001", "Written offline").await.unwrap();
+        b.send_dm("QPL001", "Written offline").await.unwrap();
         assert_eq!(b.network_status().await.pending_messages, 2);
         b.shutdown().await;
     }

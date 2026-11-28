@@ -189,6 +189,38 @@ pub async fn admin_set_channel_creator(
         .map_err(err)
 }
 
+/// Change this employee's own display name (module F7). Nothing else about the
+/// employee can be changed from here: the command takes a name and nothing more.
+#[tauri::command]
+pub async fn identity_change_display_name(
+    state: State<'_, CoreState>,
+    name: String,
+) -> Result<(), String> {
+    state.0.change_display_name(&name).await.map_err(err)
+}
+
+/// Administration: the display-name changes this device has received.
+#[tauri::command]
+pub async fn admin_name_changes(
+    state: State<'_, CoreState>,
+    limit: Option<u32>,
+) -> Result<Vec<qtonz_core::names::NameChangeView>, String> {
+    if !state.0.has_org_key() {
+        state.0.require_settings_session().await?;
+    }
+    Ok(state.0.name_change_history(limit.unwrap_or(200)).await)
+}
+
+/// Make this administrator device the one that allocates employee IDs.
+#[tauri::command]
+pub async fn admin_take_registration_authority(state: State<'_, CoreState>) -> Result<(), String> {
+    state
+        .0
+        .admin_take_registration_authority()
+        .await
+        .map_err(err)
+}
+
 /// Remove a department that no employee belongs to.
 #[tauri::command]
 pub async fn admin_remove_department(
@@ -220,12 +252,17 @@ pub async fn admin_pull_audit(
 /// Write the diagnostics report to the exports folder; resolves to its path.
 #[tauri::command]
 pub async fn diagnostics_export(state: State<'_, CoreState>) -> Result<String, String> {
+    state.0.require_settings_session().await?;
     state.0.diagnostics_export().await.map_err(err)
 }
 
 #[tauri::command]
 pub async fn policy_current(state: State<'_, CoreState>) -> Result<PolicyBundle, String> {
-    Ok(state.0.current_policy().await)
+    // The hash of the settings password stays in the core; the page learns whether
+    // one is set from the lock status.
+    let mut policy = state.0.current_policy().await;
+    policy.settings_password_hash = None;
+    Ok(policy)
 }
 
 /// Every active employee with live presence, last seen and devices.
@@ -233,7 +270,13 @@ pub async fn policy_current(state: State<'_, CoreState>) -> Result<PolicyBundle,
 pub async fn employees_active(
     state: State<'_, CoreState>,
 ) -> Result<Vec<qtonz_core::api::identity::EmployeeStatus>, String> {
-    Ok(state.0.employees_active().await)
+    let list = state.0.employees_active().await;
+    // Device names, platforms and fingerprints only inside an administrator session.
+    Ok(if state.0.settings_open() {
+        list
+    } else {
+        qtonz_core::lock::redact_employees(list)
+    })
 }
 
 #[tauri::command]
@@ -252,12 +295,22 @@ pub async fn audit_recent(
     category: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<AuditRow>, String> {
+    // The security log names addresses: administrator devices, or inside a session.
+    if !state.0.has_org_key() {
+        state.0.require_settings_session().await?;
+    }
     Ok(state.0.audit_recent(category, limit.unwrap_or(200)).await)
 }
 
 #[tauri::command]
 pub async fn peers_connected(state: State<'_, CoreState>) -> Result<Vec<ConnectedPeer>, String> {
-    Ok(state.0.connected_peers().await)
+    let peers = state.0.connected_peers().await;
+    // Who is connected is needed for presence; from where only inside a session.
+    Ok(if state.0.settings_open() {
+        peers
+    } else {
+        qtonz_core::lock::redact_peers(peers)
+    })
 }
 
 #[tauri::command]
@@ -265,5 +318,6 @@ pub async fn peers_disconnect(
     state: State<'_, CoreState>,
     device_id: String,
 ) -> Result<bool, String> {
+    state.0.require_settings_session().await?;
     Ok(state.0.disconnect_peer(&device_id).await)
 }

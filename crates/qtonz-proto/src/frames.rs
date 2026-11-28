@@ -31,6 +31,8 @@ pub enum FrameType {
     Peers = 0x40,
     Policy = 0x50,
     PolicyAck = 0x51,
+    /// Display-name changes signed by employees' own devices (module F7).
+    NameChanges = 0x52,
     EnrollRequest = 0x60,
     EnrollChallenge = 0x61,
     EnrollApproved = 0x62,
@@ -66,6 +68,7 @@ impl FrameType {
             0x40 => Peers,
             0x50 => Policy,
             0x51 => PolicyAck,
+            0x52 => NameChanges,
             0x60 => EnrollRequest,
             0x61 => EnrollChallenge,
             0x62 => EnrollApproved,

@@ -19,6 +19,7 @@ qtonz-core = { path = "../crates/qtonz-core" }
 qtonz-net = { path = "../crates/qtonz-net" }
 qtonz-store = { path = "../crates/qtonz-store" }
 qtonz-identity = { path = "../crates/qtonz-identity" }
+zeroize = { workspace = true }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-notification = "2"

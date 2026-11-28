@@ -17,14 +17,13 @@ export function Onboarding() {
 
   const [org, setOrg] = useState({
     org_name: "",
-    employee_id: "",
     display_name: "",
     department_id: "IT",
     department_name: "IT",
     designation: "Administrator",
     export_passphrase: "",
   });
-  const [join, setJoin] = useState({ employee_id: "", display_name: "", admin_host: "", admin_port: "", token: "" });
+  const [join, setJoin] = useState({ display_name: "", admin_host: "", admin_port: "", token: "" });
 
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
@@ -121,10 +120,11 @@ export function Onboarding() {
       {mode === "join" && (
         <Section title="Join your organization" description="No password is shared: an administrator verifies a 6-digit code shown on both screens.">
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Employee ID">
-              <Input value={join.employee_id} placeholder="QT-0042" onChange={(e) => setJoin({ ...join, employee_id: e.target.value })} />
-            </Field>
-            <Field label="Your name">
+            <Field
+              label="Your name"
+              hint="Your employee ID is assigned by the administrator's computer; you do not enter one."
+              className="col-span-2"
+            >
               <Input value={join.display_name} onChange={(e) => setJoin({ ...join, display_name: e.target.value })} />
             </Field>
             <Field label="Administrator address (optional)" hint="Leave blank to try devices found on the network.">
@@ -144,7 +144,6 @@ export function Onboarding() {
             onGo={() =>
               run(() =>
                 api.identity.enrollStart({
-                  employee_id: join.employee_id,
                   display_name: join.display_name,
                   admin_host: join.admin_host.trim() || null,
                   admin_port: join.admin_port.trim() ? Number(join.admin_port) : null,
@@ -162,10 +161,7 @@ export function Onboarding() {
             <Field label="Organization name" className="col-span-2">
               <Input value={org.org_name} placeholder="Qtonz Infosoft Pvt Ltd" onChange={(e) => setOrg({ ...org, org_name: e.target.value })} />
             </Field>
-            <Field label="Your employee ID">
-              <Input value={org.employee_id} placeholder="QT-0001" onChange={(e) => setOrg({ ...org, employee_id: e.target.value })} />
-            </Field>
-            <Field label="Your name">
+            <Field label="Your name" hint="You become the first employee; IDs are assigned automatically." className="col-span-2">
               <Input value={org.display_name} onChange={(e) => setOrg({ ...org, display_name: e.target.value })} />
             </Field>
             <Field label="Department">

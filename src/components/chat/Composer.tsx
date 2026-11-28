@@ -61,7 +61,7 @@ export function Composer({
     ? mentionable
         .filter(
           (m) =>
-            m.display_name.toLowerCase().includes(query.query) || m.employee_id.toLowerCase().includes(query.query),
+            m.display_name.toLowerCase().includes(query.query),
         )
         .slice(0, 6)
     : [];
@@ -369,7 +369,6 @@ export function Composer({
               >
                 <Avatar id={m.employee_id} name={m.display_name} size={24} />
                 <span className="flex-1 min-w-0 text-[13px] truncate">{m.display_name}</span>
-                <span className="text-[11px] text-faint">{m.employee_id}</span>
               </button>
             ))}
           </div>

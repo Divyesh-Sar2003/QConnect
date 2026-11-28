@@ -33,6 +33,22 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0007_deletions",
         include_str!("../migrations/0007_deletions.sql"),
     ),
+    (
+        "0008_message_revisions",
+        include_str!("../migrations/0008_message_revisions.sql"),
+    ),
+    (
+        "0009_employee_registrations",
+        include_str!("../migrations/0009_employee_registrations.sql"),
+    ),
+    (
+        "0010_app_versions",
+        include_str!("../migrations/0010_app_versions.sql"),
+    ),
+    (
+        "0011_name_changes",
+        include_str!("../migrations/0011_name_changes.sql"),
+    ),
 ];
 
 pub const LATEST_VERSION: u32 = MIGRATIONS.len() as u32;

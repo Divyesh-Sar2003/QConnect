@@ -8,7 +8,7 @@
 ///   that contains it, so the two must not exchange events.
 /// * 3: event kind 31 (`ChannelCreated`), for the same reason. No version 2 build was
 ///   ever installed outside development.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Default UDP port for discovery (configurable).
 pub const DEFAULT_DISCOVERY_PORT: u16 = 37020;

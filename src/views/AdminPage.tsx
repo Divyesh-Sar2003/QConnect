@@ -5,8 +5,9 @@ import { PageHeader } from "../components/layout/PageHeader";
 import { Badge, Button, EmptyState, Field, Input, Section, Toggle } from "../components/ui";
 import { api, errorMessage } from "../lib/ipc";
 import { timeAgo } from "../lib/format";
-import type { AuditRow, PendingEnrollment, PreAuthResult, PropagationView } from "../lib/types";
+import type { AuditRow, NameChangeView, PendingEnrollment, PreAuthResult, PropagationView } from "../lib/types";
 import { useIdentityStore } from "../stores/identity";
+import { useUiStore } from "../stores/ui";
 import { type Act, Departments, DeviceLog, EmployeeEditor, ImportKey, LogTable, PolicyEditor } from "./AdminExtras";
 import type { DeviceView, EmployeeRecord } from "../lib/types";
 
@@ -252,6 +253,13 @@ export function AdminPage() {
 }
 
 function PendingCard({ p, act }: { p: PendingEnrollment; act: Act }) {
+  const directory = useIdentityStore((s) => s.directory);
+  // Module F5: nobody types an ID. The request is either a new employee, who gets
+  // the next ID from the registration authority, or a further device of someone
+  // who already has one.
+  const [existing, setExisting] = useState("");
+  const isAuthority = directory?.is_registration_authority ?? false;
+  const isNew = existing === "";
   const [dept, setDept] = useState("");
   const [desig, setDesig] = useState("");
   const [admin, setAdmin] = useState(false);
@@ -259,7 +267,7 @@ function PendingCard({ p, act }: { p: PendingEnrollment; act: Act }) {
   const r = p.row;
   return (
     <Section
-      title={`${r.requested_name ?? "Unknown"} (${r.requested_employee ?? "?"})`}
+      title={r.requested_name ?? "Unknown"}
       description={`${r.device_name ?? ""} · ${r.platform ?? ""} · from ${r.remote_addr ?? ""} · ${Math.floor(p.seconds_left / 60)} min left`}
     >
       <div className="flex gap-6 items-center">
@@ -268,7 +276,32 @@ function PendingCard({ p, act }: { p: PendingEnrollment; act: Act }) {
           <div className="text-4xl font-semibold tracking-[0.25em] tabular-nums selectable">{r.sas_code}</div>
         </div>
         <div className="flex-1 grid grid-cols-2 gap-3">
-          <Field label="Department">
+          <Field
+            label="This device belongs to"
+            className="col-span-2"
+            error={
+              isNew && !isAuthority
+                ? "A new employee can be registered only on the registration authority (see Employees). Approve there, or choose the employee this device belongs to."
+                : undefined
+            }
+          >
+            <select
+              data-testid="approve-employee"
+              value={existing}
+              onChange={(e) => setExisting(e.target.value)}
+              className="h-9 w-full rounded-xl px-3 text-sm bg-[var(--surface-solid)] border border-[var(--border-strong)]"
+            >
+              <option value="">A new employee: gets {directory?.next_employee_id ?? "the next ID"}</option>
+              {(directory?.employees ?? [])
+                .filter((e) => e.status === "active")
+                .map((e) => (
+                  <option key={e.employee_id} value={e.employee_id}>
+                    Another device of {e.display_name} ({e.employee_id})
+                  </option>
+                ))}
+            </select>
+          </Field>
+          <Field label="Department" hint={isNew ? undefined : "Leave empty to keep theirs."}>
             <Input value={dept} placeholder="DEV" onChange={(e) => setDept(e.target.value)} />
           </Field>
           <Field label="Designation">
@@ -291,12 +324,12 @@ function PendingCard({ p, act }: { p: PendingEnrollment; act: Act }) {
         </Button>
         <Button
           variant="primary"
-          disabled={!confirmed}
+          disabled={!confirmed || (isNew && !isAuthority)}
           onClick={() =>
             void act(
               () =>
                 api.admin.approve(r.request_id, {
-                  employee_id: "",
+                  employee_id: existing,
                   display_name: "",
                   department_id: dept,
                   designation: desig,
@@ -387,16 +420,42 @@ function Employees({ act }: { act: Act }) {
           </tbody>
         </table>
       </Section>
+      <Registrations act={act} />
+      <NameChanges />
       <Section
         title="Pre-authorize an employee"
-        description="Creates a single-use token (valid 7 days). A device that joins with it is approved automatically by any administrator device that is online, without the pairing-code step."
+        description="Creates a single-use token (valid 7 days). A device that joins with it is approved automatically by any administrator device that is online, without the pairing-code step. For a new employee the ID is allocated when the token is created."
       >
         <div className="grid grid-cols-4 gap-3">
-          <Field label="Employee ID">
-            <Input value={f.employee_id} onChange={(e) => setF({ ...f, employee_id: e.target.value })} />
+          <Field label="For">
+            <select
+              value={f.employee_id}
+              onChange={(e) => {
+                const known = directory?.employees.find((x) => x.employee_id === e.target.value);
+                setF(
+                  known
+                    ? { employee_id: known.employee_id, display_name: known.display_name, department_id: known.department_id, designation: known.designation }
+                    : { ...f, employee_id: "" },
+                );
+              }}
+              className="h-9 w-full rounded-xl px-3 text-sm bg-[var(--surface-solid)] border border-[var(--border-strong)]"
+            >
+              <option value="">New employee ({directory?.next_employee_id ?? "next ID"})</option>
+              {(directory?.employees ?? [])
+                .filter((e) => e.status === "active")
+                .map((e) => (
+                  <option key={e.employee_id} value={e.employee_id}>
+                    {e.employee_id} · {e.display_name}
+                  </option>
+                ))}
+            </select>
           </Field>
           <Field label="Name">
-            <Input value={f.display_name} onChange={(e) => setF({ ...f, display_name: e.target.value })} />
+            <Input
+              value={f.display_name}
+              readOnly={f.employee_id !== ""}
+              onChange={(e) => setF({ ...f, display_name: e.target.value })}
+            />
           </Field>
           <Field label="Department">
             <Input value={f.department_id} onChange={(e) => setF({ ...f, department_id: e.target.value })} />
@@ -426,6 +485,153 @@ function Employees({ act }: { act: Act }) {
         </div>
       </Section>
     </>
+  );
+}
+
+/** Module F5: who allocates employee IDs, and every ID allocated so far. */
+function Registrations({ act }: { act: Act }) {
+  const directory = useIdentityStore((s) => s.directory);
+  const [confirm, setConfirm] = useState(false);
+  if (!directory) return null;
+  const authority = directory.devices.find((d) => d.device_id === directory.registration_authority);
+  const deviceLabel = (id: string) => {
+    const d = directory.devices.find((x) => x.device_id === id);
+    return d ? `${d.device_name} (${d.display_name})` : `${id.slice(0, 12)}…`;
+  };
+  return (
+    <Section
+      title="Employee IDs"
+      description="IDs are allocated automatically, in order, by one administrator computer: the registration authority. A number is never given twice, also not after an employee has left. Employees do not see IDs; they appear only in Administration."
+    >
+      <dl className="grid grid-cols-[190px_1fr] gap-y-2 text-[13px]" data-testid="registration-authority">
+        <dt className="text-muted">Registration authority</dt>
+        <dd>
+          {directory.is_registration_authority ? (
+            <Badge tone="success">This computer</Badge>
+          ) : directory.registration_authority ? (
+            <span>
+              {authority ? `${authority.device_name} (${authority.display_name})` : "A computer this one has no record of"}{" "}
+              <Badge tone={authority?.connected ? "success" : "warning"}>{authority?.connected ? "connected" : "not connected"}</Badge>
+            </span>
+          ) : (
+            <Badge tone="danger">None</Badge>
+          )}
+        </dd>
+        <dt className="text-muted">Next ID</dt>
+        <dd className="font-mono">{directory.next_employee_id}</dd>
+        <dt className="text-muted">Allocated so far</dt>
+        <dd>{directory.registrations.length}</dd>
+      </dl>
+      {!directory.is_registration_authority && (
+        <div className="mt-3 rounded-xl border border-warning/30 bg-warning/10 px-4 py-3 text-[12.5px]">
+          <p>
+            New employees can be registered only on the registration authority. While it is not reachable, a new
+            employee&apos;s request waits; no ID is produced anywhere else. This computer can still approve a further
+            device of an existing employee.
+          </p>
+          {confirm ? (
+            <div className="mt-2 flex items-center gap-2">
+              <span className="flex-1">
+                Do this only if the other computer is gone for good. If both keep registering, the same ID could be given
+                twice; every computer would then refuse the second one.
+              </span>
+              <Button size="sm" variant="ghost" onClick={() => setConfirm(false)}>
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => {
+                  setConfirm(false);
+                  void act(() => api.admin.takeRegistrationAuthority(), "This computer is now the registration authority.");
+                }}
+              >
+                Yes, move it here
+              </Button>
+            </div>
+          ) : (
+            <Button size="sm" className="mt-2" onClick={() => setConfirm(true)}>
+              Make this computer the registration authority
+            </Button>
+          )}
+        </div>
+      )}
+      <table className="w-full text-[12.5px] mt-4">
+        <thead className="text-[12px] text-muted text-left">
+          <tr className="[&>th]:py-1.5 [&>th]:font-medium">
+            <th>ID</th>
+            <th>Employee</th>
+            <th>Registered</th>
+            <th>By</th>
+            <th>Registration</th>
+          </tr>
+        </thead>
+        <tbody>
+          {directory.registrations.map((r) => {
+            const e = directory.employees.find((x) => x.employee_id === r.employee_id);
+            return (
+              <tr key={r.employee_id} className="[&>td]:py-1 border-t border-base" data-registration={r.employee_id}>
+                <td className="font-mono">{r.employee_id}</td>
+                <td>{e ? e.display_name : <span className="text-faint">not in the directory</span>}</td>
+                <td className="text-muted">{new Date(r.registered_ms).toLocaleString()}</td>
+                <td className="text-muted">{deviceLabel(r.registered_by)}</td>
+                <td className="font-mono text-faint" title={r.registration_id}>
+                  {r.registration_id.slice(0, 8)}…
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </Section>
+  );
+}
+
+/** Module F7: the display names employees changed themselves. */
+function NameChanges() {
+  const version = useIdentityStore((s) => s.status?.versions.directory ?? 0);
+  const directory = useIdentityStore((s) => s.directory);
+  const refreshTick = useUiStore((s) => s.refreshTick);
+  const [rows, setRows] = useState<NameChangeView[]>([]);
+  useEffect(() => {
+    api.admin.nameChanges(100).then(setRows, () => {});
+  }, [version, directory, refreshTick]);
+  return (
+    <Section
+      title="Name changes"
+      description="Employees can change their own display name. Each change is listed here with the computer it was made on. To set a name yourself, use Edit in the table above: your choice then stands."
+    >
+      {rows.length === 0 ? (
+        <p className="text-sm text-muted">No employee has changed their name.</p>
+      ) : (
+        <table className="w-full text-[12.5px]" data-testid="name-changes">
+          <thead className="text-[12px] text-muted text-left">
+            <tr className="[&>th]:py-1.5 [&>th]:font-medium">
+              <th>When</th>
+              <th>ID</th>
+              <th>From</th>
+              <th>To</th>
+              <th>Computer</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={`${r.employee_id}-${r.revision}-${r.device_id}`} className="[&>td]:py-1 border-t border-base">
+                <td className="text-muted whitespace-nowrap" title={`received ${new Date(r.received_ms).toLocaleString()}`}>
+                  {new Date(r.changed_ms).toLocaleString()}
+                </td>
+                <td className="font-mono">{r.employee_id}</td>
+                <td>{r.old_name}</td>
+                <td className="font-medium">{r.new_name}</td>
+                <td className="text-muted" title={r.device_id}>
+                  {r.device_name || `${r.device_id.slice(0, 12)}…`}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Section>
   );
 }
 
@@ -479,9 +685,11 @@ function Propagation() {
 
 function SecurityLog() {
   const [rows, setRows] = useState<AuditRow[]>([]);
+  // Read again on "Refresh" of the right-click menu.
+  const refreshTick = useUiStore((s) => s.refreshTick);
   useEffect(() => {
     api.admin.audit(null, 300).then(setRows, () => {});
-  }, []);
+  }, [refreshTick]);
   return (
     <Section
       title="Security & administration log"

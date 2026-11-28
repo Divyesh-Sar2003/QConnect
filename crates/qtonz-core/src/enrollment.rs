@@ -96,7 +96,8 @@ impl AppCore {
             request_id: request_id.clone(),
             device_id: s.device_id,
             device_pubkey: s.request.device_pubkey.clone(),
-            requested_employee: Some(s.request.employee_id.to_string()),
+            // Nothing the joining device says about an employee ID is used.
+            requested_employee: None,
             requested_name: Some(s.request.display_name.clone()),
             device_name: Some(s.request.device_name.clone()),
             platform: Some(s.request.platform.clone()),
@@ -115,7 +116,6 @@ impl AppCore {
             .store
             .run({
                 let dev = s.device_id;
-                let emp = s.request.employee_id.to_string();
                 move |c| {
                     audit::log(
                         c,
@@ -123,7 +123,7 @@ impl AppCore {
                         "security",
                         "enroll_request",
                         Some(&dev),
-                        Some(&emp),
+                        None,
                         Some(&remote.to_string()),
                         None,
                         "info",
@@ -131,7 +131,7 @@ impl AppCore {
                 }
             })
             .await;
-        info!(%remote, employee = %s.request.employee_id, sas = %s.sas, "enrollment request received");
+        info!(%remote, name = %s.request.display_name, sas = %s.sas, "enrollment request received");
 
         // Pre-authorization token: approve automatically when it matches (doc 05 §4.2).
         if let Some(token) = s.request.token.clone() {
@@ -140,11 +140,8 @@ impl AppCore {
             let matching = dir
                 .preauth
                 .iter()
-                .find(|p| {
-                    p.token_hash == hash
-                        && p.employee_id == s.request.employee_id.as_str()
-                        && p.expires_ms > crate::now_ms()
-                })
+                // The token alone names the employee; the request does not.
+                .find(|p| p.token_hash == hash && p.expires_ms > crate::now_ms())
                 .cloned();
             if let Some(p) = matching {
                 let req = AuthorizationRequest {
@@ -307,6 +304,17 @@ impl AppCore {
         request_id: &str,
         req: AuthorizationRequest,
     ) -> anyhow::Result<qtonz_identity::authorization::AuthorizationSummary> {
+        // Checked before the waiting session is taken, so that a refusal leaves the
+        // request where it is.
+        {
+            let dir = self.current_directory().await;
+            let wanted = req.employee_id.trim();
+            if wanted.is_empty() {
+                self.require_registration_authority(&dir)?;
+            } else if !dir.is_registered(wanted) {
+                bail!("{wanted} is not a registered employee ID");
+            }
+        }
         let taken = self.enroll.admin_sessions.lock().await.remove(request_id);
         let Some((session, _)) = taken else {
             bail!("the request is no longer waiting (expired or the device disconnected)")
@@ -324,10 +332,10 @@ impl AppCore {
         if req.platform.trim().is_empty() {
             req.platform = session.request.platform.clone();
         }
-        if req.employee_id.trim().is_empty() {
-            req.employee_id = session.request.employee_id.to_string();
-        }
-        if req.display_name.trim().is_empty() {
+        // An empty employee ID means "a new employee": the next ID is allocated when
+        // the authorization is issued. The name asked for is used for a new
+        // employee only.
+        if req.employee_id.trim().is_empty() && req.display_name.trim().is_empty() {
             req.display_name = session.request.display_name.clone();
         }
         let cert = self.finish_approval(session, &req, &by).await?;
@@ -409,8 +417,8 @@ impl AppCore {
         if self.identity_state().await == "enrolled" {
             bail!("this device is already enrolled");
         }
-        if req.employee_id.trim().is_empty() || req.display_name.trim().is_empty() {
-            bail!("employee id and display name are required");
+        if req.display_name.trim().is_empty() {
+            bail!("your name is required");
         }
         self.enroll_cancel().await;
         let now = qtonz_store::now_ms();
@@ -468,7 +476,8 @@ impl AppCore {
         let request = EnrollRequest {
             request_id: uuid::Uuid::now_v7(),
             device_pubkey: self.key.public_key_bytes().to_vec(),
-            employee_id: EmployeeId::new(req.employee_id.trim()),
+            // Sent empty: the registration authority allocates the ID (`docs/09` §2.4).
+            employee_id: EmployeeId::new(""),
             display_name: req.display_name.trim().to_string(),
             device_name: self.config.read().await.device_name.clone(),
             platform: crate::platform::os_name().to_string(),
