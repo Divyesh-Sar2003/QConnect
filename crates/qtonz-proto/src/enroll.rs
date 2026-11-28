@@ -18,6 +18,11 @@ pub struct EnrollRequest {
     /// Optional single-use pre-authorization token (doc 05 §4.2).
     #[serde(default)]
     pub token: Option<String>,
+    /// The designation the person gave when signing up (`docs/10` §3). Empty from
+    /// versions that did not ask for it; what the administrator's device does with
+    /// it is its own decision.
+    #[serde(default)]
+    pub designation: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

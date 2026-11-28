@@ -24,6 +24,8 @@ import { StartupScreen } from "./views/StartupScreen";
 import { WifiOff } from "lucide-react";
 import { AppContextMenu } from "./components/layout/AppContextMenu";
 import { SettingsLockGate } from "./components/layout/SettingsLockGate";
+import { APP_TITLE, IS_ADMIN_APP } from "./lib/flavor";
+import { SignUp } from "./components/onboarding/SignUp";
 
 /**
  * The startup screen first, the application once the core is running. Nothing of the
@@ -35,6 +37,7 @@ export default function App() {
   const [ready, setReady] = useState(() => !isTauri());
   useEffect(() => {
     applyTheme();
+    document.title = APP_TITLE;
   }, [applyTheme]);
   return (
     <>
@@ -54,6 +57,7 @@ function MainApp() {
   const loadChat = useChatStore((s) => s.load);
   const loadBroadcasts = useBroadcastStore((s) => s.load);
   const loadNotifications = useNotificationStore((s) => s.load);
+  const identity = useIdentityStore((s) => s.status);
 
   useEffect(() => {
     applyTheme();
@@ -69,6 +73,15 @@ function MainApp() {
       void unsub.then((f) => f());
     };
   }, [applyTheme, loadNetwork, loadSession, loadIdentity, loadChat, loadBroadcasts, loadNotifications]);
+
+  // The employee application before it is registered: the sign-up screen and
+  // nothing else. The Admin application keeps its own first-run screens.
+  if (!IS_ADMIN_APP && isTauri()) {
+    // Not known yet whether this computer is registered: neither screen, for the
+    // moment it takes to ask, rather than a glimpse of the wrong one.
+    if (identity == null) return <div className="brand-screen h-full w-full" />;
+    if (identity.state !== "enrolled") return <SignUp />;
+  }
 
   return (
     <HashRouter>
@@ -98,6 +111,9 @@ function MainApp() {
               <Route path="/notifications" element={<NotificationsView />} />
               <Route path="/employees" element={<ActiveEmployeesView />} />
               <Route path="/departments" element={<Navigate to="/employees" replace />} />
+              {/* Network configuration and administration: the Admin application only. */}
+              {IS_ADMIN_APP && (
+              <>
               <Route
                 path="/network/devices"
                 element={
@@ -114,8 +130,10 @@ function MainApp() {
                   </SettingsLockGate>
                 }
               />
-              <Route path="/profile" element={<ProfilePage />} />
               <Route path="/admin" element={<AdminPage />} />
+              </>
+              )}
+              <Route path="/profile" element={<ProfilePage />} />
               <Route path="*" element={<Navigate to="/messages/all" replace />} />
             </Routes>
             </ErrorBoundary>

@@ -23,9 +23,16 @@ pub fn bridge(app: AppHandle, core: Arc<AppCore>) {
                 Ok(ev) => {
                     // Without an administrator session the page gets no network
                     // details: some events are cut down, some are not sent.
-                    if let Some(out) =
-                        qtonz_core::lock::event_for_webview(ev.clone(), core.settings_open())
-                    {
+                    let for_page = match ev.clone() {
+                        CoreEvent::IdentityChanged(s) => {
+                            CoreEvent::IdentityChanged(crate::state::identity_for_page(s))
+                        }
+                        other => other,
+                    };
+                    if let Some(out) = qtonz_core::lock::event_for_webview(
+                        for_page,
+                        crate::state::sees_network_details(&core),
+                    ) {
                         if let Err(e) = app.emit(CORE_EVENT, &out) {
                             warn!("emit failed: {e}");
                         }

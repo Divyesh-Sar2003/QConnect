@@ -107,7 +107,10 @@ pub fn install_kind(
             if appimage {
                 InstallKind::LinuxAppImage
             } else if text.starts_with("/usr/") || text.starts_with("/opt/") {
-                if exists(Path::new("/var/lib/dpkg/info/qtonz-connect.list")) {
+                // The package of the employee application or of the Admin application.
+                if exists(Path::new("/var/lib/dpkg/info/qtonz-connect.list"))
+                    || exists(Path::new("/var/lib/dpkg/info/qtonz-connect-admin.list"))
+                {
                     InstallKind::LinuxDeb
                 } else {
                     InstallKind::LinuxRpm

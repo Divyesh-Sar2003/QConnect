@@ -376,14 +376,17 @@ impl AppCore {
             config.discovery.auto_discovery || config.discovery.manual_discovery,
         )
         .await;
-        // Resume a pending enrollment is intentionally not automatic: the user re-enters
-        // the request so the display name / admin address can be corrected.
+        // A request typed into the join form is not resumed: the user enters it
+        // again, so that the name or the administrator's address can be corrected.
         if local_row.enrollment_state == "pending" {
             let _ = core
                 .store
                 .run(move |c| identity_repo::set_enrollment_state(c, "none", now))
                 .await;
         }
+        // A sign-up is: the person gave their name once and is not asked again. The
+        // request keeps being sent until the administrator's computer answers.
+        core.resume_signup().await;
 
         // Taken before the log line: a value awaited inside it would keep the start
         // from running on a background task.
@@ -512,6 +515,7 @@ impl AppCore {
             fingerprint: self.key.device_id().fingerprint(),
             key_protection: self.key_protection,
             accept_enrollment: self.trust.accepts_enrollment(),
+            auto_register: self.has_org_key() && self.config.read().await.admin.auto_register,
             versions: self.our_versions(),
             pending_sas: if state == "pending" { sas } else { None },
             pending_message: if state == "pending" {
@@ -1822,6 +1826,9 @@ mod tests {
         // Several devices on one host: each needs its own file port too.
         cfg.discovery.file_port = free_tcp_port();
         cfg.discovery.udp_broadcast = false;
+        // Approval by hand, as most tests exercise it. The sign-up tests switch
+        // automatic registration on for their administrator.
+        cfg.admin.auto_register = false;
         // Tests never announce to the real office networks.
         cfg.discovery.broadcast_targets.clear();
         cfg.save(&paths.config_path).unwrap();
@@ -1863,6 +1870,7 @@ mod tests {
             admin_host: Some("127.0.0.1".into()),
             admin_port: Some(ta),
             token: None,
+            designation: None,
         })
         .await
         .unwrap();
@@ -1908,6 +1916,212 @@ mod tests {
             "peers did not connect"
         );
         (a, n)
+    }
+
+    /* ------------------------------------------------------ sign-up (round G) */
+
+    /// An administrator device with an organization and automatic registration on.
+    async fn auto_admin(dir: &std::path::Path) -> (Arc<AppCore>, u16) {
+        let (a, _, ta) = core_with(dir, "admin-pc").await;
+        a.org_create(CreateOrgRequest {
+            org_name: "Qtonz Test".into(),
+            display_name: "Admin".into(),
+            department_id: "IT".into(),
+            department_name: "IT".into(),
+            designation: "Administrator".into(),
+            export_passphrase: "correct horse battery".into(),
+        })
+        .await
+        .unwrap();
+        a.admin_set_auto_register(true).await.unwrap();
+        assert!(a.identity_status().await.auto_register);
+        (a, ta)
+    }
+
+    fn sign_up(name: &str, designation: &str, port: u16) -> crate::signup::SignupRequest {
+        crate::signup::SignupRequest {
+            display_name: name.into(),
+            designation: designation.into(),
+            admin_host: Some("127.0.0.1".into()),
+            admin_port: Some(port),
+            token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_up_is_registered_without_an_administrator_and_can_write_at_once() {
+        let (da, dn) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, ta) = auto_admin(da.path()).await;
+        let (n, _, _) = core_with(dn.path(), "new-pc").await;
+
+        // What cannot be a name or a designation is refused before anything is sent.
+        assert!(n
+            .signup_start(sign_up("A", "QA Engineer", ta))
+            .await
+            .is_err());
+        assert!(n.signup_start(sign_up("Asha Patel", "", ta)).await.is_err());
+        assert_eq!(n.identity_status().await.state, "none");
+        assert!(n.signup_profile().await.is_none());
+
+        n.signup_start(sign_up("  Asha   Patel ", " QA  Engineer ", ta))
+            .await
+            .unwrap();
+        until("Asha is registered", 20, || async {
+            n.identity_status().await.state == "enrolled"
+        })
+        .await;
+        let st = n.identity_status().await;
+        assert_eq!(st.employee_id.as_deref(), Some("QPL002"));
+        assert_eq!(st.display_name.as_deref(), Some("Asha Patel"));
+        assert_eq!(st.designation.as_deref(), Some("QA Engineer"));
+        assert_eq!(
+            st.department_id.as_deref(),
+            Some(crate::signup::DEFAULT_DEPARTMENT)
+        );
+        assert!(!st.is_admin);
+        // Nothing is left waiting, on either side.
+        assert!(n.signup_profile().await.is_none());
+        assert!(a.pending_enrollments().await.is_empty());
+        // The administrator's log says who decided.
+        let log = a.audit_recent(None, 50).await;
+        assert!(
+            log.iter()
+                .any(|r| r.action == "enroll_approved" && r.detail.as_deref() == Some("automatic")),
+            "{log:?}"
+        );
+
+        // She writes to a colleague straight away.
+        until("both are connected", 20, || async {
+            a.connected_peers().await.len() == 1 && n.connected_peers().await.len() == 1
+        })
+        .await;
+        let conv = n.open_dm("QPL001").await.unwrap();
+        n.send_message(&conv, "hello, I am new here", None)
+            .await
+            .unwrap();
+        wait_texts(&a, &conv, &["hello, I am new here"], 15).await;
+
+        // A second person is the next number; nobody is asked.
+        let dm = tempfile::tempdir().unwrap();
+        let (m, _, _) = core_with(dm.path(), "other-pc").await;
+        m.signup_start(sign_up("Ravi Shah", "Designer", ta))
+            .await
+            .unwrap();
+        until("Ravi is registered", 20, || async {
+            m.identity_status().await.state == "enrolled"
+        })
+        .await;
+        assert_eq!(
+            m.identity_status().await.employee_id.as_deref(),
+            Some("QPL003")
+        );
+        a.shutdown().await;
+        n.shutdown().await;
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_sign_up_waits_for_the_administrators_computer_across_restarts() {
+        let (da, dn) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, ta) = auto_admin(da.path()).await;
+        let a_paths = a.paths.clone();
+        // The administrator's computer is switched off.
+        a.shutdown().await;
+        drop(a);
+
+        let (n, _, _) = core_with(dn.path(), "new-pc").await;
+        n.signup_start(sign_up("Asha Patel", "QA Engineer", ta))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let st = n.identity_status().await;
+        assert_eq!(st.state, "pending");
+        assert!(
+            st.employee_id.is_none(),
+            "nobody is registered without an answer"
+        );
+
+        // The new computer is restarted: the person is not asked again.
+        let n_paths = n.paths.clone();
+        n.shutdown().await;
+        drop(n);
+        let n = AppCore::start(n_paths).await.unwrap();
+        assert_eq!(n.identity_status().await.state, "pending");
+        assert_eq!(
+            n.signup_profile().await.map(|p| p.display_name),
+            Some("Asha Patel".into())
+        );
+
+        // The administrator's computer comes back; the waiting request goes through.
+        let a = AppCore::start(a_paths).await.unwrap();
+        until(
+            "Asha is registered once the administrator is back",
+            40,
+            || async { n.identity_status().await.state == "enrolled" },
+        )
+        .await;
+        assert_eq!(
+            n.identity_status().await.employee_id.as_deref(),
+            Some("QPL002")
+        );
+        a.shutdown().await;
+        n.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_already_registered_is_left_for_an_administrator() {
+        let (da, dn) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, ta) = auto_admin(da.path()).await;
+        let (n, _, _) = core_with(dn.path(), "new-pc").await;
+        // Somebody signs up under the administrator's own name.
+        n.signup_start(sign_up("admin", "Tester", ta))
+            .await
+            .unwrap();
+        until("the request waits under Administration", 15, || async {
+            a.pending_enrollments().await.len() == 1
+        })
+        .await;
+        let pending = a.pending_enrollments().await;
+        assert!(
+            pending[0].held_reason.contains("already registered"),
+            "{}",
+            pending[0].held_reason
+        );
+        assert_eq!(pending[0].requested_designation, "Tester");
+        assert_eq!(n.identity_status().await.state, "pending");
+        assert_eq!(a.users().await.len(), 1, "nobody was registered");
+
+        // The administrator rejects it: the person sees why and is asked again.
+        a.admin_reject(&pending[0].row.request_id, "use your own name")
+            .await
+            .unwrap();
+        until("the sign-up ended", 15, || async {
+            n.identity_status().await.state == "none"
+        })
+        .await;
+        let st = n.identity_status().await;
+        assert!(
+            st.pending_message
+                .as_deref()
+                .is_some_and(|m| m.contains("use your own name")),
+            "{:?}",
+            st.pending_message
+        );
+        assert!(n.signup_profile().await.is_none());
+
+        // With automatic registration off, every request waits, as before.
+        a.admin_set_auto_register(false).await.unwrap();
+        n.signup_start(sign_up("Meera Joshi", "Accountant", ta))
+            .await
+            .unwrap();
+        until("the request waits", 15, || async {
+            a.pending_enrollments().await.len() == 1
+        })
+        .await;
+        assert_eq!(a.pending_enrollments().await[0].held_reason, "");
+        assert_eq!(n.identity_status().await.state, "pending");
+        a.shutdown().await;
+        n.shutdown().await;
     }
 
     async fn texts(core: &Arc<AppCore>, conv: &str) -> Vec<String> {
@@ -2114,6 +2328,7 @@ mod tests {
             admin_host: Some("127.0.0.1".into()),
             admin_port: Some(tn),
             token: None,
+            designation: None,
         })
         .await
         .unwrap();
@@ -2681,6 +2896,7 @@ mod tests {
             admin_host: Some("127.0.0.1".into()),
             admin_port: Some(ta),
             token: None,
+            designation: None,
         })
         .await
         .unwrap();
@@ -3683,6 +3899,7 @@ mod tests {
             admin_host: Some("127.0.0.1".into()),
             admin_port: Some(ta),
             token: None,
+            designation: None,
         })
         .await
         .unwrap();

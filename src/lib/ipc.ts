@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type * as T from "./types";
+import { IS_ADMIN_APP } from "./flavor";
 import type {
   AppConfig,
   AppInfo,
@@ -34,7 +35,16 @@ function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return invoke<T>(cmd, args);
 }
 
-/** Typed wrappers — one per Tauri command (`area_verb`). */
+/**
+ * Typed wrappers — one per Tauri command (`area_verb`).
+ *
+ * The groups written as `IS_ADMIN_APP ? {…} : absent` belong to the Admin application.
+ * The employee application has neither the screens that call them nor the commands
+ * behind them, and the build leaves these wrappers out of its files.
+ */
+/** Stands in for a group that this application does not have. Never called. */
+const absent = undefined as never;
+
 export const api = {
   appInfo: () => call<AppInfo>("app_info"),
   /** Profile: installation details and device identity, both read-only (module F6). */
@@ -49,43 +59,57 @@ export const api = {
   },
 
   network: {
-    listInterfaces: () => call<NetInterface[]>("network_list_interfaces"),
-    refreshInterfaces: () => call<NetInterface[]>("network_refresh_interfaces"),
+    listInterfaces: !IS_ADMIN_APP ? absent : () => call<NetInterface[]>("network_list_interfaces"),
+    refreshInterfaces: !IS_ADMIN_APP ? absent : () => call<NetInterface[]>("network_refresh_interfaces"),
     status: () => call<NetworkStatus>("network_status"),
-    firewallGuidance: () => call<FirewallGuidance>("platform_firewall_guidance"),
+    firewallGuidance: !IS_ADMIN_APP ? absent : () => call<FirewallGuidance>("platform_firewall_guidance"),
   },
 
-  devices: {
+  devices: IS_ADMIN_APP
+    ? {
     list: () => call<DiscoveredDevice[]>("devices_list"),
     forget: (deviceId: string) => call<boolean>("devices_forget", { deviceId }),
-  },
+      }
+    : absent,
 
-  discovery: {
+  discovery: IS_ADMIN_APP
+    ? {
     /** Send a probe round now; resolves to the number of packets sent. */
     refresh: () => call<number>("discovery_refresh"),
     stats: () => call<DiscoveryStats>("discovery_stats"),
     loopbackTest: () => call<LoopbackTestResult>("diag_loopback"),
     broadcastTest: () => call<BroadcastTestResult>("diag_broadcast"),
     portTest: () => call<PortSelfTest>("diag_ports"),
-  },
+      }
+    : absent,
 
-  peers: {
+  peers: IS_ADMIN_APP
+    ? {
     /** DNS → TCP → QCP HELLO → UDP probe against one manual peer entry. */
     test: (peer: ManualPeer) => call<PeerTestResult>("peers_test", { peer }),
-  },
+      }
+    : absent,
 
-  connections: {
+  connections: IS_ADMIN_APP
+    ? {
     recent: (limit = 200) => call<ConnectionLogEntry[]>("connections_recent", { limit }),
-  },
+      }
+    : absent,
 
   identity: {
     status: () => call<T.IdentityStatus>("identity_status"),
-    reset: () => call<void>("identity_reset"),
-    createOrg: (req: T.CreateOrgRequest) => call<T.CreateOrgResult>("org_create", { req }),
-    exportOrgKey: (passphrase: string, path: string | null = null) =>
+    reset: !IS_ADMIN_APP ? absent : () => call<void>("identity_reset"),
+    createOrg: !IS_ADMIN_APP ? absent : (req: T.CreateOrgRequest) => call<T.CreateOrgResult>("org_create", { req }),
+    exportOrgKey: !IS_ADMIN_APP ? absent : (passphrase: string, path: string | null = null) =>
       call<string>("org_export_key", { passphrase, path }),
-    enrollStart: (req: T.JoinRequest) => call<void>("enroll_start", { req }),
-    enrollCancel: () => call<void>("enroll_cancel"),
+    /** The join form with a pairing code: the Admin application. Employees sign up. */
+    enrollStart: !IS_ADMIN_APP ? absent : (req: T.JoinRequest) => call<void>("enroll_start", { req }),
+    enrollCancel: !IS_ADMIN_APP ? absent : () => call<void>("enroll_cancel"),
+    /** Name and designation, once. Rejects with the reason when they cannot be used. */
+    signupStart: (req: T.SignupRequest) => call<void>("signup_start", { req }),
+    signupCancel: () => call<void>("signup_cancel"),
+    /** What is waiting to be registered, or `null`. */
+    signupProfile: () => call<T.SignupRequest | null>("signup_profile"),
     /** Change your own display name (module F7). Rejects with the reason when it is refused. */
     changeDisplayName: (name: string) => call<void>("identity_change_display_name", { name }),
     connectedPeers: () => call<T.ConnectedPeer[]>("peers_connected"),
@@ -94,7 +118,8 @@ export const api = {
     employees: () => call<T.EmployeeStatus[]>("employees_active"),
   },
 
-  admin: {
+  admin: IS_ADMIN_APP
+    ? {
     pending: () => call<T.PendingEnrollment[]>("admin_pending"),
     approve: (requestId: string, req: T.AuthorizationRequest) =>
       call<T.AuthorizationSummary>("admin_approve", { requestId, req }),
@@ -106,6 +131,8 @@ export const api = {
     createPreauth: (rec: T.EmployeeRecord, validDays: number) =>
       call<T.PreAuthResult>("admin_create_preauth", { rec, validDays }),
     setAcceptEnrollment: (accept: boolean) => call<void>("admin_set_accept_enrollment", { accept }),
+    /** Register new employees without an administrator confirming each one. */
+    setAutoRegister: (on: boolean) => call<void>("admin_set_auto_register", { on }),
     propagation: () => call<T.PropagationView>("propagation_view"),
     upsertEmployee: (rec: T.EmployeeRecord) => call<void>("admin_upsert_employee", { rec }),
     upsertDepartment: (rec: T.DepartmentRecord) => call<void>("admin_upsert_department", { rec }),
@@ -129,7 +156,8 @@ export const api = {
     /** Writes the diagnostics report; resolves to its path. */
     diagnosticsExport: () => call<string>("diagnostics_export"),
     audit: (category: string | null = null, limit = 200) => call<T.AuditRow[]>("audit_recent", { category, limit }),
-  },
+      }
+    : absent,
 
   conversations: {
     list: () => call<T.ConversationView[]>("conversations_list"),
@@ -264,10 +292,10 @@ export const api = {
   lock: {
     status: () => call<T.SettingsLockStatus>("settings_lock_status"),
     /** Rejects with a message on a wrong password or during a waiting time. */
-    unlock: (password: string) => call<T.SettingsLockStatus>("settings_unlock", { password }),
-    lockNow: () => call<T.SettingsLockStatus>("settings_lock_now"),
+    unlock: !IS_ADMIN_APP ? absent : (password: string) => call<T.SettingsLockStatus>("settings_unlock", { password }),
+    lockNow: !IS_ADMIN_APP ? absent : () => call<T.SettingsLockStatus>("settings_lock_now"),
     /** Activity on a guarded screen: renews an open session, never opens one. */
-    touch: () => call<T.SettingsLockStatus>("settings_lock_touch"),
+    touch: !IS_ADMIN_APP ? absent : () => call<T.SettingsLockStatus>("settings_lock_touch"),
   },
 };
 

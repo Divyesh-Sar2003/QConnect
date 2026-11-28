@@ -20,6 +20,7 @@ import { totalUnread, useChatStore } from "../../stores/chat";
 import { unreadBroadcasts, useBroadcastStore } from "../../stores/broadcasts";
 import { useNotificationStore } from "../../stores/notifications";
 import { isOpen, useLockStore } from "../../stores/lock";
+import { APP_TITLE, IS_ADMIN_APP } from "../../lib/flavor";
 
 const items: { to: string; label: string; icon: LucideIcon; end?: boolean }[] = [
   { to: "/messages/all", label: "All Messages", icon: Inbox },
@@ -41,7 +42,10 @@ export function NavRail() {
   // and while an administrator session is open (or before enrollment, when nothing
   // is locked). The core guards its data either way.
   const lockOpen = useLockStore((s) => isOpen(s.status));
-  const shown = items.filter((i) => i.to !== "/network/devices" || isAdmin || lockOpen);
+  // The employee application has neither network screen.
+  const shown = items.filter((i) =>
+    i.to.startsWith("/network/") ? IS_ADMIN_APP && (i.to !== "/network/devices" || isAdmin || lockOpen) : true,
+  );
   const unread = useChatStore((s) => totalUnread(s.conversations));
   const unreadBroadcast = useBroadcastStore((s) => unreadBroadcasts(s.broadcasts));
   // Which rail entries carry a count.
@@ -59,7 +63,7 @@ export function NavRail() {
           background: "linear-gradient(135deg, var(--color-brand-400), var(--color-brand-700))",
           boxShadow: "0 8px 20px rgba(51,102,255,0.35)",
         }}
-        title="QTONZ CONNECT"
+        title={APP_TITLE}
       >
         Q
       </div>
@@ -94,7 +98,7 @@ export function NavRail() {
         </NavLink>
       ))}
       <div className="flex-1" />
-      {isAdmin && (
+      {IS_ADMIN_APP && isAdmin && (
         <NavLink
           to="/admin"
           title="Administration"

@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "admin"), allow(unused_imports))]
 use crate::state::CoreState;
 use qtonz_core::api::network::NetworkStatus;
 use qtonz_core::platform::FirewallGuidance;
@@ -8,6 +9,7 @@ use tauri::State;
 // Commands that begin with `require_settings_session` answer only inside an
 // administrator session (`docs/09` §2.1).
 
+#[cfg(feature = "admin")]
 #[tauri::command]
 pub async fn network_list_interfaces(
     state: State<'_, CoreState>,
@@ -16,6 +18,7 @@ pub async fn network_list_interfaces(
     Ok(state.0.interfaces().await)
 }
 
+#[cfg(feature = "admin")]
 #[tauri::command]
 pub async fn network_refresh_interfaces(
     state: State<'_, CoreState>,
@@ -29,13 +32,14 @@ pub async fn network_refresh_interfaces(
 #[tauri::command]
 pub async fn network_status(state: State<'_, CoreState>) -> Result<NetworkStatus, String> {
     let status = state.0.network_status().await;
-    Ok(if state.0.settings_open() {
+    Ok(if crate::state::sees_network_details(&state.0) {
         status
     } else {
         qtonz_core::lock::redact_status(status)
     })
 }
 
+#[cfg(feature = "admin")]
 #[tauri::command]
 pub async fn platform_firewall_guidance(
     state: State<'_, CoreState>,

@@ -88,6 +88,8 @@ pub struct IdentityStatus {
     pub fingerprint: String,
     pub key_protection: Protection,
     pub accept_enrollment: bool,
+    /// This administrator device registers new employees by itself (`docs/10` §4).
+    pub auto_register: bool,
     pub versions: DocumentVersions,
     pub pending_sas: Option<PendingSas>,
     pub pending_message: Option<String>,
@@ -125,6 +127,9 @@ pub struct JoinRequest {
     pub admin_port: Option<u16>,
     /// Pre-authorization token, if IT gave one.
     pub token: Option<String>,
+    /// The designation the person gives for themself (sign-up, `docs/10` §3).
+    #[serde(default)]
+    pub designation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -144,6 +149,11 @@ pub struct ImportOrgKeyRequest {
 #[ts(export)]
 pub struct PendingEnrollment {
     pub row: EnrollmentRow,
+    /// The designation the person typed when signing up; empty if none.
+    pub requested_designation: String,
+    /// Why this request was not registered automatically; empty if automatic
+    /// registration is off.
+    pub held_reason: String,
     /// The joining device is still connected and waiting.
     pub live: bool,
     #[ts(type = "number")]

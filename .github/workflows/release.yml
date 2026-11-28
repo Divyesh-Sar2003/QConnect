@@ -3,6 +3,11 @@ name: Release
 # Builds the installers for every platform when a version tag is pushed, and attaches
 # them to the release of that tag, where they can be downloaded.
 #
+# Only QTONZ CONNECT, the employee application, is built and published here.
+# QTONZ CONNECT Admin is not for everyone: it is built on the administrator's own
+# computer with `npm run app:admin` and handed over directly, never attached to a
+# release. Do not add an admin job to this workflow.
+#
 # Signing is optional and comes from repository secrets; without them the installers
 # are unsigned and users see the operating system's warning (docs/ops/deployment.md).
 

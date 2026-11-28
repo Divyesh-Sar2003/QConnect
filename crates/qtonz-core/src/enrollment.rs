@@ -34,7 +34,11 @@ pub struct JoinProgress {
 
 #[derive(Default)]
 pub struct EnrollmentState {
-    pub(crate) admin_sessions: Mutex<HashMap<String, (AdminEnrollSession, Instant)>>,
+    /// Requests waiting for an administrator: the session, when it arrived, and why
+    /// it was not registered automatically (empty with automatic registration off).
+    pub(crate) admin_sessions: Mutex<HashMap<String, (AdminEnrollSession, Instant, String)>>,
+    /// When employees were registered automatically, for the hourly limit.
+    pub(crate) auto_times: StdMutex<Vec<Instant>>,
     pub(crate) join_task: StdMutex<Option<JoinHandle<()>>>,
     pub(crate) join: StdRwLock<JoinProgress>,
 }
@@ -166,11 +170,54 @@ impl AppCore {
             }
         }
 
+        // Automatic registration (`docs/10` §4): no person compares a code. What this
+        // device will not decide by itself stays in the list below.
+        let mut held = String::new();
+        if self.config.read().await.admin.auto_register {
+            match self.auto_registration(&s.device_id, &s.request).await {
+                crate::signup::AutoDecision::Register(req) => {
+                    match self.finish_approval(s, &req, "automatic").await {
+                        Ok(c) => info!(employee = %c.employee_id, "registered automatically"),
+                        Err(e) => warn!("automatic registration failed: {e}"),
+                    }
+                    return;
+                }
+                crate::signup::AutoDecision::Refuse(reason) => {
+                    let device_id = s.device_id;
+                    let _ = s.reject(&reason).await;
+                    let now = qtonz_store::now_ms();
+                    let rid = request_id.clone();
+                    let _ = self
+                        .store
+                        .run(move |c| {
+                            policy_repo::decide_enrollment(c, &rid, "rejected", "automatic", now)?;
+                            audit::log(
+                                c,
+                                now,
+                                "security",
+                                "enroll_rejected",
+                                Some(&device_id),
+                                None,
+                                Some(&remote.to_string()),
+                                Some(&reason),
+                                "info",
+                            )
+                        })
+                        .await;
+                    return;
+                }
+                crate::signup::AutoDecision::Hold(why) => {
+                    info!(%remote, "request left for an administrator: {why}");
+                    held = why;
+                }
+            }
+        }
+
         self.enroll
             .admin_sessions
             .lock()
             .await
-            .insert(request_id.clone(), (s, Instant::now()));
+            .insert(request_id.clone(), (s, Instant::now(), held));
         self.bus.emit(CoreEvent::EnrollmentsChanged(
             self.pending_enrollments().await,
         ));
@@ -181,7 +228,7 @@ impl AppCore {
             tokio::time::sleep(ENROLL_TTL).await;
             let Some(core) = weak.upgrade() else { return };
             let taken = core.enroll.admin_sessions.lock().await.remove(&request_id);
-            if let Some((s, _)) = taken {
+            if let Some((s, _, _)) = taken {
                 let _ = s
                     .reject("no decision within the time limit; please try again")
                     .await;
@@ -316,7 +363,7 @@ impl AppCore {
             }
         }
         let taken = self.enroll.admin_sessions.lock().await.remove(request_id);
-        let Some((session, _)) = taken else {
+        let Some((session, _, _)) = taken else {
             bail!("the request is no longer waiting (expired or the device disconnected)")
         };
         let by = self
@@ -344,7 +391,7 @@ impl AppCore {
 
     pub async fn admin_reject(&self, request_id: &str, reason: &str) -> anyhow::Result<()> {
         let taken = self.enroll.admin_sessions.lock().await.remove(request_id);
-        let Some((session, _)) = taken else {
+        let Some((session, _, _)) = taken else {
             bail!("the request is no longer waiting")
         };
         let device_id = session.device_id;
@@ -398,9 +445,13 @@ impl AppCore {
             .map(|row| {
                 let l = live.get(&row.request_id);
                 PendingEnrollment {
+                    requested_designation: l
+                        .map(|(s, _, _)| s.request.designation.clone())
+                        .unwrap_or_default(),
+                    held_reason: l.map(|(_, _, why)| why.clone()).unwrap_or_default(),
                     live: l.is_some(),
                     seconds_left: l
-                        .map(|(_, t)| ENROLL_TTL.saturating_sub(t.elapsed()).as_secs())
+                        .map(|(_, t, _)| ENROLL_TTL.saturating_sub(t.elapsed()).as_secs())
                         .unwrap_or(0),
                     row,
                 }
@@ -483,6 +534,11 @@ impl AppCore {
             platform: crate::platform::os_name().to_string(),
             nonce: rand_nonce().to_vec(),
             token: req.token.clone().filter(|t| !t.trim().is_empty()),
+            designation: req
+                .designation
+                .as_deref()
+                .map(crate::signup::clean_designation)
+                .unwrap_or_default(),
         };
         loop {
             if cancel.is_cancelled() {
@@ -555,6 +611,7 @@ impl AppCore {
                             .store
                             .run(move |c| identity_repo::set_enrollment_state(c, "none", now))
                             .await;
+                        self.clear_signup().await;
                         self.after_identity_change().await;
                         return;
                     }
@@ -625,6 +682,8 @@ impl AppCore {
         cert.verify(&org_pubkey, crate::now_ms())?;
         self.install_membership(&cert.org_id, &org_pubkey, &cert, false)
             .await?;
+        // Registered: the name that was waiting is the directory's business now.
+        self.clear_signup().await;
         for (label, bytes) in [
             ("directory", &approved.directory_snapshot),
             ("revocations", &approved.revocation_list),

@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api, errorMessage, isConfigIssues } from "../lib/ipc";
 import { isOpen, useLockStore } from "./lock";
+import { IS_ADMIN_APP } from "../lib/flavor";
 import type {
   AppConfig,
   ConfigIssue,
@@ -71,7 +72,8 @@ export const useNetworkStore = create<NetworkState>((set, get) => ({
       // administrator session (module F2); status and preferences always.
       const lock = await api.lock.status();
       useLockStore.getState().onStatus(lock);
-      const open = isOpen(lock);
+      // The employee application has no network screens and no commands for them.
+      const open = IS_ADMIN_APP && isOpen(lock);
       const [status, config, interfaces, devices, discoveryStats] = await Promise.all([
         api.network.status(),
         api.config.get(),

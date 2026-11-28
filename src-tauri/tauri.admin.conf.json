@@ -1,0 +1,29 @@
+{
+  "productName": "QTONZ CONNECT Admin",
+  "mainBinaryName": "qtonz-connect-admin",
+  "identifier": "com.qtonz.connect.admin",
+  "build": {
+    "beforeDevCommand": "npm run dev:admin",
+    "beforeBuildCommand": "npm run build:admin"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "QTONZ CONNECT Admin",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 960,
+        "minHeight": 640,
+        "center": true,
+        "resizable": true,
+        "decorations": true,
+        "visible": false
+      }
+    ]
+  },
+  "bundle": {
+    "shortDescription": "QTONZ CONNECT for the administrator",
+    "longDescription": "QTONZ CONNECT Admin is the administrator's application: messaging plus administration of employees, devices and policy, network configuration and diagnostics. Install it on the administrator's computer only; everyone else installs QTONZ CONNECT."
+  }
+}

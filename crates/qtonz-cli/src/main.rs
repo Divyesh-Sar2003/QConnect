@@ -844,6 +844,7 @@ async fn run() -> Result<()> {
                 admin_host,
                 admin_port,
                 token,
+                designation: None,
             })
             .await?;
             let mut rx = core.bus().subscribe();

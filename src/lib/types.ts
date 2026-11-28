@@ -282,6 +282,8 @@ export interface IdentityStatus {
   fingerprint: string;
   key_protection: "os_keychain" | "local_file";
   accept_enrollment: boolean;
+  /** This administrator device registers new employees by itself. */
+  auto_register: boolean;
   versions: DocumentVersions;
   pending_sas: PendingSas | null;
   pending_message: string | null;
@@ -309,6 +311,16 @@ export interface JoinRequest {
   admin_host: string | null;
   admin_port: number | null;
   token: string | null;
+  designation?: string | null;
+}
+
+/** The sign-up screen: asked once, sent until the administrator's computer answers. */
+export interface SignupRequest {
+  display_name: string;
+  designation: string;
+  admin_host: string | null;
+  admin_port: number | null;
+  token: string | null;
 }
 
 export interface EnrollmentRow {
@@ -328,6 +340,10 @@ export interface EnrollmentRow {
 
 export interface PendingEnrollment {
   row: EnrollmentRow;
+  /** The designation the person typed when signing up; empty if none. */
+  requested_designation: string;
+  /** Why it was not registered automatically; empty with automatic registration off. */
+  held_reason: string;
   live: boolean;
   seconds_left: number;
 }

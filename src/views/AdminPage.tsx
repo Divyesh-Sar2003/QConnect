@@ -232,6 +232,17 @@ export function AdminPage() {
                 checked={status.accept_enrollment}
                 onChange={(v) => void act(() => api.admin.setAcceptEnrollment(v))}
               />
+              <Toggle
+                label="Register new employees automatically"
+                description="A person who signs up with their name and designation is registered at once and gets the next employee ID, without anyone confirming it. This works on the registration authority and only while QTONZ CONNECT Admin is running. Requests with a name that is already registered, or from a computer that is already known, still wait here for you. Off: every request waits for you."
+                checked={status.auto_register}
+                onChange={(v) =>
+                  void act(
+                    () => api.admin.setAutoRegister(v),
+                    v ? "New employees are registered automatically." : "Every request now waits for an administrator.",
+                  )
+                }
+              />
             </Section>
             <ExportKey act={act} />
             <ImportKey act={act} />
@@ -241,7 +252,7 @@ export function AdminPage() {
                   <b>Published to organization</b>: directory, revocations and policy are signed documents. The Propagation tab shows which devices have acknowledged each version; a disconnected device is never shown as updated.
                 </li>
                 <li>
-                  <b>Local only</b>: the enrollment toggle above, blocking a device on this computer, network settings.
+                  <b>Local only</b>: the two enrollment switches above, blocking a device on this computer, network settings.
                 </li>
               </ul>
             </Section>
@@ -261,7 +272,7 @@ function PendingCard({ p, act }: { p: PendingEnrollment; act: Act }) {
   const isAuthority = directory?.is_registration_authority ?? false;
   const isNew = existing === "";
   const [dept, setDept] = useState("");
-  const [desig, setDesig] = useState("");
+  const [desig, setDesig] = useState(p.requested_designation);
   const [admin, setAdmin] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const r = p.row;
@@ -270,6 +281,11 @@ function PendingCard({ p, act }: { p: PendingEnrollment; act: Act }) {
       title={r.requested_name ?? "Unknown"}
       description={`${r.device_name ?? ""} · ${r.platform ?? ""} · from ${r.remote_addr ?? ""} · ${Math.floor(p.seconds_left / 60)} min left`}
     >
+      {p.held_reason && (
+        <p className="mb-3 text-[12.5px] text-warning" data-testid="held-reason">
+          Not registered automatically: {p.held_reason}.
+        </p>
+      )}
       <div className="flex gap-6 items-center">
         <div className="text-center shrink-0">
           <div className="text-[11.5px] uppercase tracking-wide text-muted">Pairing code</div>

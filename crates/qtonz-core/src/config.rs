@@ -75,12 +75,17 @@ impl Default for LoggingConfig {
 pub struct AdminConfig {
     /// Administrator devices accept enrollment connections from unknown devices.
     pub accept_enrollment: bool,
+    /// Register a new employee as soon as their request arrives, without an
+    /// administrator confirming it (`docs/10` §4). Off: every request waits under
+    /// Administration, as before round G.
+    pub auto_register: bool,
 }
 
 impl Default for AdminConfig {
     fn default() -> Self {
         Self {
             accept_enrollment: true,
+            auto_register: true,
         }
     }
 }

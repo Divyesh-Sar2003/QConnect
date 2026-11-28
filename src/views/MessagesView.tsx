@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useParams } from "react-router";
 import { MessagesSquare, X } from "lucide-react";
 import { EmptyState } from "../components/ui";
-import { Onboarding } from "../components/onboarding/Onboarding";
+import { Onboarding, useOrgCreated } from "../components/onboarding/Onboarding";
 import { ChatPane } from "../components/chat/ChatPane";
 import { ConversationList } from "../components/chat/ConversationList";
 import { useChatStore } from "../stores/chat";
@@ -18,6 +18,7 @@ export function MessagesView() {
   const error = useChatStore((s) => s.error);
   const setError = useChatStore((s) => s.setError);
   const close = useChatStore((s) => s.close);
+  const orgKeyNotice = useOrgCreated((s) => s.path) != null;
 
   // Escape leaves the open conversation (unless a field is handling it).
   useEffect(() => {
@@ -29,8 +30,9 @@ export function MessagesView() {
     return () => window.removeEventListener("keydown", key);
   }, [close]);
 
-  // Until this device is enrolled, the only thing to do here is set it up.
-  if (status && status.state !== "enrolled") return <Onboarding />;
+  // Until this device is enrolled, the only thing to do here is set it up; and
+  // after an organization was created here, its key file is acknowledged first.
+  if (orgKeyNotice || (status && status.state !== "enrolled")) return <Onboarding />;
 
   const active = conversations.find((c) => c.conversation_id === activeId) ?? null;
 

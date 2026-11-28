@@ -4,6 +4,7 @@ import { useNetworkStore } from "../../stores/network";
 import { useIdentityStore } from "../../stores/identity";
 import { isOpen, useLockStore } from "../../stores/lock";
 import { isTauri } from "../../lib/ipc";
+import { IS_ADMIN_APP } from "../../lib/flavor";
 import { plural } from "../../lib/format";
 import { clsx } from "clsx";
 
@@ -45,22 +46,30 @@ export function NetworkStatusBar() {
   }
 
   const lan = status?.lan_connected ?? false;
+  const lanItem = (
+    <Item
+      icon={lan ? <Wifi size={14} /> : <WifiOff size={14} />}
+      tone={lan ? "good" : "bad"}
+      title={status?.primary_interface ? `${status.primary_interface} · ${status.primary_ip}` : undefined}
+    >
+      {lan ? `Connected to LAN${status?.primary_ip ? ` · ${status.primary_ip}` : ""}` : "No LAN connection"}
+    </Item>
+  );
 
   return (
     <footer className="glass rounded-[var(--radius-tile)] h-10 px-4 flex items-center gap-5 overflow-hidden">
-      <Link to="/network/settings" className="contents">
-        <Item
-          icon={lan ? <Wifi size={14} /> : <WifiOff size={14} />}
-          tone={lan ? "good" : "bad"}
-          title={status?.primary_interface ? `${status.primary_interface} · ${status.primary_ip}` : undefined}
-        >
-          {lan ? `Connected to LAN${status?.primary_ip ? ` · ${status.primary_ip}` : ""}` : "No LAN connection"}
-        </Item>
-      </Link>
+      {/* The network screens exist in the Admin application only. */}
+      {IS_ADMIN_APP ? (
+        <Link to="/network/settings" className="contents">
+          {lanItem}
+        </Link>
+      ) : (
+        lanItem
+      )}
       <Item icon={<Users size={14} />} title="Authenticated peer connections arrive in Phase 5">
         {plural(status?.peers_online ?? 0, "Peer")} Online
       </Item>
-      {isAdmin || lockOpen ? (
+      {IS_ADMIN_APP && (isAdmin || lockOpen) ? (
         <Link to="/network/devices" className="contents">
           <Item icon={<Radar size={14} />} tone={status?.discovery_active ? "good" : "neutral"}>
             {status?.discovery_active

@@ -56,6 +56,44 @@ pub fn show_window_unless_quiet(app: &AppHandle, start_minimized: bool) {
     }
 }
 
+/* ------------------------------------------------------- one user of the data */
+
+/// Held for as long as the process runs: this process is the one using the data
+/// directory.
+pub struct DataDirLock(#[allow(dead_code)] std::fs::File);
+
+/// Take the data directory for this process.
+///
+/// The employee application and the Admin application are two programs with one
+/// data directory (the device has one identity and one history). A second start of
+/// the same program is caught by the single-instance plugin; the two different
+/// programs do not know each other, so without this both would open the same
+/// database and present the same device to the network.
+pub fn lock_data_dir(data_dir: &std::path::Path) -> Result<DataDirLock, String> {
+    let path = data_dir.join("app.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(DataDirLock(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(
+            "Another QTONZ CONNECT application is already running on this computer with the same data. \
+             The employee application and the Admin application cannot run at the same time: close the other one, \
+             then start this one again."
+                .to_string(),
+        ),
+        Err(std::fs::TryLockError::Error(e)) => {
+            // A file system without locks (some network shares): run as before
+            // rather than refuse to start.
+            warn!("the data directory could not be locked ({e}); continuing without the lock");
+            Ok(DataDirLock(file))
+        }
+    }
+}
+
 /* --------------------------------------------------------- startup screen */
 
 /// Sent to the WebView whenever the picture of the startup changes.

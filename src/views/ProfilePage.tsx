@@ -6,6 +6,7 @@ import { Badge, Button, Input, Section, Toggle } from "../components/ui";
 import { Avatar } from "../components/chat/Avatar";
 import { useNetworkStore } from "../stores/network";
 import { isOpen, useLockStore } from "../stores/lock";
+import { APP_TITLE, IS_ADMIN_APP } from "../lib/flavor";
 import { useUiStore } from "../stores/ui";
 import { useIdentityStore } from "../stores/identity";
 import { api, errorMessage } from "../lib/ipc";
@@ -259,7 +260,7 @@ function DeviceIdentity({ d }: { d: DeviceIdentityInfo | null }) {
           {d?.device_id ?? "…"}
         </Row>
         <Row label="Device name">
-          {lockOpen && lockRequired && config ? (
+          {IS_ADMIN_APP && lockOpen && lockRequired && config ? (
             <span className="flex items-center gap-2">
               <Input value={deviceName} invalid={!!nameIssue} onChange={(e) => setDeviceName(e.target.value)} className="max-w-xs" />
               <Button
@@ -318,7 +319,7 @@ function DeviceIdentity({ d }: { d: DeviceIdentityInfo | null }) {
         <Row label="Identity created">{when(d?.created_ms)}</Row>
       </dl>
       <p className="mt-3 text-[11.5px] text-faint">
-        These values cannot be changed here. An administrator approves or revokes a device under Administration.
+        These values cannot be changed here. An administrator approves or revokes a device in QTONZ CONNECT Admin.
       </p>
     </Section>
   );
@@ -344,7 +345,7 @@ function InstallationDetails({ i }: { i: InstallationInfo | null }) {
   return (
     <Section title="Installation details" description="Read from this computer just now. Nothing here can be edited.">
       <dl className="grid grid-cols-[180px_1fr] gap-y-2 text-sm selectable" data-testid="installation-details">
-        <Row label="Application">{i.app_name}</Row>
+        <Row label="Application">{APP_TITLE}</Row>
         <Row label="Version">{i.app_version}</Row>
         <Row label="Build number">
           {i.build_commit || "Not available"}

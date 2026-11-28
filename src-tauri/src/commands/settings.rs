@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "admin"), allow(unused_imports))]
 use crate::state::CoreState;
 use qtonz_core::lock::{self, SettingsLockStatus};
 use qtonz_core::AppConfig;
@@ -11,7 +12,7 @@ use tauri::State;
 #[tauri::command]
 pub async fn config_get(state: State<'_, CoreState>) -> Result<AppConfig, String> {
     let cfg = state.0.config().await;
-    Ok(if state.0.settings_open() {
+    Ok(if crate::state::sees_network_details(&state.0) {
         cfg
     } else {
         lock::redact_config(cfg)
@@ -29,7 +30,8 @@ pub async fn config_update(
     state: State<'_, CoreState>,
     config: AppConfig,
 ) -> Result<AppConfig, Vec<ConfigIssue>> {
-    let open = state.0.require_settings_session().await.is_ok();
+    // The employee application saves personal preferences only, always.
+    let open = cfg!(feature = "admin") && state.0.require_settings_session().await.is_ok();
     let config = if open {
         config
     } else {
@@ -66,6 +68,7 @@ pub async fn settings_lock_status(
 }
 
 /// Enter the administrator password. The password goes no further than the check.
+#[cfg(feature = "admin")]
 #[tauri::command]
 pub async fn settings_unlock(
     state: State<'_, CoreState>,
@@ -75,12 +78,14 @@ pub async fn settings_unlock(
     state.0.settings_unlock(&password).await
 }
 
+#[cfg(feature = "admin")]
 #[tauri::command]
 pub async fn settings_lock_now(state: State<'_, CoreState>) -> Result<SettingsLockStatus, String> {
     Ok(state.0.settings_lock_now().await)
 }
 
 /// Activity on a guarded screen: renews an open session, never opens one.
+#[cfg(feature = "admin")]
 #[tauri::command]
 pub async fn settings_lock_touch(
     state: State<'_, CoreState>,
@@ -89,6 +94,7 @@ pub async fn settings_lock_touch(
 }
 
 /// Set or replace the administrator password (devices holding the organization key).
+#[cfg(feature = "admin")]
 #[tauri::command]
 pub async fn admin_set_settings_password(
     state: State<'_, CoreState>,

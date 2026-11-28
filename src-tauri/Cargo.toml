@@ -41,3 +41,7 @@ anyhow = { workspace = true }
 [features]
 default = []
 updater = ["dep:tauri-plugin-updater"]
+# QTONZ CONNECT Admin: adds the administration, network configuration and
+# diagnostics commands. Without it this crate is the employee application, in
+# which those commands do not exist. Build with `npm run app:admin`.
+admin = []

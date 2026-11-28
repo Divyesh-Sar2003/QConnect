@@ -4,11 +4,17 @@ import { clsx } from "clsx";
 import { AlertTriangle, Check, Circle, Loader2, Minus, X } from "lucide-react";
 import { api } from "../lib/ipc";
 import logo from "../assets/qtonz-logo.png";
+import { APP_TITLE, IS_ADMIN_APP } from "../lib/flavor";
 import type { StartupSnapshot, StartupStepView } from "../lib/types";
 
 export const STARTUP_EVENT = "startup://progress";
-/** The screen stays at least this long, so that it can be read rather than flash by. */
-const MIN_VISIBLE_MS = 700;
+/**
+ * The screen stays at least this long. Five seconds is the owner's choice (round G):
+ * the steps below are still the real ones and usually finish sooner, after which the
+ * finished list stays up for the rest of the time. A start that takes longer than
+ * this is not held any further.
+ */
+const MIN_VISIBLE_MS = 5000;
 /** How long the finished list is shown before the main screen replaces it. */
 const HANDOVER_MS = 350;
 
@@ -81,7 +87,7 @@ export function StartupScreen({ onReady }: { onReady: () => void }) {
           data-testid="startup-logo"
           className="h-[132px] w-auto select-none"
         />
-        <h1 className="mt-4 text-[22px] font-semibold tracking-[0.18em]">CONNECT</h1>
+        <h1 className="mt-4 text-[22px] font-semibold tracking-[0.18em]">{IS_ADMIN_APP ? "CONNECT ADMIN" : "CONNECT"}</h1>
         <p className="mt-1 text-[12.5px] text-muted">Qtonz Infosoft Pvt Ltd</p>
         <p className="mt-2 text-[15px] text-brand-400 font-medium">Communication Without Boundaries.</p>
 
@@ -101,7 +107,7 @@ export function StartupScreen({ onReady }: { onReady: () => void }) {
           </div>
           <p className="mt-2.5 text-[12.5px] text-muted h-4" data-testid="startup-current">
             {snap?.error
-              ? "QTONZ CONNECT could not start."
+              ? `${APP_TITLE} could not start.`
               : snap?.ready
                 ? "Ready."
                 : current
@@ -159,7 +165,7 @@ export function StartupScreen({ onReady }: { onReady: () => void }) {
                 onClick={() => void api.startup.quit()}
                 className="mt-3 h-9 px-4 rounded-xl text-sm font-medium bg-danger/10 text-danger border border-danger/20 hover:bg-danger/15"
               >
-                Close QTONZ CONNECT
+                Close {APP_TITLE}
               </button>
             </div>
           )}

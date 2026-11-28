@@ -1,19 +1,39 @@
 import { useState } from "react";
+import { create } from "zustand";
 import { Building2, KeyRound, ShieldCheck, UserPlus } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
 import { useIdentityStore } from "../../stores/identity";
 import { Button, Field, Input, Section } from "../ui";
+import { APP_TITLE, IS_ADMIN_APP } from "../../lib/flavor";
 
 type Mode = "choose" | "create" | "join";
 
-/** First run: create an organization (first administrator) or join one. */
+/**
+ * The key file written when an organization was created on this computer, until the
+ * administrator has said that it is stored safely.
+ *
+ * Kept outside the component: creating the organization enrolls this device, the
+ * first-run screen is replaced by the messages at that moment, and a notice held in
+ * the component's own state was gone before anybody could read it.
+ */
+export const useOrgCreated = create<{ path: string | null; set: (path: string | null) => void }>((set) => ({
+  path: null,
+  set: (path) => set({ path }),
+}));
+
+/**
+ * First run. In the Admin application: create an organization (first administrator)
+ * or join one. In the employee application: join, nothing else. An organization
+ * is created on the administrator's computer, with the Admin application.
+ */
 export function Onboarding() {
   const status = useIdentityStore((s) => s.status);
   const load = useIdentityStore((s) => s.load);
-  const [mode, setMode] = useState<Mode>("choose");
+  const [mode, setMode] = useState<Mode>(IS_ADMIN_APP ? "choose" : "join");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const [exportPath, setExportPath] = useState<string | null>(null);
+  const exportPath = useOrgCreated((s) => s.path);
+  const setExportPath = useOrgCreated((s) => s.set);
 
   const [org, setOrg] = useState({
     org_name: "",
@@ -38,7 +58,7 @@ export function Onboarding() {
     }
   };
 
-  if (exportPath) {
+  if (IS_ADMIN_APP && exportPath) {
     return (
       <Wrap>
         <Section title="Organization created" description="This device is now the first administrator.">
@@ -100,7 +120,7 @@ export function Onboarding() {
         </div>
       )}
 
-      {mode === "choose" && (
+      {IS_ADMIN_APP && mode === "choose" && (
         <div className="grid grid-cols-2 gap-4">
           <Choice
             icon={<UserPlus size={28} />}
@@ -139,7 +159,7 @@ export function Onboarding() {
           </div>
           <Actions
             busy={busy}
-            onBack={() => setMode("choose")}
+            onBack={IS_ADMIN_APP ? () => setMode("choose") : null}
             label="Request to join"
             onGo={() =>
               run(() =>
@@ -155,7 +175,7 @@ export function Onboarding() {
         </Section>
       )}
 
-      {mode === "create" && (
+      {IS_ADMIN_APP && mode === "create" && (
         <Section title="Create an organization" description="Generates the organization signing key on this device and exports an encrypted copy.">
           <div className="grid grid-cols-2 gap-3">
             <Field label="Organization name" className="col-span-2">
@@ -203,7 +223,7 @@ function Wrap({ children }: { children: React.ReactNode }) {
     <div className="flex-1 overflow-y-auto">
       <div className="max-w-3xl mx-auto p-8 flex flex-col gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Welcome to QTONZ CONNECT</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Welcome to {APP_TITLE}</h1>
           <p className="text-sm text-muted mt-1">
             Messaging works between devices that an administrator has authorized. Set this device up to continue.
           </p>
@@ -227,12 +247,14 @@ function Choice({ icon, title, text, onClick }: { icon: React.ReactNode; title: 
   );
 }
 
-function Actions({ busy, onBack, onGo, label }: { busy: boolean; onBack: () => void; onGo: () => void; label: string }) {
+function Actions({ busy, onBack, onGo, label }: { busy: boolean; onBack: (() => void) | null; onGo: () => void; label: string }) {
   return (
     <div className="flex justify-end gap-2 mt-4">
-      <Button variant="ghost" onClick={onBack} disabled={busy}>
-        Back
-      </Button>
+      {onBack && (
+        <Button variant="ghost" onClick={onBack} disabled={busy}>
+          Back
+        </Button>
+      )}
       <Button variant="primary" onClick={onGo} disabled={busy}>
         {busy ? "Working…" : label}
       </Button>

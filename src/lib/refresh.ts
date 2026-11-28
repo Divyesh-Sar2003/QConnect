@@ -14,6 +14,7 @@ import { useNotificationStore } from "../stores/notifications";
 import { useSessionStore } from "../stores/session";
 import { useUiStore } from "../stores/ui";
 import { isTauri } from "./ipc";
+import { IS_ADMIN_APP } from "./flavor";
 
 let running: Promise<void> | null = null;
 
@@ -34,7 +35,9 @@ export function refreshApp(): Promise<void> {
           .then(() =>
             Promise.allSettled([
               useNetworkStore.getState().load(),
-              isOpen(useLockStore.getState().status) ? useNetworkStore.getState().loadConnections() : Promise.resolve(),
+              IS_ADMIN_APP && isOpen(useLockStore.getState().status)
+                ? useNetworkStore.getState().loadConnections()
+                : Promise.resolve(),
             ]),
           ),
         useIdentityStore.getState().load(),
