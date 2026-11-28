@@ -3500,6 +3500,12 @@ mod tests {
                 "a status other than offline needs a live connection"
             );
         }
+        // B has been dialing A while it was down and may be waiting out a backoff
+        // of up to a minute. On a network, the announcement of the restarted device
+        // ends that wait (`on_discovered` resets the backoff); between loopback
+        // sockets the announcement does not arrive on every system, so the test
+        // does what the announcement does.
+        b.peers.reset_backoff(&a.device_id());
         until("Newbie is back after the restart", 15, || async {
             find(&a.employees_active().await, "QPL002").presence == "busy"
         })
