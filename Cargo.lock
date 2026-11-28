@@ -3711,7 +3711,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qtonz-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "qtonz-connect"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "qtonz-core",
@@ -3752,7 +3752,7 @@ dependencies = [
 
 [[package]]
 name = "qtonz-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3784,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "qtonz-files"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "infer 0.19.0",
@@ -3802,7 +3802,7 @@ dependencies = [
 
 [[package]]
 name = "qtonz-identity"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -3828,7 +3828,7 @@ dependencies = [
 
 [[package]]
 name = "qtonz-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "ipnet",
@@ -3851,7 +3851,7 @@ dependencies = [
 
 [[package]]
 name = "qtonz-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "ciborium",
@@ -3869,7 +3869,7 @@ dependencies = [
 
 [[package]]
 name = "qtonz-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "qtonz-proto",
@@ -3885,7 +3885,7 @@ dependencies = [
 
 [[package]]
 name = "qtonz-sync"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "qtonz-files",
  "qtonz-identity",
