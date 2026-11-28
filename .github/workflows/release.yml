@@ -1,7 +1,7 @@
 name: Release
 
 # Builds the installers for every platform when a version tag is pushed, and attaches
-# them to a draft release. Nothing is published until someone reviews the draft.
+# them to the release of that tag, where they can be downloaded.
 #
 # Signing is optional and comes from repository secrets; without them the installers
 # are unsigned and users see the operating system's warning (docs/ops/deployment.md).
@@ -65,6 +65,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "QTONZ CONNECT ${{ github.ref_name }}"
-          releaseDraft: true
+          releaseBody: "Installers for Windows, macOS and Linux are listed under Assets. They are not code-signed, so the operating system shows a warning on first start. Every computer in the office must run the same version."
+          releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
