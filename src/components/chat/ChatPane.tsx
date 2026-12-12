@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { EditHistoryDialog } from "./EditHistory";
 import { UNKNOWN_EMPLOYEE } from "../../lib/format";
-import { ArrowDown, BellOff, BellRing, Pin, PinOff, Users } from "lucide-react";
+import { ArrowDown, BellOff, BellRing, MailOpen, MoreVertical, Pin, PinOff, Trash2, Users } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
 import { dayKey, formatDay, plural } from "../../lib/format";
 import type { ConversationView, GroupNotice, MessageRow } from "../../lib/types";
@@ -13,6 +13,10 @@ import { Avatar } from "./Avatar";
 import { Composer } from "./Composer";
 import { GroupPanel } from "./GroupPanel";
 import { MessageBubble, type BubbleActions } from "./MessageBubble";
+import { MessageMenu } from "./MessageMenu";
+import { ForwardDialog } from "./ForwardDialog";
+import { forwardedLabel, messageCopyText, messageMenu, textToCopy } from "../../lib/messageMenu";
+import type { MessageMenuItem } from "../../lib/messageMenu";
 
 /** Messages of one sender closer together than this are drawn as a group. */
 const GROUP_GAP_MS = 5 * 60_000;
@@ -21,6 +25,41 @@ const EMPTY: MessageRow[] = [];
 const NO_NOTICES: GroupNotice[] = [];
 
 type Item = { kind: "message"; m: MessageRow } | { kind: "notice"; n: GroupNotice };
+
+/** The menu of a message, open at a place in the window. */
+interface OpenMenu {
+  m: MessageRow;
+  at: { x: number; y: number };
+  /** The text that was selected inside the message when the menu was asked for. */
+  selection: string | null;
+  /** When it was opened: what "inside the edit window" is measured against. */
+  now: number;
+}
+
+/** Put text on the clipboard; false if the WebView would not. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // Older WebViews, or the window not being in front: the selection-based way.
+    const box = document.createElement("textarea");
+    box.value = text;
+    box.setAttribute("readonly", "");
+    box.style.position = "fixed";
+    box.style.opacity = "0";
+    document.body.appendChild(box);
+    box.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    box.remove();
+    return ok;
+  }
+}
 
 /** "Asha added Bob", "You renamed the group to …". `what`: "group" or "channel". */
 function noticeText(n: GroupNotice, nameOf: (id: string) => string, what: string): string {
@@ -81,6 +120,14 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
   const [highlight, setHighlight] = useState<string | null>(null);
   const [atBottom, setAtBottom] = useState(true);
   const [panel, setPanel] = useState(false);
+  const [menu, setMenu] = useState<OpenMenu | null>(null);
+  const [forwarding, setForwarding] = useState<MessageRow | null>(null);
+  const [chatMenu, setChatMenu] = useState(false);
+  const [confirmDeleteChat, setConfirmDeleteChat] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const noteTimer = useRef<number | undefined>(undefined);
+  const editWindowMin = useChatStore((s) => s.editWindowMin);
+  const closeChat = useChatStore((s) => s.close);
 
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -102,6 +149,10 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
     setEditing(null);
     setConfirmDelete(null);
     setPanel(false);
+    setMenu(null);
+    setForwarding(null);
+    setChatMenu(false);
+    setConfirmDeleteChat(false);
     stick.current = true;
     setAtBottom(true);
   }, [id]);
@@ -157,7 +208,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
 
-  // Jump to a message (search result, starred item, reply quote).
+  // Jump to a message (search result, saved message, reply quote).
   const jump = useCallback((messageId: string) => {
     const el = scroller.current?.querySelector<HTMLElement>(`[data-mid="${messageId}"]`);
     if (!el) return false;
@@ -229,8 +280,18 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
       onReact: (m, emoji, remove) => {
         void api.messages.react(id, m.message_id, emoji, remove).catch((e) => setError(errorMessage(e)));
       },
-      onStar: (m) => {
-        void api.messages.star(m.message_id, !m.is_starred).catch((e) => setError(errorMessage(e)));
+      onSave: (m) => {
+        void (m.is_saved ? api.saved.remove(m.message_id) : api.saved.add(m.message_id)).catch((e) =>
+          setError(errorMessage(e)),
+        );
+      },
+      onMenu: (m, at, selection) => {
+        setMenu({ m, at, selection, now: Date.now() });
+        // The organization may have changed the limit since the list was loaded.
+        void api.messages
+          .editWindow()
+          .then((n) => useChatStore.setState({ editWindowMin: n }))
+          .catch(() => {});
       },
       onJump: (messageId) => {
         jump(messageId);
@@ -269,6 +330,90 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
     : isGroup && group && !group.permissions.allow_member_post && !iAmAdmin
       ? "Only administrators can post in this group."
       : null;
+
+  const say = useCallback((text: string) => {
+    setNote(text);
+    window.clearTimeout(noteTimer.current);
+    noteTimer.current = window.setTimeout(() => setNote(null), 1800);
+  }, []);
+  useEffect(() => () => window.clearTimeout(noteTimer.current), []);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  // A press anywhere outside the chat menu closes it.
+  useEffect(() => {
+    if (!chatMenu) return;
+    const away = (e: Event) => {
+      if (!(e.target instanceof Element) || !e.target.closest("[data-chat-menu]")) setChatMenu(false);
+    };
+    window.addEventListener("pointerdown", away, true);
+    return () => window.removeEventListener("pointerdown", away, true);
+  }, [chatMenu]);
+
+  // The entries of the open menu: all eight, each usable or saying why not.
+  const menuEntries = useMemo(
+    () =>
+      menu
+        ? messageMenu({
+            deleted: menu.m.deleted_ms != null,
+            mine: menu.m.sender_employee === me,
+            hasText: !!menu.m.text,
+            saved: menu.m.is_saved,
+            member,
+            canPost: closed == null,
+            createdMs: menu.m.created_ms,
+            editWindowMin,
+            now: menu.now,
+          })
+        : [],
+    [menu, me, member, closed, editWindowMin],
+  );
+
+  const pick = (item: MessageMenuItem) => {
+    if (!menu) return;
+    const { m, selection } = menu;
+    setMenu(null);
+    const failed = (e: unknown) => setError(errorMessage(e));
+    switch (item) {
+      case "reply":
+        actions.onReply(m);
+        break;
+      case "forward":
+        setForwarding(m);
+        break;
+      case "edit":
+        actions.onEdit(m);
+        break;
+      case "unread":
+        // Leaving the conversation: while it is open it counts as being read.
+        closeChat();
+        void api.messages.markUnread(m.message_id).catch(failed);
+        break;
+      case "save":
+        void (m.is_saved ? api.saved.remove(m.message_id) : api.saved.add(m.message_id))
+          .then(() => say(m.is_saved ? "Removed from Saved Messages" : "Moved to Saved Messages"))
+          .catch(failed);
+        break;
+      case "copy_message":
+        void copyText(
+          messageCopyText({
+            sender: realNameOf(m.sender_employee),
+            when: new Date(m.created_ms).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }),
+            text: m.text,
+            files: m.attachments.map((a) => a.name),
+          }),
+        ).then((ok) => (ok ? say("Message copied") : setError("The message could not be copied to the clipboard.")));
+        break;
+      case "copy_text":
+        void copyText(textToCopy(m.text, selection)).then((ok) =>
+          ok
+            ? say(selection?.trim() ? "Selected text copied" : "Text copied")
+            : setError("The text could not be copied to the clipboard."),
+        );
+        break;
+      case "delete":
+        setConfirmDelete(m);
+        break;
+    }
+  };
 
   const mentionable = useMemo(
     () =>
@@ -343,6 +488,54 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
           >
             {conversation.is_muted ? <BellOff size={18} /> : <BellRing size={18} />}
           </HeaderButton>
+          <span className="relative" data-chat-menu>
+            <HeaderButton title="More: mark as unread, delete chat" onClick={() => setChatMenu((o) => !o)} active={chatMenu}>
+              <MoreVertical size={18} />
+            </HeaderButton>
+            {chatMenu && (
+              <>
+                <div
+                  role="menu"
+                  aria-label="Chat menu"
+                  data-testid="chat-menu"
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.stopPropagation();
+                      setChatMenu(false);
+                    }
+                  }}
+                  className="absolute right-0 top-10 z-40 min-w-[200px] rounded-xl p-1 border border-[var(--border-strong)] shadow-[var(--shadow)]"
+                  style={{ background: "var(--surface-solid)" }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    autoFocus
+                    onClick={() => {
+                      setChatMenu(false);
+                      // Leaving the conversation: while it is open it counts as being read.
+                      closeChat();
+                      void api.conversations.markUnread(id, true).catch((e) => setError(errorMessage(e)));
+                    }}
+                    className="w-full h-9 px-3 flex items-center gap-2.5 rounded-lg text-[13px] text-left outline-none hover:bg-brand-500/10 focus:bg-brand-500/10"
+                  >
+                    <MailOpen size={15} strokeWidth={1.9} /> Mark as unread
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setChatMenu(false);
+                      setConfirmDeleteChat(true);
+                    }}
+                    className="w-full h-9 px-3 flex items-center gap-2.5 rounded-lg text-[13px] text-left outline-none text-danger hover:bg-danger/10 focus:bg-danger/10"
+                  >
+                    <Trash2 size={15} strokeWidth={1.9} /> Delete chat
+                  </button>
+                </div>
+              </>
+            )}
+          </span>
         </header>
 
         <div ref={scroller} onScroll={onScroll} className="flex-1 min-h-0 overflow-y-auto pb-3">
@@ -401,6 +594,15 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
                   canModerate={isGroup && iAmAdmin && member}
                   actions={actions}
                   editing={editing?.message_id === m.message_id}
+                  forwarded={
+                    m.forwarded_from_employee
+                      ? forwardedLabel(
+                          employees?.find((e) => e.employee_id === m.forwarded_from_employee)?.display_name ?? null,
+                          m.forwarded_from_name,
+                          m.forwarded_from_employee === me,
+                        )
+                      : undefined
+                  }
                 />
               </div>
             );
@@ -458,6 +660,81 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
 
         {historyOf && <EditHistoryDialog messageId={historyOf} onClose={() => setHistoryOf(null)} />}
 
+        {menu && (
+          <MessageMenu at={menu.at} entries={menuEntries} saved={menu.m.is_saved} onPick={pick} onClose={closeMenu} />
+        )}
+
+        {forwarding && <ForwardDialog message={forwarding} onClose={() => setForwarding(null)} />}
+
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="chat-note"
+          className={
+            "absolute left-1/2 -translate-x-1/2 bottom-[112px] z-30 pointer-events-none rounded-full px-3.5 py-1.5 text-[12.5px] border border-[var(--border-strong)] shadow-[var(--shadow)] transition-opacity duration-200 " +
+            (note ? "opacity-100" : "opacity-0")
+          }
+          style={{ background: "var(--surface-solid)" }}
+        >
+          {note ?? ""}
+        </div>
+
+        {confirmDeleteChat && (
+          <div
+            className="absolute inset-0 z-40 grid place-items-center bg-black/30"
+            onClick={() => setConfirmDeleteChat(false)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setConfirmDeleteChat(false);
+              }
+            }}
+          >
+            <div
+              role="dialog"
+              aria-label="Delete chat"
+              data-testid="delete-chat-dialog"
+              className="w-[460px] rounded-2xl bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] p-5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h3 className="text-[15px] font-semibold">Delete this chat from this computer?</h3>
+              <div className="mt-3 flex flex-col gap-2 text-[13px] text-muted">
+                <p>
+                  <span className="text-[var(--text)] font-medium">
+                    This only removes the chat with {conversation.display_title} from this computer.
+                  </span>{" "}
+                  {isMulti ? "The other members keep" : `${conversation.display_title} keeps`} their copy with every
+                  message, and nothing is sent to them.
+                </p>
+                {isMulti && (
+                  <p>
+                    You stay a member of this {isChannel ? "channel" : "group"}: deleting the chat is not leaving it.
+                  </p>
+                )}
+                <p>
+                  The messages in it now cannot be brought back on this computer. When a new message arrives, the chat
+                  returns to your list showing only the new messages. Messages you moved to Saved Messages stay there.
+                </p>
+              </div>
+              <div className="mt-5 flex justify-end gap-2">
+                <Button variant="ghost" autoFocus onClick={() => setConfirmDeleteChat(false)}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="danger"
+                  onClick={() => {
+                    setConfirmDeleteChat(false);
+                    closeChat();
+                    void api.conversations.delete(id).catch((e) => setError(errorMessage(e)));
+                  }}
+                >
+                  <Trash2 size={15} /> Delete chat
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {confirmDelete && (
           <div className="absolute inset-0 z-40 grid place-items-center bg-black/30" onClick={() => setConfirmDelete(null)}>
             <div
@@ -466,7 +743,9 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
             >
               <h3 className="text-[15px] font-semibold">Delete this message</h3>
               <p className="mt-3 text-[13px] rounded-lg glass-2 px-3 py-2 truncate">
-                {confirmDelete.text || (confirmDelete.attachments.length ? "📎 File" : "")}
+                {confirmDelete.deleted_ms != null
+                  ? "This message was deleted"
+                  : confirmDelete.text || (confirmDelete.attachments.length ? "📎 File" : "")}
               </p>
               <div className="mt-4 flex flex-col gap-2.5" data-testid="delete-dialog">
                 <div className="rounded-xl border border-[var(--border)] p-3">
@@ -488,7 +767,9 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
                     cannot be brought back here.
                   </p>
                 </div>
-                {(confirmDelete.sender_employee === me || (isGroup && iAmAdmin && member)) && (
+                {/* A message already deleted for everyone can only be taken out of this view. */}
+                {confirmDelete.deleted_ms == null &&
+                  (confirmDelete.sender_employee === me || (isGroup && iAmAdmin && member)) && (
                   <div className="rounded-xl border border-danger/25 p-3">
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-[13.5px] font-medium">

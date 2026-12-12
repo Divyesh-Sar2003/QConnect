@@ -2,21 +2,22 @@ import { clsx } from "clsx";
 import { UNKNOWN_EMPLOYEE } from "../../lib/format";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
-import { BellOff, Check, Pin, Search, SquarePen, Star, Users, X } from "lucide-react";
+import { BellOff, Check, Pin, Search, SquarePen, Users, X } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
 import { formatListTime } from "../../lib/format";
-import type { ConversationView, MessageRow, MessageSource, SearchHit } from "../../lib/types";
+import type { ConversationView, MessageSource, SearchHit } from "../../lib/types";
 import { employeePresence, useChatStore } from "../../stores/chat";
 import { useIdentityStore } from "../../stores/identity";
 import { Button, Input } from "../ui";
 import { Avatar, PresenceMenu } from "./Avatar";
 import { SourceBadge, sourceOfKind } from "./SourceBadge";
 import { NewChannelForm } from "./NewChannelForm";
+import { SavedList } from "./SavedList";
 
 const TITLES: Record<string, string> = {
   all: "All Messages",
   unread: "Unread",
-  starred: "Starred",
+  saved: "Saved Messages",
   dm: "Direct Messages",
   groups: "Groups",
 };
@@ -24,7 +25,7 @@ const TITLES: Record<string, string> = {
 const EMPTY_TEXT: Record<string, string> = {
   all: "No conversations yet. Start one with the pencil button.",
   unread: "Nothing unread.",
-  starred: "No starred messages. Stars stay on this device.",
+  saved: "No saved messages. Right-click a message and choose “Move to Saved Messages”. They stay on this computer.",
   dm: "No direct messages yet.",
   groups: "No groups or department channels yet. Create a group with the pencil button.",
 };
@@ -50,11 +51,11 @@ function Snippet({ text }: { text: string }) {
 export function ConversationList({ filter }: { filter: string }) {
   const conversations = useChatStore((s) => s.conversations);
   const activeId = useChatStore((s) => s.activeId);
-  const starred = useChatStore((s) => s.starred);
+  const saved = useChatStore((s) => s.saved);
   const typing = useChatStore((s) => s.typing);
   const open = useChatStore((s) => s.open);
   const openDm = useChatStore((s) => s.openDm);
-  const loadStarred = useChatStore((s) => s.loadStarred);
+  const loadSaved = useChatStore((s) => s.loadSaved);
   const setError = useChatStore((s) => s.setError);
   const me = useIdentityStore((s) => s.status?.employee_id ?? "");
   const peers = useIdentityStore((s) => s.peers);
@@ -79,8 +80,8 @@ export function ConversationList({ filter }: { filter: string }) {
   );
 
   useEffect(() => {
-    if (filter === "starred") void loadStarred();
-  }, [filter, loadStarred]);
+    if (filter === "saved") void loadSaved();
+  }, [filter, loadSaved]);
 
   // Search as the user types (local full-text index, so no need to wait long).
   useEffect(() => {
@@ -108,9 +109,6 @@ export function ConversationList({ filter }: { filter: string }) {
     employeeId === me ? "You" : (employees?.find((e) => e.employee_id === employeeId)?.display_name ?? UNKNOWN_EMPLOYEE);
   const titleOf = (conversationId: string) =>
     conversations.find((c) => c.conversation_id === conversationId)?.display_title ?? "Conversation";
-  /** Source of a message shown outside its conversation; `unknown` if the conversation is not listed. */
-  const sourceOf = (conversationId: string): MessageSource =>
-    conversations.find((c) => c.conversation_id === conversationId)?.source ?? "unknown";
 
   const shown = useMemo(() => {
     switch (filter) {
@@ -354,22 +352,10 @@ export function ConversationList({ filter }: { filter: string }) {
                   </MessageItem>
                 ))}
               </>
-            ) : filter === "starred" ? (
+            ) : filter === "saved" ? (
               <>
-                {starred.length === 0 && <Empty text={EMPTY_TEXT.starred} />}
-                {starred.map((m: MessageRow) => (
-                  <MessageItem
-                    key={m.message_id}
-                    title={titleOf(m.conversation_id)}
-                    source={sourceOf(m.conversation_id)}
-                    who={nameOf(m.sender_employee)}
-                    time={m.created_ms}
-                    starred
-                    onClick={() => void open(m.conversation_id, m.message_id)}
-                  >
-                    {m.text}
-                  </MessageItem>
-                ))}
+                {saved.length === 0 && <Empty text={EMPTY_TEXT.saved} />}
+                <SavedList saved={saved} />
               </>
             ) : (
               <>
@@ -484,7 +470,6 @@ function MessageItem({
   source,
   who,
   time,
-  starred,
   onClick,
   children,
 }: {
@@ -492,14 +477,12 @@ function MessageItem({
   source: MessageSource;
   who: string;
   time: number;
-  starred?: boolean;
   onClick: () => void;
   children: React.ReactNode;
 }) {
   return (
     <button type="button" onClick={onClick} className="w-full px-2.5 py-2 rounded-xl text-left hover:bg-[var(--surface-2)]">
       <span className="flex items-center gap-1.5">
-        {starred && <Star size={12} className="fill-warning text-warning shrink-0" />}
         <span className="min-w-0 truncate text-[12.5px] font-medium">{title}</span>
         <SourceBadge source={source} />
         <span className="flex-1" />

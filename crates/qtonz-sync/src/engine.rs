@@ -1372,6 +1372,7 @@ mod tests {
             mentions: vec![],
             reply_to: None,
             attachments: vec![],
+            forwarded_from: None,
         })
         .unwrap()
     }
@@ -2148,12 +2149,12 @@ mod tests {
         connect(b, c);
         assert_eq!(texts(c, &conv).len(), 3, "C has no reason to doubt B yet");
         c.store
-            .with_conn(|x| messages::set_starred(x, &star, true))
+            .with_conn(|x| qtonz_store::repo::saved::save(x, &star, None, 1))
             .unwrap();
-        // C's own message, and a star on a message that stays, survive the rebuild.
+        // C's own message, and a saved message that stays, survive the rebuild.
         let keep = say(c, conv, "from C").unwrap().event.id;
         c.store
-            .with_conn(|x| messages::set_starred(x, &keep, true))
+            .with_conn(|x| qtonz_store::repo::saved::save(x, &keep, None, 1))
             .unwrap();
 
         // The removal arrives: B's messages at or after it no longer count.
@@ -2166,7 +2167,7 @@ mod tests {
                 .with_conn(|x| messages::get(x, &keep))
                 .unwrap()
                 .unwrap()
-                .is_starred
+                .is_saved
         );
         // B's events are still in the log (the sequence stays contiguous), rejected.
         let rejected: i64 = c
@@ -3750,5 +3751,251 @@ mod tests {
         flush(a, b, true);
         assert_eq!(texts(b, &conv), vec!["keep this"]);
         assert_eq!(log(a, &conv), log(b, &conv));
+    }
+
+    /* ---------------------------------------- round H, stage 4 (docs/11 §4) */
+
+    fn unread_of(n: &Node, conv: &ConversationId) -> i64 {
+        n.store
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT unread_count FROM conversations WHERE conversation_id = ?1",
+                    params![conv],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    fn listed(n: &Node) -> usize {
+        n.store.with_conn(conversations::list).unwrap().len()
+    }
+
+    #[test]
+    fn a_forward_carries_the_first_author_and_a_bad_origin_is_refused() {
+        use qtonz_proto::events::ForwardedFrom;
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let conv = a.engine.ensure_dm(&b.emp).unwrap();
+        let forward = |name: &str, id: &str| {
+            cbor::encode(&MessageCreated {
+                text: "as written by Carol".into(),
+                mentions: vec![],
+                reply_to: None,
+                attachments: vec![],
+                forwarded_from: Some(ForwardedFrom {
+                    employee_id: EmployeeId::new(id),
+                    display_name: name.into(),
+                }),
+            })
+            .unwrap()
+        };
+        let sent = a
+            .engine
+            .author(
+                conv,
+                EventKind::MessageCreated,
+                forward("Carol Dsouza", "QT-C"),
+            )
+            .unwrap();
+        flush(a, b, true);
+        let row = b
+            .store
+            .with_conn(|c| messages::get(c, &sent.event.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.sender_employee, "QT-A", "the forwarder is the sender");
+        assert_eq!(row.forwarded_from_employee.as_deref(), Some("QT-C"));
+        assert_eq!(row.forwarded_from_name.as_deref(), Some("Carol Dsouza"));
+        // An ordinary message says nothing of the kind.
+        let plain = say(a, conv, "mine").unwrap();
+        let row = a
+            .store
+            .with_conn(|c| messages::get(c, &plain.event.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (row.forwarded_from_employee, row.forwarded_from_name),
+            (None, None)
+        );
+        // A name that is too long, a name with control characters, no employee.
+        let before = log(a, &conv);
+        for (name, id) in [
+            ("x".repeat(129), "QT-C"),
+            ("Carol\u{7}".to_string(), "QT-C"),
+            ("Carol".to_string(), " "),
+        ] {
+            assert!(
+                a.engine
+                    .author(conv, EventKind::MessageCreated, forward(&name, id))
+                    .is_err(),
+                "{name:?} / {id:?}"
+            );
+        }
+        assert_eq!(log(a, &conv), before, "nothing was stored");
+
+        // A message written before forwarding existed still decodes.
+        #[derive(serde::Serialize)]
+        struct Before {
+            text: String,
+        }
+        let old = cbor::encode(&Before { text: "old".into() }).unwrap();
+        let back: MessageCreated = cbor::decode(&old).unwrap();
+        assert_eq!(back.forwarded_from, None);
+        // And one that is not a forward is written exactly as it was before.
+        assert_eq!(
+            msg("old"),
+            cbor::encode(&{
+                #[derive(serde::Serialize)]
+                struct V4 {
+                    text: String,
+                    mentions: Vec<EmployeeId>,
+                    reply_to: Option<EventId>,
+                    attachments: Vec<AttachmentMeta>,
+                }
+                V4 {
+                    text: "old".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                    attachments: vec![],
+                }
+            })
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_deleted_chat_returns_with_only_what_is_new() {
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let conv = a.engine.ensure_dm(&b.emp).unwrap();
+        say(a, conv, "one").unwrap();
+        say(b, conv, "two").unwrap_err(); // B has not got the conversation yet
+        flush(a, b, true);
+        say(b, conv, "two").unwrap();
+        flush(b, a, true);
+        assert_eq!(texts(b, &conv), vec!["one", "two"]);
+        assert_eq!((listed(b), unread_of(b, &conv)), (1, 1));
+        let events_before = log(b, &conv);
+
+        b.store
+            .with_tx(|tx| {
+                assert_eq!(conversations::delete_chat(tx, &conv, 5)?, Some(2));
+                assert_eq!(
+                    conversations::delete_chat(tx, &ConversationId::new(), 5)?,
+                    None,
+                    "no such conversation"
+                );
+                messages::refresh_last_message(tx, &conv)?;
+                messages::recompute_unread(tx, &conv, "QT-B")?;
+                Ok(())
+            })
+            .unwrap();
+        // Gone from B's list, view, search and unread count ...
+        assert_eq!(listed(b), 0);
+        assert!(texts(b, &conv).is_empty());
+        assert_eq!(unread_of(b, &conv), 0);
+        assert!(b
+            .store
+            .with_conn(|c| messages::search(c, "one", None, 10))
+            .unwrap()
+            .is_empty());
+        // ... while the log is whole, nothing is queued, and A has everything.
+        assert_eq!(log(b, &conv), events_before);
+        assert_eq!(b.engine.pending_count(), 0);
+        assert_eq!(texts(a, &conv), vec!["one", "two"]);
+        assert_eq!(listed(a), 1);
+
+        // Something that is not a message does not bring it back.
+        a.engine
+            .author(
+                conv,
+                EventKind::ReadMarker,
+                cbor::encode(&ReadMarker { up_to_lamport: 2 }).unwrap(),
+            )
+            .unwrap();
+        flush(a, b, true);
+        assert_eq!(listed(b), 0);
+
+        // A new message does, and it is all that is shown.
+        say(a, conv, "three").unwrap();
+        flush(a, b, true);
+        assert_eq!(listed(b), 1);
+        assert_eq!(texts(b, &conv), vec!["three"]);
+        assert_eq!(unread_of(b, &conv), 1);
+        assert_eq!(texts(a, &conv), vec!["one", "two", "three"]);
+        assert_eq!(log(a, &conv), log(b, &conv));
+        // B's own next message is sent as ever.
+        say(b, conv, "four").unwrap();
+        flush(b, a, true);
+        assert_eq!(texts(a, &conv), vec!["one", "two", "three", "four"]);
+        assert_eq!(texts(b, &conv), vec!["three", "four"]);
+    }
+
+    #[test]
+    fn a_mark_as_unread_is_local_and_counts_from_the_marked_message() {
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let conv = a.engine.ensure_dm(&b.emp).unwrap();
+        let first = say(a, conv, "one").unwrap().event;
+        say(a, conv, "two").unwrap();
+        let third = say(a, conv, "three").unwrap().event;
+        flush(a, b, true);
+        assert_eq!(unread_of(b, &conv), 3);
+        // B reads everything; A learns of it.
+        b.engine
+            .author(
+                conv,
+                EventKind::ReadMarker,
+                cbor::encode(&ReadMarker {
+                    up_to_lamport: third.lamport,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        flush(b, a, true);
+        assert_eq!(unread_of(b, &conv), 0);
+        let read_on_a = |n: &Node| {
+            n.store
+                .with_conn(|c| messages::read_by_others(c, &conv, "QT-A"))
+                .unwrap()
+        };
+        assert_eq!(read_on_a(a), third.lamport);
+        let events_before = (log(a, &conv), log(b, &conv));
+
+        let mark = |from: Option<u64>| {
+            b.store
+                .with_tx(|tx| {
+                    conversations::set_marked_unread(tx, &conv, from)?;
+                    messages::recompute_unread(tx, &conv, "QT-B")?;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        // A mark with nothing of the other side after it still shows as one.
+        mark(Some(1_000));
+        assert_eq!(unread_of(b, &conv), 1);
+        // From the second message on: two unread.
+        mark(Some(first.lamport + 1));
+        assert_eq!(unread_of(b, &conv), 2);
+        assert!(b.store.with_conn(conversations::list).unwrap()[0].marked_unread);
+        // Nothing was written, nothing is queued, and A still sees it as read.
+        assert_eq!((log(a, &conv), log(b, &conv)), events_before);
+        assert_eq!(b.engine.pending_count(), 0);
+        flush(b, a, true);
+        assert_eq!(read_on_a(a), third.lamport);
+        assert!(!a.store.with_conn(conversations::list).unwrap()[0].marked_unread);
+        // A new message counts on top of the mark.
+        say(a, conv, "four").unwrap();
+        flush(a, b, true);
+        assert_eq!(unread_of(b, &conv), 3);
+        // Taken away: back to what the read marker says.
+        mark(None);
+        assert_eq!(
+            unread_of(b, &conv),
+            1,
+            "only the message that came after reading"
+        );
+        assert!(!b.store.with_conn(conversations::list).unwrap()[0].marked_unread);
     }
 }

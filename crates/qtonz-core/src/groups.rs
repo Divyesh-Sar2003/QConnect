@@ -402,13 +402,19 @@ impl AppCore {
     /// The accepted changes to a group, in order, for display between the messages.
     pub async fn group_notices(&self, conversation_id: &str) -> anyhow::Result<Vec<GroupNotice>> {
         let conv = Self::parse_conv(conversation_id)?;
-        let events = self
+        let (events, cleared) = self
             .store
-            .run(move |c| events_repo::control(c, &conv))
+            .run(move |c| {
+                Ok((
+                    events_repo::control(c, &conv)?,
+                    qtonz_store::repo::conversations::cleared_lamport(c, &conv)?,
+                ))
+            })
             .await?;
         let mut out = Vec::new();
         for (e, applied) in events {
-            if applied != events_repo::APPLIED {
+            // Not what a chat deleted on this device held when it was deleted.
+            if applied != events_repo::APPLIED || e.lamport <= cleared {
                 continue;
             }
             let actor = e.author_employee.to_string();

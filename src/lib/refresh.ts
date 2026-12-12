@@ -43,7 +43,7 @@ export function refreshApp(): Promise<void> {
         useIdentityStore.getState().load(),
         chat.load(),
         active ? chat.refresh(active) : Promise.resolve(),
-        chat.loadStarred(),
+        chat.loadSaved(),
         useBroadcastStore.getState().load(),
         useNotificationStore.getState().load(),
       ]);

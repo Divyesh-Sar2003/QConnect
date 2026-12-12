@@ -15,10 +15,12 @@ interface OpenAt {
 }
 
 /**
- * The application's only right-click menu (enhancement F1): Back and Refresh.
+ * The application's right-click menu (enhancement F1): Back and Refresh.
  *
  * Mounted once, above everything. It cancels the WebView's own menu on every screen,
- * including text boxes and images, and shows these two entries instead. The menu key
+ * including text boxes and images, and shows these two entries instead. The one
+ * exception is a message in a conversation, which opens its own menu
+ * (`MessageMenu`, round H) and keeps this one closed. The menu key
  * and Shift+F10 open it too. Left clicks, typing and keyboard shortcuts are not
  * touched: the only event handled while the menu is closed is `contextmenu`.
  *
@@ -51,6 +53,9 @@ export function AppContextMenu({ ready }: { ready: boolean }) {
   // Replace the WebView's menu everywhere.
   useEffect(() => {
     const onContext = (e: MouseEvent) => {
+      // A message has its own menu and has taken this right click for it: the two
+      // menus are never shown together.
+      if (e.defaultPrevented) return;
       e.preventDefault();
       const from = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       let { clientX: x, clientY: y } = e;

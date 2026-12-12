@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useParams } from "react-router";
+import { Navigate, useParams } from "react-router";
 import { MessagesSquare, X } from "lucide-react";
 import { EmptyState } from "../components/ui";
 import { Onboarding, useOrgCreated } from "../components/onboarding/Onboarding";
@@ -33,6 +33,9 @@ export function MessagesView() {
   // Until this device is enrolled, the only thing to do here is set it up; and
   // after an organization was created here, its key file is acknowledged first.
   if (orgKeyNotice || (status && status.state !== "enrolled")) return <Onboarding />;
+
+  // Saved Messages took the place of Starred: an old link still leads there.
+  if (filter === "starred") return <Navigate to="/messages/saved" replace />;
 
   const active = conversations.find((c) => c.conversation_id === activeId) ?? null;
 

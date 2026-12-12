@@ -233,6 +233,7 @@ pub fn orphaned_local(conn: &Connection) -> Result<Vec<(ContentHash, String)>, S
 }
 
 /// Every attachment in a conversation, newest message first (the "Files" list).
+/// Not those of messages hidden on this device (deleted for me, or a deleted chat).
 pub fn for_conversation(
     conn: &Connection,
     conv: &ConversationId,
@@ -241,9 +242,49 @@ pub fn for_conversation(
     let mut st = conn.prepare_cached(
         "SELECT a.attachment_id, a.message_id, a.conversation_id, a.name, a.size, a.mime, a.mime_sniffed, a.width, a.height, a.thumb, a.state, a.local_path
          FROM attachments a JOIN messages m ON m.message_id = a.message_id
-         WHERE a.conversation_id = ?1 AND m.deleted_ms IS NULL ORDER BY m.lamport DESC, a.rowid LIMIT ?2",
+         WHERE a.conversation_id = ?1 AND m.deleted_ms IS NULL
+           AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)
+         ORDER BY m.lamport DESC, a.rowid LIMIT ?2",
     )?;
     let rows = st.query_map(params![conv, limit], map)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// A file of a message as another message can carry it on: what the event says
+/// about it, and where this device holds it, if it does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedFile {
+    pub attachment_id: ContentHash,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// The sender's preview (JPEG bytes), empty without one.
+    pub thumb: Vec<u8>,
+    /// Where the verified file is on this device; `None` if it is not here.
+    pub local_path: Option<String>,
+}
+
+/// The files of a message, in the order it names them (for forwarding).
+pub fn carried(conn: &Connection, message: &EventId) -> Result<Vec<CarriedFile>, StoreError> {
+    let mut st = conn.prepare_cached(
+        "SELECT attachment_id, name, size, mime, width, height, thumb,
+                CASE WHEN state = 'local' THEN local_path END
+         FROM attachments WHERE message_id = ?1 ORDER BY rowid",
+    )?;
+    let rows = st.query_map(params![message], |r| {
+        Ok(CarriedFile {
+            attachment_id: r.get(0)?,
+            name: r.get(1)?,
+            size: r.get::<_, i64>(2)? as u64,
+            mime: r.get(3)?,
+            width: r.get(4)?,
+            height: r.get(5)?,
+            thumb: r.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default(),
+            local_path: r.get(7)?,
+        })
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -271,6 +312,7 @@ mod tests {
                 has_attachments: true,
                 send_state: "stored",
                 received_ms: 1,
+                forwarded_from: None,
             },
         )
         .unwrap();

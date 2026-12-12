@@ -164,6 +164,11 @@ export const api = {
     /** Open (or create) the direct conversation with an employee; resolves to its id. */
     openDm: (employeeId: string) => call<string>("conversations_open_dm", { employeeId }),
     markRead: (conversationId: string) => call<void>("conversations_mark_read", { conversationId }),
+    /** Mark as unread, or take the mark away. This computer only: nobody is told. */
+    markUnread: (conversationId: string, unread: boolean) =>
+      call<void>("conversations_mark_unread", { conversationId, unread }),
+    /** Delete the chat from this computer only. It returns when a new message arrives. */
+    delete: (conversationId: string) => call<void>("conversations_delete", { conversationId }),
     /** Mute / pin apply to this device only. */
     setMuted: (conversationId: string, muted: boolean) =>
       call<void>("conversations_set_muted", { conversationId, muted }),
@@ -245,11 +250,22 @@ export const api = {
     deletionStatus: (messageId: string) => call<T.DeletionStatus | null>("messages_deletion_status", { messageId }),
     react: (conversationId: string, messageId: string, emoji: string, remove = false) =>
       call<void>("messages_react", { conversationId, messageId, emoji, remove }),
-    /** Stars stay on this device. */
-    star: (messageId: string, starred: boolean) => call<void>("messages_star", { messageId, starred }),
-    starred: () => call<T.MessageRow[]>("messages_starred"),
+    /** A new message in each target, marked as forwarded. Files not on this computer are left out. */
+    forward: (messageId: string, targets: string[]) =>
+      call<T.ForwardOutcome>("messages_forward", { messageId, targets }),
+    /** Show the conversation as unread from this message on. This computer only. */
+    markUnread: (messageId: string) => call<void>("messages_mark_unread", { messageId }),
+    /** Minutes a message stays editable by the organization policy; 0: no limit. */
+    editWindow: () => call<number>("messages_edit_window"),
     search: (query: string, conversationId: string | null = null, limit = 50) =>
       call<T.SearchHit[]>("messages_search", { query, conversationId, limit }),
+  },
+
+  /** Saved Messages: kept on this computer, never sent to anyone. */
+  saved: {
+    list: () => call<T.SavedRow[]>("saved_list"),
+    add: (messageId: string) => call<void>("saved_add", { messageId }),
+    remove: (messageId: string) => call<void>("saved_remove", { messageId }),
   },
 
   startup: {

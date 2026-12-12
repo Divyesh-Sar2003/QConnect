@@ -203,6 +203,7 @@ pub fn apply_creation(
             has_attachments: !body.attachments.is_empty(),
             send_state: "stored",
             received_ms: now_ms,
+            forwarded_from: None,
         },
     )?;
     for a in &body.attachments {

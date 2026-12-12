@@ -5,6 +5,7 @@
 //! services: interface watcher, UDP discovery, the TLS peer manager, enrollment and
 //! policy distribution.
 
+pub mod actions;
 pub mod admin;
 pub mod api;
 pub mod app;

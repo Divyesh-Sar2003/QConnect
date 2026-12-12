@@ -144,6 +144,9 @@ pub struct ConversationRow {
     pub is_pinned: bool,
     /// The picture of a group or channel as a `data:` URL (a small JPEG), if set.
     pub avatar: Option<String>,
+    /// Marked as unread on this device ("Mark as unread"): shown as unread until it
+    /// is read again, whatever the read marker says. Never sent to anyone.
+    pub marked_unread: bool,
 }
 
 /// A stored picture as the `data:` URL the interface shows.
@@ -157,7 +160,7 @@ pub fn avatar_data_url(jpeg: &[u8]) -> String {
 
 pub fn list(conn: &Connection) -> Result<Vec<ConversationRow>, StoreError> {
     let mut st = conn.prepare(
-        "SELECT c.conversation_id, c.kind, c.title, c.last_message_ms, m.text, m.sender_employee, c.unread_count, c.is_muted, c.is_pinned, c.avatar
+        "SELECT c.conversation_id, c.kind, c.title, c.last_message_ms, m.text, m.sender_employee, c.unread_count, c.is_muted, c.is_pinned, c.avatar, c.marked_unread_from
          FROM conversations c LEFT JOIN messages m ON m.message_id = c.last_message_id
          WHERE c.is_archived = 0 ORDER BY c.is_pinned DESC, c.last_message_ms DESC NULLS LAST",
     )?;
@@ -178,6 +181,7 @@ pub fn list(conn: &Connection) -> Result<Vec<ConversationRow>, StoreError> {
                     .get::<_, Option<Vec<u8>>>(9)?
                     .filter(|b| !b.is_empty())
                     .map(|b| avatar_data_url(&b)),
+                marked_unread: r.get::<_, Option<i64>>(10)?.is_some(),
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -223,4 +227,119 @@ pub fn is_muted(conn: &Connection, conv: &ConversationId) -> Result<bool, StoreE
         .optional()?
         .unwrap_or(0)
         != 0)
+}
+
+/* --------------------------------------------------------- mark as unread */
+
+/// The Lamport value from which the conversation is marked as unread on this
+/// device; `None` when it is not marked.
+pub fn marked_unread_from(
+    conn: &Connection,
+    conv: &ConversationId,
+) -> Result<Option<u64>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT marked_unread_from FROM conversations WHERE conversation_id = ?1",
+            params![conv],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten()
+        .map(|v| v as u64))
+}
+
+/// Mark the conversation as unread from `from` on (a Lamport value), or take the
+/// mark away with `None`. Local to this device. Returns whether anything changed.
+pub fn set_marked_unread(
+    conn: &Connection,
+    conv: &ConversationId,
+    from: Option<u64>,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE conversations SET marked_unread_from = ?2 WHERE conversation_id = ?1 AND marked_unread_from IS NOT ?2",
+        params![conv, from.map(|v| v as i64)],
+    )? > 0)
+}
+
+/// Lamport value of the newest visible message somebody else wrote, if any: where a
+/// conversation marked as unread as a whole starts to count.
+pub fn last_from_others(
+    conn: &Connection,
+    conv: &ConversationId,
+    me: &str,
+) -> Result<Option<u64>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT MAX(m.lamport) FROM messages m WHERE m.conversation_id = ?1 AND m.sender_employee != ?2
+               AND m.deleted_ms IS NULL
+               AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)",
+            params![conv, me],
+            |r| r.get::<_, Option<i64>>(0),
+        )?
+        .map(|v| v as u64))
+}
+
+/* ------------------------------------------------------------ delete chat */
+
+/// Delete a chat on this device: every message it holds now is hidden here, the
+/// group's change notices up to this point with them, and the conversation leaves
+/// the list until a new message arrives. Nothing is removed from the event log and
+/// nothing is sent, so synchronization goes on as before and every other device
+/// keeps the whole conversation. Returns how many messages were hidden, or `None`
+/// if there is no such conversation.
+pub fn delete_chat(
+    conn: &Connection,
+    conv: &ConversationId,
+    now_ms: i64,
+) -> Result<Option<usize>, StoreError> {
+    if !exists(conn, conv)? {
+        return Ok(None);
+    }
+    let hidden = conn.execute(
+        "INSERT OR IGNORE INTO hidden_messages (message_id, conversation_id, hidden_ms)
+         SELECT message_id, conversation_id, ?2 FROM messages WHERE conversation_id = ?1",
+        params![conv, now_ms],
+    )?;
+    conn.execute(
+        "UPDATE conversations SET is_archived = 1, cleared_lamport = lamport, marked_unread_from = NULL, is_pinned = 0
+         WHERE conversation_id = ?1",
+        params![conv],
+    )?;
+    Ok(Some(hidden))
+}
+
+/// A deleted chat comes back into the list (a new message arrived in it, or its
+/// owner opened it again). What was hidden stays hidden. Returns whether it had
+/// been deleted.
+pub fn restore_chat(conn: &Connection, conv: &ConversationId) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE conversations SET is_archived = 0 WHERE conversation_id = ?1 AND is_archived != 0",
+        params![conv],
+    )? > 0)
+}
+
+/// Whether the chat is deleted on this device and has not come back.
+pub fn is_deleted_here(conn: &Connection, conv: &ConversationId) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT is_archived FROM conversations WHERE conversation_id = ?1",
+            params![conv],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0)
+        != 0)
+}
+
+/// Everything up to this Lamport value was removed from this device's view by
+/// "Delete chat" (0: never).
+pub fn cleared_lamport(conn: &Connection, conv: &ConversationId) -> Result<u64, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT cleared_lamport FROM conversations WHERE conversation_id = ?1",
+            params![conv],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0) as u64)
 }

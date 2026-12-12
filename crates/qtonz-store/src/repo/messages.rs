@@ -20,6 +20,8 @@ pub struct NewMessage<'a> {
     pub has_attachments: bool,
     pub send_state: &'a str,
     pub received_ms: i64,
+    /// For a forwarded message: who wrote the original (employee id, name).
+    pub forwarded_from: Option<(&'a str, &'a str)>,
 }
 
 /// Insert the message row; also makes it the conversation's last message if it sorts
@@ -27,8 +29,9 @@ pub struct NewMessage<'a> {
 pub fn insert(conn: &Connection, m: &NewMessage<'_>) -> Result<bool, StoreError> {
     let n = conn.execute(
         "INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_employee, sender_device, lamport, created_ms, text, text_original,
-                                         mentions, reply_to, has_attachments, send_state, received_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                         mentions, reply_to, has_attachments, send_state, received_ms,
+                                         forwarded_from_employee, forwarded_from_name)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             m.message_id,
             m.conversation_id,
@@ -41,7 +44,9 @@ pub fn insert(conn: &Connection, m: &NewMessage<'_>) -> Result<bool, StoreError>
             m.reply_to,
             m.has_attachments as i64,
             m.send_state,
-            m.received_ms
+            m.received_ms,
+            m.forwarded_from.map(|f| f.0),
+            m.forwarded_from.map(|f| f.1)
         ],
     )?;
     if n > 0 {
@@ -102,6 +107,8 @@ pub fn apply_edit(
         "UPDATE messages SET text = ?2, mentions = ?3, edited_lamport = ?4, edited_ms = ?5 WHERE message_id = ?1 AND deleted_ms IS NULL",
         params![id, text, mentions_json, lamport as i64, edited_ms as i64],
     )?;
+    // A saved copy reads as the message reads now.
+    super::saved::on_edited(conn, id, text)?;
     Ok(())
 }
 
@@ -120,6 +127,8 @@ pub fn apply_delete(
         "DELETE FROM message_revisions WHERE message_id = ?1",
         params![id],
     )?;
+    // And so does a copy in Saved Messages: saving does not defeat a deletion.
+    super::saved::on_deleted(conn, id)?;
     Ok(())
 }
 
@@ -240,19 +249,46 @@ pub fn read_marker(
         .unwrap_or(0) as u64)
 }
 
+/// Whether anybody else has written anything after `me`'s read marker: only then
+/// is there something to report as read.
+pub fn anything_to_read(
+    conn: &Connection,
+    conv: &ConversationId,
+    me: &str,
+) -> Result<bool, StoreError> {
+    let marker = read_marker(conn, conv, me)?;
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = ?1 AND m.sender_employee != ?2 AND m.lamport > ?3)",
+        params![conv, me, marker as i64],
+        |r| r.get(0),
+    )?)
+}
+
 /// Recompute the denormalized unread counter for `me`.
+///
+/// Unread is what other people wrote after this employee's read marker. A
+/// conversation marked as unread on this device ("Mark as unread") counts from the
+/// marked message instead, and never shows as read while the mark stands: a mark on
+/// a message with nothing of other people's after it counts as one.
 pub fn recompute_unread(
     conn: &Connection,
     conv: &ConversationId,
     me: &str,
 ) -> Result<u32, StoreError> {
-    let marker = read_marker(conn, conv, me)?;
-    let n: i64 = conn.query_row(
+    let mut marker = read_marker(conn, conv, me)?;
+    let marked = super::conversations::marked_unread_from(conn, conv)?;
+    if let Some(from) = marked {
+        marker = marker.min(from.saturating_sub(1));
+    }
+    let mut n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM messages m WHERE m.conversation_id = ?1 AND m.deleted_ms IS NULL AND m.sender_employee != ?2 AND m.lamport > ?3
            AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)",
         params![conv, me, marker as i64],
         |r| r.get(0),
     )?;
+    if marked.is_some() && n == 0 {
+        n = 1;
+    }
     conn.execute(
         "UPDATE conversations SET unread_count = ?2 WHERE conversation_id = ?1",
         params![conv, n],
@@ -313,7 +349,8 @@ pub struct MessageRow {
     pub edited_ms: Option<u64>,
     #[ts(type = "number | null")]
     pub deleted_ms: Option<u64>,
-    pub is_starred: bool,
+    /// In this employee's Saved Messages on this device.
+    pub is_saved: bool,
     /// stored | pending | delivered_some | delivered_all
     pub send_state: String,
     pub delivered_devices: u32,
@@ -331,6 +368,10 @@ pub struct MessageRow {
     /// every other message, including one somebody else deleted.
     pub deletion_targets: u32,
     pub deletion_confirmed: u32,
+    /// For a forwarded message: who wrote the original, and their name as the
+    /// forwarding device knew it. Both None for a message that is not a forward.
+    pub forwarded_from_employee: Option<String>,
+    pub forwarded_from_name: Option<String>,
 }
 
 /// One attachment row's local state: (file, message, state, path, sniffed type, verified).
@@ -453,13 +494,15 @@ pub fn read_by_all_others(
 }
 
 const ROW_COLUMNS: &str = "m.message_id, m.conversation_id, m.sender_employee, m.sender_device, m.lamport, m.created_ms, m.text, m.reply_to,
-        m.edited_ms, m.deleted_ms, m.is_starred, m.send_state,
+        m.edited_ms, m.deleted_ms,
+        EXISTS (SELECT 1 FROM saved_messages s WHERE s.message_id = m.message_id), m.send_state,
         (SELECT COUNT(*) FROM message_receipts r WHERE r.message_id = m.message_id),
         (SELECT p.sender_employee FROM messages p WHERE p.message_id = m.reply_to),
         (SELECT p.text FROM messages p WHERE p.message_id = m.reply_to),
         m.mentions,
         (SELECT COUNT(*) FROM deletion_targets t JOIN message_deletions d ON d.event_id = t.event_id WHERE d.message_id = m.message_id),
-        (SELECT COUNT(*) FROM deletion_targets t JOIN message_deletions d ON d.event_id = t.event_id WHERE d.message_id = m.message_id AND t.confirmed_ms IS NOT NULL)";
+        (SELECT COUNT(*) FROM deletion_targets t JOIN message_deletions d ON d.event_id = t.event_id WHERE d.message_id = m.message_id AND t.confirmed_ms IS NOT NULL),
+        m.forwarded_from_employee, m.forwarded_from_name";
 
 fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
@@ -473,7 +516,7 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         reply_to: r.get(7)?,
         edited_ms: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
         deleted_ms: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
-        is_starred: r.get::<_, i64>(10)? != 0,
+        is_saved: r.get::<_, i64>(10)? != 0,
         send_state: r.get(11)?,
         delivered_devices: r.get::<_, i64>(12)? as u32,
         reactions: vec![],
@@ -486,6 +529,8 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         attachments: vec![],
         deletion_targets: r.get::<_, i64>(16)? as u32,
         deletion_confirmed: r.get::<_, i64>(17)? as u32,
+        forwarded_from_employee: r.get(18)?,
+        forwarded_from_name: r.get(19)?,
     })
 }
 
@@ -546,30 +591,6 @@ pub fn get(conn: &Connection, id: &EventId) -> Result<Option<MessageRow>, StoreE
         }
         None => Ok(None),
     }
-}
-
-/// Star or unstar a message on this device only (never synchronized).
-pub fn set_starred(conn: &Connection, id: &EventId, starred: bool) -> Result<bool, StoreError> {
-    Ok(conn.execute(
-        "UPDATE messages SET is_starred = ?2 WHERE message_id = ?1 AND deleted_ms IS NULL",
-        params![id, starred as i64],
-    )? > 0)
-}
-
-/// Starred messages across all conversations, newest first.
-pub fn starred(conn: &Connection, limit: u32) -> Result<Vec<MessageRow>, StoreError> {
-    let sql = format!(
-        "SELECT {ROW_COLUMNS} FROM messages m
-         WHERE m.is_starred = 1 AND m.deleted_ms IS NULL
-           AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)
-         ORDER BY m.created_ms DESC LIMIT ?1"
-    );
-    let mut st = conn.prepare_cached(&sql)?;
-    let mut rows: Vec<MessageRow> = st
-        .query_map(params![limit], map_row)?
-        .collect::<Result<_, _>>()?;
-    load_reactions(conn, &mut rows)?;
-    Ok(rows)
 }
 
 /// Highest read marker among the other members: everything up to this Lamport value
@@ -647,7 +668,7 @@ pub fn search(
     type Extra = (String, String, Option<String>);
     let pairs: Vec<(MessageRow, Extra)> = st
         .query_map(params![q, conv, limit], |r| {
-            Ok((map_row(r)?, (r.get(18)?, r.get(19)?, r.get(20)?)))
+            Ok((map_row(r)?, (r.get(20)?, r.get(21)?, r.get(22)?)))
         })?
         .collect::<Result<_, _>>()?;
     let (mut rows, extras): (Vec<MessageRow>, Vec<Extra>) = pairs.into_iter().unzip();
@@ -701,6 +722,7 @@ mod phase7_tests {
                     has_attachments: false,
                     send_state: "stored",
                     received_ms: 1,
+                    forwarded_from: None,
                 },
             )
             .unwrap();
@@ -739,13 +761,15 @@ mod phase7_tests {
             );
             assert_eq!(rows[0].reply_sender, None);
 
-            // Stars are local and skip deleted messages.
-            assert!(set_starred(c, &ids[0], true)?);
-            assert!(!set_starred(c, &ids[2], true)?);
-            assert_eq!(starred(c, 10)?.len(), 1);
-            assert!(get(c, &ids[0])?.unwrap().is_starred);
-            set_starred(c, &ids[0], false)?;
-            assert!(starred(c, 10)?.is_empty());
+            // Saved messages are local and skip deleted messages.
+            use crate::repo::saved;
+            assert!(saved::save(c, &ids[0], Some("A"), 50)?);
+            assert!(!saved::save(c, &ids[2], Some("A"), 50)?);
+            assert_eq!(saved::list(c, 10)?.len(), 1);
+            assert!(get(c, &ids[0])?.unwrap().is_saved);
+            assert!(saved::remove(c, &ids[0])?);
+            assert!(saved::list(c, 10)?.is_empty());
+            assert!(!get(c, &ids[0])?.unwrap().is_saved);
 
             // Read state of the other side.
             assert_eq!(read_by_others(c, &conv, "A")?, 0);

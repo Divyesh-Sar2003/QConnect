@@ -13,8 +13,8 @@ use crate::error::SyncError;
 use crate::group::{self, PermissionHistory, ROLE_ADMIN};
 use qtonz_proto::cbor;
 use qtonz_proto::events::{
-    AttachmentMeta, Event, EventKind, MessageCreated, MessageDeleted, MessageEdited, Reaction,
-    ReadMarker,
+    AttachmentMeta, Event, EventKind, ForwardedFrom, MessageCreated, MessageDeleted, MessageEdited,
+    Reaction, ReadMarker, MAX_FORWARDED_NAME_CHARS,
 };
 use qtonz_proto::ConversationId;
 use qtonz_store::repo::{
@@ -181,6 +181,11 @@ pub fn apply_pending(
     // those find their notification already there. A reaction given and taken back
     // within what was applied just now leaves nothing to tell.
     stats.new_notifications = notifications::settle_since(conn, notifications_mark)?;
+    // A chat deleted on this device comes back when something new is said in it,
+    // showing only what is new: the earlier messages stay hidden here.
+    if stats.new_messages > 0 {
+        conversations::restore_chat(conn, conv)?;
+    }
     if stats.applied > 0 || stats.rebuilt {
         messages::refresh_last_message(conn, conv)?;
         if let Some(me) = me {
@@ -208,6 +213,16 @@ pub(crate) fn attachments_ok(list: &[AttachmentMeta]) -> bool {
                 // A preview is a JPEG or nothing: it is shown without a download.
                 && (a.thumb.is_empty() || a.thumb.starts_with(&[0xFF, 0xD8, 0xFF]))
         })
+}
+
+/// What a forward may say about the author of the original: an employee id and a
+/// name of reasonable length. It is shown as soon as the message arrives.
+pub(crate) fn forwarded_ok(f: &ForwardedFrom) -> bool {
+    let id = f.employee_id.as_str();
+    !id.trim().is_empty()
+        && id.chars().count() <= 64
+        && f.display_name.chars().count() <= MAX_FORWARDED_NAME_CHARS
+        && !f.display_name.chars().any(char::is_control)
 }
 
 fn mentions_json(mentions: &[qtonz_proto::EmployeeId]) -> String {
@@ -273,6 +288,15 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
             if !attachments_ok(&body.attachments) {
                 return Ok(Step::Rejected("invalid attachment"));
             }
+            if !body.forwarded_from.as_ref().is_none_or(forwarded_ok) {
+                return Ok(Step::Rejected("invalid forward origin"));
+            }
+            let origin = body.forwarded_from.as_ref().map(|f| {
+                (
+                    f.employee_id.as_str().to_string(),
+                    f.display_name.trim().to_string(),
+                )
+            });
             messages::insert(
                 conn,
                 &messages::NewMessage {
@@ -288,6 +312,7 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
                     has_attachments: !body.attachments.is_empty(),
                     send_state: "stored",
                     received_ms: now_ms,
+                    forwarded_from: origin.as_ref().map(|(e, n)| (e.as_str(), n.as_str())),
                 },
             )?;
             for a in &body.attachments {

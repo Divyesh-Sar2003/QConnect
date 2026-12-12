@@ -119,7 +119,26 @@ pub struct MessageCreated {
     pub reply_to: Option<EventId>,
     #[serde(default)]
     pub attachments: Vec<AttachmentMeta>,
+    /// Set on a forwarded message: who wrote the original. Absent on every other
+    /// message, and in events written before forwarding existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_from: Option<ForwardedFrom>,
 }
+
+/// The author of the message a forward was made from. A forward of a forward keeps
+/// the first author. This is what the forwarding device says: the original message
+/// is not part of the event, so nobody else can check it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardedFrom {
+    pub employee_id: EmployeeId,
+    /// Their name as the forwarding device knew it, for a reader whose directory
+    /// does not list them.
+    #[serde(default)]
+    pub display_name: String,
+}
+
+/// Longest name a forward may carry for the original author (characters).
+pub const MAX_FORWARDED_NAME_CHARS: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageEdited {

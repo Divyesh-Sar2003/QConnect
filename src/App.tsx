@@ -43,7 +43,7 @@ export default function App() {
   return (
     <>
       {ready ? <MainApp /> : <StartupScreen onReady={() => setReady(true)} />}
-      {/* The only right-click menu of the application, on every screen. */}
+      {/* The right-click menu of the application, on every screen (a message has its own). */}
       <AppContextMenu ready={ready} />
     </>
   );

@@ -1,9 +1,9 @@
 use crate::state::CoreState;
 use qtonz_core::api::messaging::{
     AttachmentRow, BackupInfo, BroadcastStatus, BroadcastView, ConversationView,
-    CreateChannelRequest, CreateGroupRequest, DeletionStatus, GroupInfo, GroupNotice,
-    GroupPermissionsView, MessageRow, NotificationView, OwnPresence, SearchHit,
-    SendBroadcastRequest, SyncStatus, TransferView,
+    CreateChannelRequest, CreateGroupRequest, DeletionStatus, ForwardOutcome, GroupInfo,
+    GroupNotice, GroupPermissionsView, MessageRow, NotificationView, OwnPresence, SavedRow,
+    SearchHit, SendBroadcastRequest, SyncStatus, TransferView,
 };
 use tauri::State;
 
@@ -305,23 +305,76 @@ pub async fn groups_notices(
     state.0.group_notices(&conversation_id).await.map_err(err)
 }
 
-/// Star a message on this device only.
+/* ------------------------------------------- message and chat actions (H4) */
+
+/// Forward a message into the given conversations. Resolves to where it went,
+/// where it was refused and which files were left out.
 #[tauri::command]
-pub async fn messages_star(
+pub async fn messages_forward(
     state: State<'_, CoreState>,
     message_id: String,
-    starred: bool,
-) -> Result<(), String> {
+    targets: Vec<String>,
+) -> Result<ForwardOutcome, String> {
     state
         .0
-        .star_message(&message_id, starred)
+        .forward_message(&message_id, &targets)
         .await
         .map_err(err)
 }
 
+/// Show the conversation as unread from this message on (this device only).
 #[tauri::command]
-pub async fn messages_starred(state: State<'_, CoreState>) -> Result<Vec<MessageRow>, String> {
-    Ok(state.0.starred_messages().await)
+pub async fn messages_mark_unread(
+    state: State<'_, CoreState>,
+    message_id: String,
+) -> Result<(), String> {
+    state.0.mark_message_unread(&message_id).await.map_err(err)
+}
+
+/// Mark a whole conversation as unread, or take the mark away (this device only).
+#[tauri::command]
+pub async fn conversations_mark_unread(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    unread: bool,
+) -> Result<(), String> {
+    state
+        .0
+        .mark_conversation_unread(&conversation_id, unread)
+        .await
+        .map_err(err)
+}
+
+/// Delete a chat from this computer only; everybody else keeps it.
+#[tauri::command]
+pub async fn conversations_delete(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+) -> Result<(), String> {
+    state.0.delete_chat(&conversation_id).await.map_err(err)
+}
+
+/// Put a message into Saved Messages (this device only).
+#[tauri::command]
+pub async fn saved_add(state: State<'_, CoreState>, message_id: String) -> Result<(), String> {
+    state.0.save_message(&message_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn saved_remove(state: State<'_, CoreState>, message_id: String) -> Result<(), String> {
+    state.0.unsave_message(&message_id).await.map_err(err)
+}
+
+/// Saved Messages, the most recently saved first.
+#[tauri::command]
+pub async fn saved_list(state: State<'_, CoreState>) -> Result<Vec<SavedRow>, String> {
+    Ok(state.0.saved_messages().await)
+}
+
+/// Minutes a message stays editable by the organization policy; 0: no limit.
+#[tauri::command]
+pub async fn messages_edit_window(state: State<'_, CoreState>) -> Result<u32, String> {
+    Ok(state.0.message_edit_window_min().await)
 }
 
 #[tauri::command]

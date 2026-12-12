@@ -3,6 +3,7 @@ import { clsx } from "clsx";
 import {
   AtSign,
   Bell,
+  Bookmark,
   UserCheck,
   Inbox,
   Megaphone,
@@ -10,7 +11,6 @@ import {
   Monitor,
   Settings2,
   ShieldCheck,
-  Star,
   UserRound,
   Users,
 } from "lucide-react";
@@ -25,7 +25,7 @@ import { APP_TITLE, IS_ADMIN_APP } from "../../lib/flavor";
 const items: { to: string; label: string; icon: LucideIcon; end?: boolean }[] = [
   { to: "/messages/all", label: "All Messages", icon: Inbox },
   { to: "/messages/unread", label: "Unread", icon: AtSign },
-  { to: "/messages/starred", label: "Starred", icon: Star },
+  { to: "/messages/saved", label: "Saved Messages", icon: Bookmark },
   { to: "/messages/dm", label: "Direct Messages", icon: MessageSquare },
   { to: "/messages/groups", label: "Groups", icon: Users },
   { to: "/broadcasts", label: "Broadcast", icon: Megaphone },

@@ -848,6 +848,10 @@ export interface ConversationView {
   read_by_others: number;
   /** False for a group you left or were removed from: readable, but nothing can be sent. */
   i_am_member: boolean;
+  /** Marked as unread on this computer; ends when the conversation is read again. */
+  marked_unread: boolean;
+  /** You may write here now: a member, and not in a group where only administrators post. */
+  can_post: boolean;
 }
 
 /* ---- Phase 8: groups ---- */
@@ -945,7 +949,8 @@ export interface MessageRow {
   reply_to: string | null;
   edited_ms: number | null;
   deleted_ms: number | null;
-  is_starred: boolean;
+  /** In Saved Messages on this computer. */
+  is_saved: boolean;
   send_state: SendState;
   delivered_devices: number;
   reactions: ReactionRow[];
@@ -962,6 +967,54 @@ export interface MessageRow {
   deletion_confirmed: number;
   /** Files sent with the message (empty once it is deleted). */
   attachments: AttachmentRow[];
+  /**
+   * For a forwarded message: who wrote the original, and their name as the
+   * forwarding computer knew it. Both `null` for a message that is not a forward.
+   */
+  forwarded_from_employee: string | null;
+  forwarded_from_name: string | null;
+}
+
+/* ---- Round H, stage 4: forwarding, Saved Messages ---- */
+
+/** What became of a forward. */
+export interface ForwardOutcome {
+  sent: { conversation_id: string; message_id: string }[];
+  failed: { conversation_id: string; reason: string }[];
+  /** Files left out because they are not on this computer. */
+  skipped_files: string[];
+}
+
+/** A file of a saved message. */
+export interface SavedAttachment {
+  /** SHA-256 of the file, hex. */
+  attachment_id: string;
+  name: string;
+  size: number;
+  mime: string;
+  /** The file is on this computer now and can be opened from here. */
+  available: boolean;
+}
+
+/** One entry of Saved Messages: a snapshot kept on this computer. */
+export interface SavedRow {
+  message_id: string;
+  conversation_id: string;
+  /** What the conversation was called when the message was saved. */
+  conversation_title: string;
+  conversation_kind: string;
+  sender_employee: string;
+  /** The sender's name when the message was saved (empty if it was not known). */
+  sender_name: string;
+  /** `null` once the message was deleted for everyone. */
+  text: string | null;
+  created_ms: number;
+  saved_ms: number;
+  /** The original was deleted for everyone after it was saved. */
+  deleted: boolean;
+  attachments: SavedAttachment[];
+  /** The message can still be shown in its conversation on this computer. */
+  can_open: boolean;
 }
 
 /* ---- Phase 10: organization policy, key import ---- */

@@ -1,6 +1,6 @@
 import { clsx } from "clsx";
 import { memo, useState } from "react";
-import { Check, CheckCheck, Clock, CornerUpLeft, Pencil, SmilePlus, Star, Trash2 } from "lucide-react";
+import { Bookmark, Check, CheckCheck, Clock, CornerUpLeft, Forward, MoreHorizontal, Pencil, SmilePlus, Trash2 } from "lucide-react";
 import { formatTime } from "../../lib/format";
 import type { MessageRow } from "../../lib/types";
 import { EmojiPicker, QUICK_REACTIONS } from "./EmojiPicker";
@@ -18,7 +18,13 @@ export interface BubbleActions {
   onHistory: (m: MessageRow) => void;
   onDelete: (m: MessageRow) => void;
   onReact: (m: MessageRow, emoji: string, remove: boolean) => void;
-  onStar: (m: MessageRow) => void;
+  /** Put the message into Saved Messages, or take it out. */
+  onSave: (m: MessageRow) => void;
+  /**
+   * Open the menu of the message at a place in the window. `selection` is the text
+   * selected inside this message at that moment, if any.
+   */
+  onMenu: (m: MessageRow, at: { x: number; y: number }, selection: string | null) => void;
   onJump: (messageId: string) => void;
 }
 
@@ -59,6 +65,14 @@ function Receipt({ m, readByOthers }: { m: MessageRow; readByOthers: number }) {
   }
 }
 
+/** The text selected inside `el` right now; `null` when the selection is elsewhere or empty. */
+function selectionInside(el: Element | null): string | null {
+  const sel = window.getSelection();
+  if (!el || !sel || sel.isCollapsed || !sel.anchorNode || !sel.focusNode) return null;
+  if (!el.contains(sel.anchorNode) || !el.contains(sel.focusNode)) return null;
+  return sel.toString();
+}
+
 function groupReactions(m: MessageRow): { emoji: string; who: string[] }[] {
   const out: { emoji: string; who: string[] }[] = [];
   for (const r of m.reactions) {
@@ -82,7 +96,10 @@ export const MessageBubble = memo(function MessageBubble({
   canModerate = false,
   realNameOf,
   editing = false,
+  forwarded,
 }: {
+  /** For a forwarded message: the line above it ("Forwarded from …"). */
+  forwarded?: string;
   /** This message is being edited in place (module F4). */
   editing?: boolean;
   /** Directory name of an employee (never "You"): how mentions are written. */
@@ -111,7 +128,23 @@ export const MessageBubble = memo(function MessageBubble({
       data-mid={m.message_id}
       className={clsx("group flex px-5", mine ? "justify-end" : "justify-start", compact ? "mt-0.5" : "mt-3")}
     >
-      <div className={clsx("relative max-w-[72%] min-w-0 flex flex-col", mine ? "items-end" : "items-start")}>
+      <div
+        className={clsx("relative max-w-[72%] min-w-0 flex flex-col", mine ? "items-end" : "items-start")}
+        // The message's own menu, in place of the application's Back / Refresh. Not
+        // while it is being edited: the text box there keeps the ordinary one.
+        onContextMenu={(e) => {
+          if (editing) return;
+          e.preventDefault();
+          e.stopPropagation();
+          // Opened from the keyboard there is no pointer position.
+          const r = e.currentTarget.getBoundingClientRect();
+          const at =
+            e.clientX === 0 && e.clientY === 0
+              ? { x: r.left + Math.min(r.width / 2, 24), y: r.top + Math.min(r.height, 24) }
+              : { x: e.clientX, y: e.clientY };
+          actions.onMenu(m, at, selectionInside(e.currentTarget));
+        }}
+      >
         {senderName && <span className="ml-3 mb-0.5 text-[11.5px] font-medium text-muted">{senderName}</span>}
         {/* Hover actions */}
         {!deleted && !editing && (
@@ -153,8 +186,11 @@ export const MessageBubble = memo(function MessageBubble({
             <IconButton title="Reply" onClick={() => actions.onReply(m)}>
               <CornerUpLeft size={15} />
             </IconButton>
-            <IconButton title={m.is_starred ? "Remove star" : "Star (only on this device)"} onClick={() => actions.onStar(m)}>
-              <Star size={15} className={m.is_starred ? "fill-warning text-warning" : undefined} />
+            <IconButton
+              title={m.is_saved ? "Remove from Saved Messages" : "Move to Saved Messages (only on this computer)"}
+              onClick={() => actions.onSave(m)}
+            >
+              <Bookmark size={15} className={m.is_saved ? "fill-warning text-warning" : undefined} />
             </IconButton>
             {mine && (
               <IconButton title={m.text ? "Edit" : "Edit (this message has no text)"} onClick={() => m.text && actions.onEdit(m)}>
@@ -172,6 +208,19 @@ export const MessageBubble = memo(function MessageBubble({
               onClick={() => actions.onDelete(m)}
             >
               <Trash2 size={14} className="text-danger" />
+            </IconButton>
+            <IconButton
+              title="More: forward, mark as unread, copy…"
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                actions.onMenu(
+                  m,
+                  { x: r.left, y: r.bottom + 4 },
+                  selectionInside(document.querySelector(`[data-mid="${m.message_id}"]`)),
+                );
+              }}
+            >
+              <MoreHorizontal size={15} />
             </IconButton>
             {picker && (
               <div className={clsx("absolute z-20", pickerUp ? "bottom-9" : "top-9", mine ? "right-0" : "left-0")}>
@@ -199,6 +248,18 @@ export const MessageBubble = memo(function MessageBubble({
             deleted && "opacity-70",
           )}
         >
+          {forwarded && !deleted && (
+            <span
+              data-testid="forwarded-mark"
+              className={clsx(
+                "flex items-center gap-1 mb-1 text-[11.5px] font-medium italic select-none",
+                mine ? "text-white/80" : "text-muted",
+              )}
+            >
+              <Forward size={12} />
+              {forwarded}
+            </span>
+          )}
           {m.reply_to && !deleted && (
             <button
               type="button"
@@ -243,7 +304,11 @@ export const MessageBubble = memo(function MessageBubble({
               mine ? "text-white/75" : "text-faint",
             )}
           >
-            {m.is_starred && <Star size={10} className="fill-current" />}
+            {m.is_saved && !deleted && (
+              <span title="In Saved Messages">
+                <Bookmark size={10} className="fill-current" />
+              </span>
+            )}
             {m.edited_ms != null && !deleted && (
               <button
                 type="button"
@@ -320,7 +385,15 @@ function TextWithMentions({ text, names, mine }: { text: string; names: string[]
   return <>{out}</>;
 }
 
-function IconButton({ title, onClick, children }: { title: string; onClick: () => void; children: React.ReactNode }) {
+function IconButton({
+  title,
+  onClick,
+  children,
+}: {
+  title: string;
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  children: React.ReactNode;
+}) {
   return (
     <button
       type="button"

@@ -1,16 +1,16 @@
 //! Phase 7: what a conversation screen needs beyond the event log — local flags
-//! (star, mute, pin), search, typing indicators, presence and notification content.
+//! (mute, pin), search, typing indicators, presence and notification content.
 //!
 //! Typing and presence travel as `EPHEMERAL` frames: never stored, never
 //! acknowledged, never queued. A device that is offline simply does not see them.
 
-use crate::api::messaging::{MessageRow, NotificationContent, OwnPresence, SearchHit};
+use crate::api::messaging::{NotificationContent, OwnPresence, SearchHit};
 use crate::app::AppCore;
 use crate::bus::CoreEvent;
 use anyhow::anyhow;
 use qtonz_proto::ephemeral::Ephemeral;
 use qtonz_proto::hello::Presence;
-use qtonz_proto::{ConversationId, DeviceId, EventId, Frame, FrameType};
+use qtonz_proto::{ConversationId, DeviceId, Frame, FrameType};
 use qtonz_store::repo::{conversations, directory, messages, settings};
 use tracing::debug;
 
@@ -53,32 +53,6 @@ pub fn presence_from_name(s: &str) -> Option<Presence> {
 
 impl AppCore {
     /* ------------------------------------------------------- local flags */
-
-    pub async fn star_message(&self, message_id: &str, starred: bool) -> anyhow::Result<()> {
-        let id = EventId::parse(message_id).map_err(|_| anyhow!("invalid message id"))?;
-        let conv = self
-            .store
-            .run(move |c| {
-                if !messages::set_starred(c, &id, starred)? {
-                    return Ok(None);
-                }
-                Ok(messages::get(c, &id)?.map(|m| m.conversation_id))
-            })
-            .await?
-            .ok_or_else(|| anyhow!("message not found"))?;
-        self.bus.emit(CoreEvent::MessagesChanged {
-            conversation_id: conv.to_string(),
-            new_messages: 0,
-        });
-        Ok(())
-    }
-
-    pub async fn starred_messages(&self) -> Vec<MessageRow> {
-        self.store
-            .run(|c| messages::starred(c, 500))
-            .await
-            .unwrap_or_default()
-    }
 
     pub async fn set_conversation_muted(
         &self,

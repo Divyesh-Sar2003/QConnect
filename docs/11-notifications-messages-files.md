@@ -190,6 +190,150 @@ Renaming, a new picture and membership changes never touch the conversation id
 | Command | `groups_set_picture` (common list); `groups_info` and `groups_update` now also serve channels |
 | Panel, avatars | `src/components/chat/GroupPanel.tsx`, `Avatar.tsx`, `ChatPane.tsx`, `ConversationList.tsx` |
 
+## 4. Message actions, forwarding, Saved Messages, deleting a chat (stage 4)
+
+### What the reader sees
+
+- **A menu on every message.** A right click on a message, or the "More" button in
+  the row of buttons that appears over it, opens: Reply, Forward, Edit Message, Mark
+  as Unread, Move to Saved Messages (Remove from Saved Messages on one that is
+  saved), Copy Message, Copy Text, Delete Message — always these eight, in this
+  order. One that cannot be used is grey and says why when the pointer rests on it.
+  Escape closes it, the arrow keys, Home and End move, Enter activates. Everywhere
+  else the right click still opens Back / Refresh; the two are never open together.
+- **Forward.** A dialog lists the direct conversations, groups and channels one may
+  write in (never a broadcast), with a search by name; one or several are ticked.
+  Each receives a new message with the same text and files, with "Forwarded from
+  <name>" above it.
+- **Mark as unread.** The conversation is closed and shows as unread from that
+  message on: badge, the Unread filter and the count on the rail. Also in the new
+  "More" menu of the chat header, for the whole conversation.
+- **Saved Messages** has taken the place of Starred, in the rail and as a screen.
+  Every entry says which conversation it came from, who wrote it and when, with
+  "Go to message" and "Remove". The bookmark button over a message saves it too.
+- **Copy Message** puts `Sender name, date time: text` on the clipboard, with a
+  `[File: name]` line per file. **Copy Text** copies what is selected inside that
+  message, or the whole text when nothing is.
+- **Delete Message** opens the dialog that existed (for me / for everyone); its
+  wording is unchanged. On a message already deleted for everyone only "Delete for
+  me" is offered.
+- **Delete chat**, in the "More" menu of the chat header, asks first and says
+  plainly: it only removes the chat from this computer, the others keep their copy,
+  nothing is sent, in a group or channel one stays a member, and the chat returns
+  with only the new messages when one arrives.
+
+### Rules
+
+| Action | Rule | Enforced in |
+|---|---|---|
+| Reply | not on a deleted message; only where one may write | `src/lib/messageMenu.ts`; the message itself by `qtonz-sync` as before |
+| Edit Message | one's own message, with text, not deleted, while a member, inside the organization's edit window (`message_edit_window_min`, 0 = no limit) | offered by `messageMenu.ts`; decided by `edit_message` (window) and `qtonz-sync` (author), as before |
+| On a deleted message | nothing but Delete Message, and there only "for me" | `messageMenu.ts`, `ChatPane.tsx` |
+| Forward | the message is on this device, not hidden, not deleted; at most 30 targets; each target decides by its own rules whether this employee may post (member; in a group where only administrators post, an administrator); a broadcast is never a target; a target that refuses is reported and the others still receive it | `actions.rs` (`forward_message`), `qtonz-sync::apply` |
+| Forwarded origin | names the first author: a forward of a forward keeps it; employee id of at most 64 characters, name of at most 128 without control characters, otherwise the whole event is rejected | `apply.rs` (`forwarded_ok`) |
+| Forwarded files | only a file this device holds (`local`, still on disk, right size); the others are left out and named to the user; a message that is only such a file is not forwarded at all | `actions.rs` |
+| Mark as unread | this device only; no event; ends when the conversation is read | `repo/conversations.rs`, `repo/messages.rs` (`recompute_unread`), `mark_read` |
+| Saved Messages | this device only; a deleted message cannot be saved; an edit of the original changes the copy; a deletion for everyone removes the copy's text and file names and leaves the entry saying "This message was deleted" | `repo/saved.rs`, called from `messages::apply_edit` / `apply_delete` |
+| Delete chat | this device only; no event is written or removed; not for a broadcast | `repo/conversations.rs` (`delete_chat`), `actions.rs` |
+
+### Forwarding
+
+`MessageCreated` has a new optional field, `forwarded_from { employee_id,
+display_name }`. It is left out of every message that is not a forward, so such a
+message is encoded exactly as before, and an event written before the field existed
+decodes with it absent (both tested). An older build ignores the field: it shows a
+forward as an ordinary message of the forwarder. No new event kind; the protocol
+version stays 4.
+
+The name travels with the id because the reader's directory may not list the
+original author; where it does, the directory's name is shown instead. An employee
+id is never shown.
+
+**The origin is what the forwarder's device says.** The original message is not
+part of the event and nobody else can check it. The forward is signed by the
+forwarder and shown as sent by them.
+
+**A forward is a new message of the forwarder.** Deleting the original for everyone
+does not remove forwards of it, and their files stay with them.
+
+**Who may fetch a forwarded file.** The file server gives a file to a trusted device
+whose employee is a current member of the conversation named in the request, if a
+live message of that conversation names the file and this device holds it
+(`CoreAuthority::locate`, `attachments::servable`). The forward is such a message in
+the target conversation, and the forwarder's device marks it as held at once because
+it already has the bytes under the same hash. So a member of the target conversation
+who was never in the original one downloads the file from the forwarder (tested with
+three devices).
+
+### Mark as unread
+
+One nullable column, `conversations.marked_unread_from`: the Lamport value the
+conversation is unread from. `recompute_unread` counts other people's visible
+messages after `min(read marker, mark − 1)`, and never returns 0 while the mark
+stands. No `ReadMarker` is written, so the other members' "read" ticks do not move.
+`mark_read` clears the mark first; if nothing new arrived since the last real read,
+it writes no event either. `ConversationRow.marked_unread` tells the interface.
+
+Commands for the list of stage 7: `conversations_mark_unread(conversation_id,
+unread)` — true marks from the newest message somebody else wrote, false takes the
+mark away without telling anyone that it was read.
+
+### Saved Messages
+
+Table `saved_messages`: message id, conversation id, title and kind at the time,
+sender id and name at the time, text, sending time, saving time, a JSON list of the
+files (hash, name, size, type), and `deleted`. The migration copies every starred
+message that still has its text into it. `messages.is_starred` stays in the table
+and is no longer read; `MessageRow.is_starred` became `is_saved`.
+
+A file of a saved message is opened through the original message's attachment row,
+so it opens while the file is still on this device and says "not on this computer"
+otherwise. "Go to message" is offered while the chat is in the list and the message
+is not hidden.
+
+### Delete chat
+
+`conversations::delete_chat` puts every message the conversation holds into
+`hidden_messages` (the "delete for me" table), sets `is_archived` — the column
+that existed unused; the list already left such rows out — and remembers the
+Lamport value in `cleared_lamport`, up to which the group's change notices are left
+out too. It also takes the pin and an unread mark away. The event log, the sync
+frontiers and the membership are untouched.
+
+`apply_pending` clears `is_archived` when it has applied a new message; nothing
+else brings a chat back (a read marker, a reaction, an edit or a deletion of a
+hidden message does not). Opening a direct conversation again from the directory
+brings it back empty.
+
+### Stated, not hidden
+
+- A deleted group or channel chat with no new message cannot be opened from
+  anywhere in the interface until somebody writes in it. The dialog says that it
+  returns with a new message.
+- A message that arrives late but was written before the chat was deleted (its
+  author was offline) is new to this device and is shown.
+- The files of a deleted chat stay on disk: other members may still fetch them from
+  this device, and Saved Messages may still open them.
+- Saved entries show the names as they were when the message was saved.
+- "Edit Message" is offered by the edit window read when the list was loaded and
+  again each time the menu opens; the core decides when the edit is made.
+- On macOS a right click selects the word under the pointer before the menu opens,
+  so "Copy Text" would copy that word there. Not tried.
+
+### Where it is
+
+| Part | File |
+|---|---|
+| The field, the name limit | `crates/qtonz-proto/src/events.rs` (`ForwardedFrom`) |
+| Columns, table, stars to saved | `migrations/0013_message_actions.sql` |
+| Saved Messages | `crates/qtonz-store/src/repo/saved.rs` |
+| Unread mark, delete chat | `repo/conversations.rs`; unread count, forwarded columns in `repo/messages.rs`; `repo/attachments.rs` (`carried`) |
+| Origin check, a chat coming back | `crates/qtonz-sync/src/apply.rs` |
+| Operations | `crates/qtonz-core/src/actions.rs`; `messaging.rs` (`mark_read`, `open_dm`, `can_post`); `groups.rs` (notices) |
+| Commands (common list) | `messages_forward`, `messages_mark_unread`, `messages_edit_window`, `conversations_mark_unread`, `conversations_delete`, `saved_add`, `saved_remove`, `saved_list`; `messages_star` and `messages_starred` are gone |
+| Menu rules, copy formats | `src/lib/messageMenu.ts` (+ test) |
+| Menu, dialogs, screen | `src/components/chat/MessageMenu.tsx`, `ForwardDialog.tsx`, `SavedList.tsx`, `ChatPane.tsx`, `MessageBubble.tsx`; `AppContextMenu.tsx` stands back for a message |
+
 ## Progress
 
 ### Stage 2 — 12 December 2026
@@ -244,3 +388,31 @@ only. A picture set by an administrator of the organization from outside the
 department is covered at the rule (the sync test uses one inside the department);
 the interface has no way to do it, as §3 says. A photograph with a rotation tag
 was not tried. A computer on an older build beside an updated one was not tried.
+
+### Stage 4 — 12 December 2026
+
+**Automated.** `cargo fmt`, `cargo clippy -D warnings` (workspace, and the shell
+with `--features admin`) clean; 328 Rust tests pass, 1 ignored; 28 frontend tests
+pass; `tsc` clean; both frontends build. New tests:
+
+| Test | What it proves |
+|---|---|
+| `a_forward_names_the_first_author_and_carries_the_file` (core, three devices) | a forward reaches the target as a message of the forwarder naming the original author by id and name; a file the forwarder has not downloaded is left out and named, the text still goes; once downloaded it travels, and a device that was never in the original conversation downloads it from the forwarder and gets the same bytes; a forward of the forward still names the first author; a group where only administrators post refuses a member's forward, writes no event, and the other target named with it still receives it once; an administrator can forward into that group; `can_post` says the same in the list; no target, an unknown message and a message deleted for everyone are refused |
+| `unread_marks_saved_messages_and_a_deleted_chat_stay_on_this_device` (core, two devices, two restarts) | marking unread counts from the marked message, writes no event on either device, leaves nothing queued and leaves the other device's "read up to" where it was; reading again clears it and writes nothing; the conversation-level command; a mark survives a restart; saving is local, idempotent, shows on the message and names a direct conversation after the other person; delete chat empties the list, the view and the search here while the other device keeps all three messages and the same event log; it stays deleted across a restart; a saved copy survives it and loses its text when the original is deleted for everyone, the entry staying; that deletion does not bring the chat back; a new message does, alone, unread 1; the reply reaches the other device, which still has the whole history; deleted again and opened from the directory it is back, empty |
+| `deleting_a_group_chat_does_not_leave_the_group` (core) | both devices still list two members; the earlier change notices are gone from this view; the next message arrives alone and a reply is accepted |
+| `a_forward_carries_the_first_author_and_a_bad_origin_is_refused` (sync) | the origin is stored on the receiver; a name of 129 characters, a control character, or an empty id is refused and nothing is stored; an event from before the field decodes; a message that is not a forward is encoded byte for byte as before |
+| `a_deleted_chat_returns_with_only_what_is_new` (sync) | the log is untouched and nothing is queued; a read marker does not bring the chat back, a message does |
+| `a_mark_as_unread_is_local_and_counts_from_the_marked_message` (sync) | the count from the mark, on top of new messages, never 0 while marked; no event, nothing queued, the other side's read state unchanged |
+| `a_saved_message_is_a_snapshot_that_follows_edits_and_deletion`, `the_migration_turns_stars_into_saved_messages` (store) | the snapshot, its files and whether they are here; edit and deletion reach it, a late edit does not restore a deleted text; a database at schema 12 with stars migrates: the starred message with its text and file is saved, the unstarred and the deleted one are not |
+| `messageMenu.test.ts` (8 tests) | the eight entries and their order; the saved label; who may edit and until when; only Delete on a deleted message, with one reason; Reply where one cannot write; both copy formats; the forwarded label never shows an id |
+
+**Not checked.** Nothing of this stage was looked at on screen: the application was
+not started. So the menu itself — where it opens, that Back / Refresh stays away
+while it is open and returns elsewhere, the keyboard in it, the "More" buttons —
+the Forward dialog, the Saved Messages screen, the two confirmation dialogs and the
+"Forwarded from" line are covered by the type check, the builds and the tests of
+their rules only. Writing to the clipboard from the WebView was not tried (the same
+call is already used by the firewall help; a fallback is in place). A forward
+between an updated computer and one on an older build was not tried. A channel as
+a forward target is covered by the same rule as a group but has no test of its own.
+macOS and Linux were not tried.

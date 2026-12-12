@@ -3874,7 +3874,7 @@ mod tests {
         assert_eq!(got, (conv.clone(), "QPL001".to_string(), true));
         assert_eq!(a.dump_events(&conv).await.unwrap().len(), 1);
 
-        // Search and stars are local to the device.
+        // Search and Saved Messages are local to the device.
         let hits = n.search_messages("budg", None, 10).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].message.message_id.to_string(), m1);
@@ -3884,9 +3884,9 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        n.star_message(&m1, true).await.unwrap();
-        assert_eq!(n.starred_messages().await.len(), 1);
-        assert!(a.starred_messages().await.is_empty());
+        n.save_message(&m1).await.unwrap();
+        assert_eq!(n.saved_messages().await.len(), 1);
+        assert!(a.saved_messages().await.is_empty());
         n.set_conversation_pinned(&conv, true).await.unwrap();
         assert!(n.conversations().await[0].row.is_pinned);
         assert!(!a.conversations().await[0].row.is_pinned);
@@ -5229,6 +5229,475 @@ mod tests {
         assert!(attachment_of(&c, &gid, "salaries.bin").await.is_none());
 
         for core in [a, b, c] {
+            core.shutdown().await;
+        }
+    }
+
+    /* --------------------------------- message and chat actions (round H, 4) */
+
+    /// Forwarding on one host with three devices: the forward reaches the target
+    /// naming the original author, a file that is not on the forwarder's device is
+    /// left out and said so, one that is can be downloaded from the forwarder by
+    /// someone who was never in the original conversation, a forward of a forward
+    /// keeps the first author, and a conversation one may not post in refuses.
+    #[tokio::test]
+    async fn a_forward_names_the_first_author_and_carries_the_file() {
+        use crate::api::messaging::{CreateGroupRequest, GroupPermissionsView};
+        let (da, db, dc, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
+        until("everyone is connected to everyone", 30, || async {
+            b.users().await.len() == 3
+                && b.connected_peers().await.len() == 2
+                && c.connected_peers().await.len() == 2
+        })
+        .await;
+        let forwards = |core: Arc<AppCore>, conv: String| async move {
+            core.messages(&conv, None, 50)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|m| m.forwarded_from_employee.is_some())
+                .collect::<Vec<_>>()
+        };
+
+        // Carol writes to Newbie, with a file. Admin is not in that conversation.
+        let cb = c.open_dm("QPL002").await.unwrap();
+        let sheet = work.path().join("sheet.bin");
+        let sheet_bytes = pattern(150_000, 9);
+        std::fs::write(&sheet, &sheet_bytes).unwrap();
+        let file_msg = c
+            .send_file(&cb, &sheet.display().to_string(), "Quarter numbers")
+            .await
+            .unwrap();
+        let note = c
+            .send_message(&cb, "Keep this to yourself", None)
+            .await
+            .unwrap();
+        wait_state(&b, &cb, "sheet.bin", "remote", 15).await;
+        wait_texts(&b, &cb, &["Quarter numbers", "Keep this to yourself"], 15).await;
+        assert!(a.messages(&cb, None, 10).await.unwrap().is_empty());
+        let ab = b.open_dm("QPL001").await.unwrap();
+
+        // Newbie has not downloaded the file: the text goes, the file is named as
+        // left out.
+        let out = b
+            .forward_message(&file_msg, std::slice::from_ref(&ab))
+            .await
+            .unwrap();
+        assert_eq!(out.sent.len(), 1);
+        assert!(out.failed.is_empty());
+        assert_eq!(out.skipped_files, vec!["sheet.bin".to_string()]);
+        until("the forward reaches A", 15, || async {
+            forwards(a.clone(), ab.clone()).await.len() == 1
+        })
+        .await;
+        let got = forwards(a.clone(), ab.clone()).await.remove(0);
+        assert_eq!(got.message_id.to_string(), out.sent[0].message_id);
+        assert_eq!(got.sender_employee, "QPL002", "the forwarder sent it");
+        assert_eq!(got.text.as_deref(), Some("Quarter numbers"));
+        assert_eq!(got.forwarded_from_employee.as_deref(), Some("QPL003"));
+        assert_eq!(got.forwarded_from_name.as_deref(), Some("Carol"));
+        assert!(got.attachments.is_empty() && got.reply_to.is_none());
+
+        // With the file on Newbie's device it travels with the forward, and Admin
+        // downloads it from Newbie.
+        let file_id = attachment_of(&b, &cb, "sheet.bin")
+            .await
+            .unwrap()
+            .attachment_id
+            .to_hex();
+        b.download_attachment(&file_msg, &file_id).await.unwrap();
+        wait_state(&b, &cb, "sheet.bin", "local", 20).await;
+        let out = b
+            .forward_message(&file_msg, std::slice::from_ref(&ab))
+            .await
+            .unwrap();
+        assert!(out.skipped_files.is_empty() && out.failed.is_empty());
+        let second = out.sent[0].message_id.clone();
+        // On Newbie's own device the forwarded copy is there at once.
+        assert_eq!(
+            attachment_of(&b, &ab, "sheet.bin").await.unwrap().state,
+            "local"
+        );
+        wait_state(&a, &ab, "sheet.bin", "remote", 15).await;
+        // Carol is not in the conversation the forward went to: only Newbie can
+        // give Admin the file there.
+        a.download_attachment(&second, &file_id).await.unwrap();
+        wait_state(&a, &ab, "sheet.bin", "local", 20).await;
+        let on_a = attachment_of(&a, &ab, "sheet.bin")
+            .await
+            .unwrap()
+            .local_path
+            .unwrap();
+        assert_eq!(std::fs::read(on_a).unwrap(), sheet_bytes);
+        let got = a
+            .messages(&ab, None, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.message_id.to_string() == second)
+            .unwrap();
+        assert_eq!(got.forwarded_from_employee.as_deref(), Some("QPL003"));
+        assert_eq!(got.attachments.len(), 1);
+
+        // A forward of the forward: Admin passes it to Carol, and it still names
+        // Carol, not Newbie.
+        let ac = a.open_dm("QPL003").await.unwrap();
+        let out = a
+            .forward_message(&second, std::slice::from_ref(&ac))
+            .await
+            .unwrap();
+        assert_eq!((out.sent.len(), out.skipped_files.len()), (1, 0));
+        until("the second forward reaches Carol", 15, || async {
+            forwards(c.clone(), ac.clone()).await.len() == 1
+        })
+        .await;
+        let got = forwards(c.clone(), ac.clone()).await.remove(0);
+        assert_eq!(got.sender_employee, "QPL001");
+        assert_eq!(got.forwarded_from_employee.as_deref(), Some("QPL003"));
+        assert_eq!(got.forwarded_from_name.as_deref(), Some("Carol"));
+        // Carol already has that very file.
+        assert_eq!(got.attachments[0].state, "local");
+
+        // A group where only administrators post: Newbie's forward is refused
+        // there and still goes to the direct conversation named with it.
+        let quiet = a
+            .create_group(CreateGroupRequest {
+                name: "Announcements".into(),
+                description: String::new(),
+                members: vec!["QPL002".into()],
+                permissions: Some(GroupPermissionsView {
+                    allow_member_invite: false,
+                    allow_member_post: false,
+                    share_history_on_join: false,
+                }),
+            })
+            .await
+            .unwrap();
+        until("B has the group", 15, || async {
+            b.conversations()
+                .await
+                .iter()
+                .any(|v| v.row.conversation_id.to_string() == quiet)
+        })
+        .await;
+        // The list says where one may write, so the interface does not offer it.
+        let can_post = |core: Arc<AppCore>, id: String| async move {
+            core.conversations()
+                .await
+                .into_iter()
+                .find(|v| v.row.conversation_id.to_string() == id)
+                .map(|v| v.can_post)
+        };
+        assert_eq!(can_post(b.clone(), quiet.clone()).await, Some(false));
+        assert_eq!(can_post(a.clone(), quiet.clone()).await, Some(true));
+        assert_eq!(can_post(b.clone(), ab.clone()).await, Some(true));
+        let nowhere = qtonz_proto::ConversationId::new().to_string();
+        let events_in_group = b.dump_events(&quiet).await.unwrap().len();
+        let out = b
+            .forward_message(
+                &note,
+                &[quiet.clone(), ab.clone(), nowhere.clone(), ab.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.sent.len(), 1, "once to the direct conversation");
+        assert_eq!(out.sent[0].conversation_id, ab);
+        assert_eq!(out.failed.len(), 2);
+        assert_eq!(out.failed[0].conversation_id, quiet);
+        assert_eq!(
+            out.failed[0].reason,
+            "you may not post in that conversation"
+        );
+        assert_eq!(out.failed[1].conversation_id, nowhere);
+        assert_eq!(b.dump_events(&quiet).await.unwrap().len(), events_in_group);
+        until("the third forward reaches A", 15, || async {
+            forwards(a.clone(), ab.clone()).await.len() == 3
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(texts(&a, &quiet).await.is_empty(), "nothing in the group");
+        // An administrator of that group can forward into it.
+        let out = a
+            .forward_message(&second, std::slice::from_ref(&quiet))
+            .await
+            .unwrap();
+        assert!(out.failed.is_empty());
+
+        // Nothing to choose, an unknown message, and a message deleted for everyone.
+        assert!(b.forward_message(&note, &[]).await.is_err());
+        assert!(b
+            .forward_message(&uuid::Uuid::now_v7().to_string(), std::slice::from_ref(&ab))
+            .await
+            .is_err());
+        c.delete_message(&cb, &note).await.unwrap();
+        until("the deletion reaches B", 15, || async {
+            texts(&b, &cb).await.last().map(String::as_str) == Some("<deleted>")
+        })
+        .await;
+        assert!(b
+            .forward_message(&note, std::slice::from_ref(&ab))
+            .await
+            .is_err());
+
+        for core in [a, b, c] {
+            core.shutdown().await;
+        }
+    }
+
+    /// Mark as unread, Saved Messages and Delete chat on two devices: each stays on
+    /// the device it was done on, survives a restart, and deleting for everyone
+    /// still reaches a saved copy.
+    #[tokio::test]
+    async fn unread_marks_saved_messages_and_a_deleted_chat_stay_on_this_device() {
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let conv = a.open_dm("QPL002").await.unwrap();
+        let m1 = a.send_message(&conv, "one", None).await.unwrap();
+        let m2 = a.send_message(&conv, "two", None).await.unwrap();
+        let m3 = a.send_message(&conv, "three", None).await.unwrap();
+        wait_texts(&b, &conv, &["one", "two", "three"], 15).await;
+        let of = |core: Arc<AppCore>, id: String| async move {
+            core.conversations()
+                .await
+                .into_iter()
+                .find(|v| v.row.conversation_id.to_string() == id)
+        };
+        let events = |core: Arc<AppCore>, id: String| async move {
+            core.dump_events(&id).await.unwrap().len()
+        };
+
+        /* ---- mark as unread ---- */
+        b.mark_read(&conv).await.unwrap();
+        until("A sees that B has read", 15, || async {
+            of(a.clone(), conv.clone()).await.unwrap().read_by_others >= 3
+        })
+        .await;
+        let read = of(a.clone(), conv.clone()).await.unwrap().read_by_others;
+        assert_eq!(
+            of(b.clone(), conv.clone()).await.unwrap().row.unread_count,
+            0
+        );
+        let (ea, eb) = (
+            events(a.clone(), conv.clone()).await,
+            events(b.clone(), conv.clone()).await,
+        );
+
+        b.mark_message_unread(&m2).await.unwrap();
+        let row = of(b.clone(), conv.clone()).await.unwrap().row;
+        assert_eq!(row.unread_count, 2, "from the marked message on");
+        assert!(row.marked_unread);
+        // No event was written and A's picture of what B has read is as it was.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(events(b.clone(), conv.clone()).await, eb);
+        assert_eq!(events(a.clone(), conv.clone()).await, ea);
+        assert_eq!(b.network_status().await.pending_messages, 0);
+        let on_a = of(a.clone(), conv.clone()).await.unwrap();
+        assert_eq!(on_a.read_by_others, read);
+        assert!(!on_a.row.marked_unread);
+
+        // Reading it again ends the mark, and writes nothing: it was read already.
+        b.mark_read(&conv).await.unwrap();
+        let row = of(b.clone(), conv.clone()).await.unwrap().row;
+        assert_eq!((row.unread_count, row.marked_unread), (0, false));
+        assert_eq!(events(b.clone(), conv.clone()).await, eb);
+
+        // The whole conversation, as the chat list will offer it.
+        b.mark_conversation_unread(&conv, true).await.unwrap();
+        let row = of(b.clone(), conv.clone()).await.unwrap().row;
+        assert_eq!((row.unread_count, row.marked_unread), (1, true));
+        b.mark_conversation_unread(&conv, false).await.unwrap();
+        let row = of(b.clone(), conv.clone()).await.unwrap().row;
+        assert_eq!((row.unread_count, row.marked_unread), (0, false));
+        assert_eq!(events(b.clone(), conv.clone()).await, eb);
+        assert!(b
+            .mark_message_unread(&uuid::Uuid::now_v7().to_string())
+            .await
+            .is_err());
+        // A mark survives a restart.
+        b.mark_message_unread(&m3).await.unwrap();
+        let paths = b.paths.clone();
+        b.shutdown().await;
+        drop(b);
+        let b = AppCore::start(paths).await.unwrap();
+        let row = of(b.clone(), conv.clone()).await.unwrap().row;
+        assert_eq!((row.unread_count, row.marked_unread), (1, true));
+        b.mark_read(&conv).await.unwrap();
+
+        /* ---- saved messages ---- */
+        b.save_message(&m1).await.unwrap();
+        b.save_message(&m3).await.unwrap();
+        b.save_message(&m3).await.unwrap();
+        assert!(b
+            .save_message(&uuid::Uuid::now_v7().to_string())
+            .await
+            .is_err());
+        let saved = b.saved_messages().await;
+        assert_eq!(saved.len(), 2);
+        let one = saved
+            .iter()
+            .find(|s| s.message_id.to_string() == m1)
+            .unwrap();
+        assert_eq!(one.text.as_deref(), Some("one"));
+        assert_eq!(
+            (one.conversation_title.as_str(), one.sender_name.as_str()),
+            ("Admin", "Admin"),
+            "a direct conversation is named after the other person"
+        );
+        assert!(one.can_open && !one.deleted);
+        assert!(a.saved_messages().await.is_empty(), "saving is local");
+        let rows = b.messages(&conv, None, 10).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|m| m.is_saved).collect::<Vec<_>>(),
+            vec![true, false, true]
+        );
+        b.unsave_message(&m3).await.unwrap();
+        assert_eq!(b.saved_messages().await.len(), 1);
+        b.save_message(&m3).await.unwrap();
+        assert_eq!(events(b.clone(), conv.clone()).await, eb);
+
+        /* ---- delete chat ---- */
+        b.delete_chat(&conv).await.unwrap();
+        assert!(
+            of(b.clone(), conv.clone()).await.is_none(),
+            "gone from the list"
+        );
+        assert!(texts(&b, &conv).await.is_empty());
+        assert!(b.search_messages("two", None, 10).await.unwrap().is_empty());
+        // The saved copies stay, and say that their chat is not here to open.
+        let saved = b.saved_messages().await;
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|s| !s.can_open && s.text.is_some()));
+        // Nothing was sent: A has the whole conversation, and the same events.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(texts(&a, &conv).await, vec!["one", "two", "three"]);
+        assert!(of(a.clone(), conv.clone()).await.is_some());
+        assert_eq!(events(b.clone(), conv.clone()).await, eb);
+        assert_eq!(events(a.clone(), conv.clone()).await, ea);
+        assert!(b
+            .delete_chat(&qtonz_proto::ConversationId::new().to_string())
+            .await
+            .is_err());
+
+        // It stays deleted across a restart.
+        let paths = b.paths.clone();
+        b.shutdown().await;
+        drop(b);
+        let b = AppCore::start(paths).await.unwrap();
+        until("B is connected again", 30, || async {
+            a.connected_peers().await.len() == 1 && b.connected_peers().await.len() == 1
+        })
+        .await;
+        assert!(of(b.clone(), conv.clone()).await.is_none());
+        assert!(texts(&b, &conv).await.is_empty());
+        assert_eq!(b.saved_messages().await.len(), 2);
+
+        // A deletes a saved message for everyone: the saved text goes too, though
+        // the chat it was in is deleted here. A deletion is not a new message.
+        a.delete_message(&conv, &m1).await.unwrap();
+        until("the saved copy loses its text", 15, || async {
+            b.saved_messages()
+                .await
+                .iter()
+                .any(|s| s.message_id.to_string() == m1 && s.deleted && s.text.is_none())
+        })
+        .await;
+        let saved = b.saved_messages().await;
+        assert_eq!(saved.len(), 2, "the entry stays and says what happened");
+        let three = saved
+            .iter()
+            .find(|s| s.message_id.to_string() == m3)
+            .unwrap();
+        assert_eq!(three.text.as_deref(), Some("three"));
+        assert!(of(b.clone(), conv.clone()).await.is_none());
+
+        // A new message brings the chat back, with only that message.
+        a.send_message(&conv, "four", None).await.unwrap();
+        wait_texts(&b, &conv, &["four"], 15).await;
+        let row = of(b.clone(), conv.clone()).await.unwrap().row;
+        assert_eq!(row.unread_count, 1);
+        assert_eq!(row.last_text.as_deref(), Some("four"));
+        b.send_message(&conv, "five", None).await.unwrap();
+        wait_texts(
+            &a,
+            &conv,
+            &["<deleted>", "two", "three", "four", "five"],
+            15,
+        )
+        .await;
+        assert_eq!(texts(&b, &conv).await, vec!["four", "five"]);
+
+        // Deleted again and opened from the directory: back in the list, empty.
+        b.delete_chat(&conv).await.unwrap();
+        assert!(of(b.clone(), conv.clone()).await.is_none());
+        assert_eq!(b.open_dm("QPL001").await.unwrap(), conv);
+        assert!(of(b.clone(), conv.clone()).await.is_some());
+        assert!(texts(&b, &conv).await.is_empty());
+
+        for core in [a, b] {
+            core.shutdown().await;
+        }
+    }
+
+    /// Deleting a group chat is not leaving the group: the member list is as it
+    /// was on every device, the change notices of before are gone from this view,
+    /// and the next message arrives.
+    #[tokio::test]
+    async fn deleting_a_group_chat_does_not_leave_the_group() {
+        use crate::api::messaging::CreateGroupRequest;
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let gid = a
+            .create_group(CreateGroupRequest {
+                name: "Design".into(),
+                description: String::new(),
+                members: vec!["QPL002".into()],
+                permissions: None,
+            })
+            .await
+            .unwrap();
+        a.send_message(&gid, "kick-off on Monday", None)
+            .await
+            .unwrap();
+        wait_texts(&b, &gid, &["kick-off on Monday"], 15).await;
+        assert!(!b.group_notices(&gid).await.unwrap().is_empty());
+
+        b.delete_chat(&gid).await.unwrap();
+        assert!(b.conversations().await.is_empty());
+        assert!(b.group_notices(&gid).await.unwrap().is_empty());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        for core in [&a, &b] {
+            let info = core.group_info(&gid).await.unwrap();
+            assert_eq!(info.members.len(), 2, "still a member");
+        }
+        assert_eq!(
+            b.group_info(&gid).await.unwrap().my_role.as_deref(),
+            Some("member")
+        );
+
+        a.send_message(&gid, "moved to Tuesday", None)
+            .await
+            .unwrap();
+        wait_texts(&b, &gid, &["moved to Tuesday"], 15).await;
+        let view = b.conversations().await.remove(0);
+        assert!(view.i_am_member);
+        assert_eq!(view.display_title, "Design");
+        b.send_message(&gid, "fine", None).await.unwrap();
+        wait_texts(
+            &a,
+            &gid,
+            &["kick-off on Monday", "moved to Tuesday", "fine"],
+            15,
+        )
+        .await;
+
+        for core in [a, b] {
             core.shutdown().await;
         }
     }

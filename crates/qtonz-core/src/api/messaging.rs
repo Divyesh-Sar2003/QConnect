@@ -33,6 +33,10 @@ pub struct ConversationView {
     pub i_am_member: bool,
     /// For a department channel: the name of its department.
     pub department_name: Option<String>,
+    /// This employee may write here now: a member, and not in a group where only
+    /// administrators post. What the interface offers follows it; the rule itself is
+    /// applied to every message by every device.
+    pub can_post: bool,
 }
 
 /// A department channel to create.
@@ -287,6 +291,37 @@ pub struct DeletionStatus {
     pub issued_here: bool,
     pub confirmed: u32,
     pub targets: Vec<DeletionTargetView>,
+}
+
+pub use qtonz_store::repo::saved::{SavedAttachment, SavedRow};
+
+/// One conversation a message was forwarded into.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ForwardSent {
+    pub conversation_id: String,
+    /// The new message there.
+    pub message_id: String,
+}
+
+/// One conversation a message could not be forwarded into, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ForwardFailure {
+    pub conversation_id: String,
+    pub reason: String,
+}
+
+/// What became of a forward (`docs/11` §4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ForwardOutcome {
+    pub sent: Vec<ForwardSent>,
+    pub failed: Vec<ForwardFailure>,
+    /// Names of the files that were left out because they are not on this computer
+    /// (not downloaded, or removed since): only a file this device holds can be
+    /// passed on.
+    pub skipped_files: Vec<String>,
 }
 
 /// What the desktop shell shows as a notification popup (`docs/11` §2).

@@ -342,7 +342,7 @@ impl AppCore {
     pub(crate) fn parse_conv(id: &str) -> anyhow::Result<ConversationId> {
         ConversationId::parse(id).map_err(|_| anyhow!("invalid conversation id"))
     }
-    fn parse_msg(id: &str) -> anyhow::Result<EventId> {
+    pub(crate) fn parse_msg(id: &str) -> anyhow::Result<EventId> {
         EventId::parse(id).map_err(|_| anyhow!("invalid message id"))
     }
     fn check_text(text: &str) -> anyhow::Result<String> {
@@ -401,6 +401,17 @@ impl AppCore {
         }
         let peer = EmployeeId::new(emp);
         let conv = self.sync_run(move |s| s.ensure_dm(&peer)).await?;
+        // A chat deleted on this device and opened again is back in the list, empty.
+        if self
+            .store
+            .run(move |c| conversations::restore_chat(c, &conv))
+            .await?
+        {
+            self.bus.emit(CoreEvent::MessagesChanged {
+                conversation_id: conv.to_string(),
+                new_messages: 0,
+            });
+        }
         Ok(conv.to_string())
     }
 
@@ -450,6 +461,7 @@ impl AppCore {
             mentions,
             reply_to: reply_to.map(Self::parse_msg).transpose()?,
             attachments: vec![],
+            forwarded_from: None,
         };
         let id = self
             .author(conv, EventKind::MessageCreated, cbor::encode(&body)?)
@@ -599,15 +611,33 @@ impl AppCore {
         let me = self
             .employee_id()
             .ok_or_else(|| anyhow!("this device is not enrolled"))?;
-        let (lamport, marker) = self
+        let (lamport, marker, was_marked, news) = self
             .store
-            .run(move |c| {
+            .run_tx(move |c| {
+                // Reading ends a "Mark as unread" made on this device.
+                let was_marked = conversations::set_marked_unread(c, &conv, None)?;
+                if was_marked {
+                    messages::recompute_unread(c, &conv, me.as_str())?;
+                }
                 Ok((
                     conversations::lamport(c, &conv)?,
                     messages::read_marker(c, &conv, me.as_str())?,
+                    was_marked,
+                    messages::anything_to_read(c, &conv, me.as_str())?,
                 ))
             })
             .await?;
+        if was_marked {
+            self.bus.emit(CoreEvent::MessagesChanged {
+                conversation_id: conv.to_string(),
+                new_messages: 0,
+            });
+            // What was marked had been read before, and everybody was told so
+            // then: taking the mark away is not news for anyone else.
+            if !news {
+                return Ok(());
+            }
+        }
         if lamport <= marker {
             return Ok(());
         }
@@ -622,7 +652,7 @@ impl AppCore {
     pub async fn conversations(&self) -> Vec<ConversationView> {
         let me = self.employee_id().map(|e| e.to_string());
         let me_q = me.clone().unwrap_or_default();
-        let (rows, users, read, channel_departments) = self
+        let (rows, users, read, channel_departments, members_only) = self
             .store
             .run(move |c| {
                 // A group shows up once its creating event has been applied.
@@ -637,7 +667,23 @@ impl AppCore {
                     })
                     .collect();
                 let mut read = std::collections::HashMap::new();
+                // Groups in which members may not post, and this employee is one.
+                let mut members_only = std::collections::HashSet::new();
                 for r in &rows {
+                    if r.kind == "group"
+                        && !qtonz_sync::group::PermissionHistory::parse(
+                            &qtonz_store::repo::groups::permissions_json(c, &r.conversation_id)?,
+                        )
+                        .current()
+                        .allow_member_post
+                        && !qtonz_store::repo::groups::current_members(c, &r.conversation_id)?
+                            .iter()
+                            .any(|m| {
+                                m.employee_id == me_q && m.role == qtonz_sync::group::ROLE_ADMIN
+                            })
+                    {
+                        members_only.insert(r.conversation_id);
+                    }
                     // "Read" in a group means read by every other member.
                     let v = if r.kind == "group" || r.kind == channels::KIND {
                         messages::read_by_all_others(c, &r.conversation_id, &me_q)?
@@ -659,7 +705,13 @@ impl AppCore {
                         (conv, name)
                     })
                     .collect();
-                Ok((rows, directory::list_users(c)?, read, channel_departments))
+                Ok((
+                    rows,
+                    directory::list_users(c)?,
+                    read,
+                    channel_departments,
+                    members_only,
+                ))
             })
             .await
             .unwrap_or_default();
@@ -704,6 +756,7 @@ impl AppCore {
                     .map(|m| row.members.iter().any(|x| x == m))
                     .unwrap_or(false);
                 ConversationView {
+                    can_post: i_am_member && !members_only.contains(&row.conversation_id),
                     department_name: channel_departments.get(&row.conversation_id).cloned(),
                     source: crate::source::of_kind(&row.kind).to_string(),
                     row,

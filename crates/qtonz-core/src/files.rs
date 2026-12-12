@@ -304,6 +304,7 @@ impl AppCore {
             mentions: vec![],
             reply_to: None,
             attachments: vec![file.meta.clone()],
+            forwarded_from: None,
         };
         let message = self
             .author(conv, EventKind::MessageCreated, cbor::encode(&body)?)

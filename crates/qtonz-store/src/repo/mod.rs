@@ -17,5 +17,6 @@ pub mod notifications;
 pub mod peers;
 pub mod policy;
 pub mod presence;
+pub mod saved;
 pub mod settings;
 pub mod sync_queue;

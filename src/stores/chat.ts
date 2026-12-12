@@ -8,6 +8,7 @@ import type {
   GroupNotice,
   MessageRow,
   OwnPresence,
+  SavedRow,
   PresenceName,
   PresenceShown,
   TransferView,
@@ -29,7 +30,10 @@ interface ChatState {
   focusMessageId: string | null;
   /** conversation → employee → expiry time (ms). */
   typing: Record<string, Record<string, number>>;
-  starred: MessageRow[];
+  /** Saved Messages, the most recently saved first. */
+  saved: SavedRow[];
+  /** Minutes a message stays editable by the organization policy; 0: no limit. */
+  editWindowMin: number;
   presence: OwnPresence | null;
   error: string | null;
   /** Details and change notices of the groups and channels that have been opened. */
@@ -47,7 +51,7 @@ interface ChatState {
   close: () => void;
   refresh: (conversationId: string) => Promise<void>;
   loadOlder: (conversationId: string) => Promise<void>;
-  loadStarred: () => Promise<void>;
+  loadSaved: () => Promise<void>;
   clearFocus: () => void;
   setError: (e: string | null) => void;
   setPresence: (p: PresenceName) => Promise<void>;
@@ -66,7 +70,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   activeId: null,
   focusMessageId: null,
   typing: {},
-  starred: [],
+  saved: [],
+  editWindowMin: 0,
   presence: null,
   error: null,
   groups: {},
@@ -100,12 +105,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   load: async () => {
     try {
-      const [conversations, presence, transfers] = await Promise.all([
+      const [conversations, presence, transfers, editWindowMin] = await Promise.all([
         api.conversations.list(),
         api.presence.get(),
         api.files.transfers(),
+        // Not known before this computer is registered: no limit is assumed until it is.
+        api.messages.editWindow().catch(() => 0),
       ]);
-      set({ conversations, presence, transfers, loaded: true });
+      set({ conversations, presence, transfers, editWindowMin, loaded: true });
     } catch (e) {
       set({ error: errorMessage(e), loaded: true });
     }
@@ -163,9 +170,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  loadStarred: async () => {
+  loadSaved: async () => {
     try {
-      set({ starred: await api.messages.starred() });
+      set({ saved: await api.saved.list() });
     } catch (e) {
       set({ error: errorMessage(e) });
     }
@@ -187,14 +194,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       .list()
       .then((conversations) => set({ conversations }))
       .catch((e) => set({ error: errorMessage(e) }));
-    const { messages, refresh, loadStarred } = get();
+    const { messages, refresh, loadSaved } = get();
     if (conversationId === "") {
       // Everything changed (restore): reload whatever is on screen.
       for (const id of Object.keys(messages)) void refresh(id);
     } else if (messages[conversationId]) {
       void refresh(conversationId);
     }
-    void loadStarred();
+    void loadSaved();
     // A message that arrived ends that sender's typing indicator.
     if (conversationId) set((s) => ({ typing: { ...s.typing, [conversationId]: {} } }));
   },
