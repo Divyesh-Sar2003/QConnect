@@ -20,7 +20,7 @@ use crate::app::AppCore;
 use crate::bus::CoreEvent;
 use anyhow::{anyhow, bail};
 use qtonz_proto::events::BroadcastAudience;
-use qtonz_proto::{EmployeeId, EventId};
+use qtonz_proto::{ConversationId, EmployeeId, EventId};
 use qtonz_store::repo::attachments::AttachmentRow;
 use qtonz_store::repo::broadcasts::{self, BroadcastRow};
 use qtonz_store::repo::directory::{self, DepartmentRow, UserRow};
@@ -29,9 +29,14 @@ use qtonz_sync::apply::MAX_ATTACHMENTS;
 use qtonz_sync::broadcast::{
     MAX_BROADCAST_CHARS, MAX_BROADCAST_DEPARTMENTS, MAX_BROADCAST_RECIPIENTS,
 };
+use std::sync::Arc;
+use tracing::{info, warn};
 
 /// How many broadcasts the history shows.
 const HISTORY_LIMIT: u32 = 500;
+/// How often the core looks for broadcasts that are due for automatic clearing.
+/// The first look is at start.
+const AUTO_CLEAR_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The text of a broadcast. It may be empty only when files go with it.
 fn check_text(text: &str, has_files: bool) -> anyhow::Result<String> {
@@ -43,6 +48,15 @@ fn check_text(text: &str, has_files: bool) -> anyhow::Result<String> {
         bail!("the broadcast is longer than {MAX_BROADCAST_CHARS} characters");
     }
     Ok(t.to_string())
+}
+
+/// Which broadcasts to take out of this computer's list.
+enum Pick {
+    One(ConversationId),
+    /// Every one in the list.
+    All,
+    /// The ones due for automatic clearing at this time.
+    Due(i64),
 }
 
 fn name_of(users: &[UserRow], employee: &str) -> String {
@@ -256,8 +270,11 @@ impl AppCore {
         Ok(conv.to_string())
     }
 
-    /// Broadcasts sent and received by this employee, newest first.
+    /// Broadcasts sent and received by this employee, newest first. With automatic
+    /// clearing switched on, the ones that are due leave the list first.
     pub async fn broadcasts(&self) -> Vec<BroadcastView> {
+        self.broadcasts_auto_clear_at(qtonz_store::now_ms(), false)
+            .await;
         let me = self.employee_id().map(|e| e.to_string());
         let loaded = self
             .store
@@ -381,5 +398,129 @@ impl AppCore {
             ),
             recipients: list,
         })
+    }
+
+    /* ---------------------------------------- removing from this computer */
+
+    /// Take broadcasts out of this computer's list (`docs/11` §10). `pick` names
+    /// them, inside the same transaction that removes them. Nothing is sent and no
+    /// event is removed: everybody else keeps their copy, synchronization goes on,
+    /// and receiving the broadcast again does not bring it back. Files received
+    /// through it stay in Received Files. Returns the ones removed.
+    async fn remove_broadcasts(
+        &self,
+        pick: Pick,
+        tell: bool,
+    ) -> anyhow::Result<Vec<ConversationId>> {
+        let me = self.employee_id().map(|e| e.to_string());
+        let now = qtonz_store::now_ms();
+        let removed = self
+            .store
+            .run_tx(move |c| {
+                let mut removed = Vec::new();
+                let chosen = match pick {
+                    Pick::One(conv) => vec![conv],
+                    Pick::All => broadcasts::listed(c)?,
+                    Pick::Due(now_ms) => broadcasts::auto_clear_due(
+                        true,
+                        now_ms,
+                        &broadcasts::clear_candidates(c, me.as_deref())?,
+                    ),
+                };
+                for conv in chosen {
+                    if !broadcasts::remove(c, &conv, now)? {
+                        continue;
+                    }
+                    // It no longer counts as unread, here and in the task bar.
+                    messages::refresh_last_message(c, &conv)?;
+                    if let Some(me) = &me {
+                        messages::recompute_unread(c, &conv, me)?;
+                    }
+                    removed.push(conv);
+                }
+                Ok(removed)
+            })
+            .await?;
+        // One event is enough: the interface reloads the whole list of broadcasts
+        // whichever conversation is named.
+        if tell {
+            if let Some(first) = removed.first() {
+                self.bus.emit(CoreEvent::MessagesChanged {
+                    conversation_id: first.to_string(),
+                    new_messages: 0,
+                });
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Remove one broadcast, sent or received, from this computer.
+    pub async fn broadcast_remove(&self, conversation_id: &str) -> anyhow::Result<()> {
+        let conv = Self::parse_conv(conversation_id)?;
+        let removed = self.remove_broadcasts(Pick::One(conv), true).await?;
+        if removed.is_empty() {
+            bail!("no such broadcast in this computer's list");
+        }
+        info!("broadcast removed from this device");
+        Ok(())
+    }
+
+    /// Remove every broadcast, sent and received, read or not, from this computer.
+    /// Returns how many were removed.
+    pub async fn broadcasts_clear(&self) -> anyhow::Result<u32> {
+        let removed = self.remove_broadcasts(Pick::All, true).await?;
+        info!(
+            broadcasts = removed.len(),
+            "broadcasts cleared on this device"
+        );
+        Ok(removed.len() as u32)
+    }
+
+    /// Automatic clearing as of now; see [`Self::broadcasts_auto_clear_at`].
+    pub async fn broadcasts_auto_clear(&self) -> u32 {
+        self.broadcasts_auto_clear_at(qtonz_store::now_ms(), true)
+            .await
+    }
+
+    /// With `ui.broadcast_auto_clear` switched on: remove from this computer every
+    /// broadcast that has been here for more than twelve hours at `now_ms` and is
+    /// not unread (`broadcasts::auto_clear_due`). Switched off: nothing. Returns how
+    /// many were removed. `tell` says whether the interface is told (not while it
+    /// is itself loading the list).
+    pub async fn broadcasts_auto_clear_at(&self, now_ms: i64, tell: bool) -> u32 {
+        if !self.config.read().await.ui.broadcast_auto_clear {
+            return 0;
+        }
+        let removed = self.remove_broadcasts(Pick::Due(now_ms), tell).await;
+        match removed {
+            Ok(r) => {
+                if !r.is_empty() {
+                    info!(
+                        broadcasts = r.len(),
+                        "broadcasts older than twelve hours cleared on this device"
+                    );
+                }
+                r.len() as u32
+            }
+            Err(e) => {
+                warn!("automatic clearing of broadcasts failed: {e}");
+                0
+            }
+        }
+    }
+
+    /// Look for broadcasts due for automatic clearing at start and every ten
+    /// minutes from then on, so that it also happens while the window is closed.
+    pub(crate) fn spawn_broadcast_auto_clear(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(AUTO_CLEAR_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(core) = weak.upgrade() else { break };
+                core.broadcasts_auto_clear().await;
+            }
+        });
     }
 }

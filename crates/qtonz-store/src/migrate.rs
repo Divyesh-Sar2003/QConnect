@@ -61,6 +61,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0014_file_workflow",
         include_str!("../migrations/0014_file_workflow.sql"),
     ),
+    (
+        "0015_one_reaction",
+        include_str!("../migrations/0015_one_reaction.sql"),
+    ),
 ];
 
 pub const LATEST_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -96,4 +100,126 @@ pub fn run(conn: &Connection) -> Result<u32, StoreError> {
         applied += 1;
     }
     Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::{conversations, messages, notifications};
+    use qtonz_proto::{ConversationId, DeviceId, EmployeeId, EventId};
+    use rusqlite::params;
+
+    /// A database from before "one reaction per person" (schema 14) in which one
+    /// person has several reactions on a message, each with its notification: after
+    /// the update the message shows the winning one, and one notification is left.
+    #[test]
+    fn several_reactions_of_one_person_become_one_when_the_database_is_updated() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (_, sql) in &MIGRATIONS[..14] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        let conv = ConversationId::for_dm(&EmployeeId::new("A"), &EmployeeId::new("B"));
+        conversations::ensure_dm(&conn, &conv, "A", "B", 1).unwrap();
+        let dev = DeviceId::digest(b"d");
+        let msg = EventId::new();
+        messages::insert(
+            &conn,
+            &messages::NewMessage {
+                message_id: &msg,
+                conversation_id: &conv,
+                sender_employee: "A",
+                sender_device: &dev,
+                lamport: 1,
+                created_ms: 1000,
+                text: "hello",
+                mentions_json: "[]",
+                reply_to: None,
+                has_attachments: false,
+                send_state: "stored",
+                received_ms: 1,
+                forwarded_from: None,
+            },
+        )
+        .unwrap();
+        // B gave three, of which the fire was taken back; C gave one; D gave two
+        // and took both back.
+        for (who, emoji, lamport, removed) in [
+            ("B", "👍", 5, 0),
+            ("B", "❤️", 7, 0),
+            ("B", "🔥", 9, 1),
+            ("C", "👍", 3, 0),
+            ("D", "👍", 4, 1),
+            ("D", "🎉", 6, 1),
+        ] {
+            conn.execute(
+                "INSERT INTO reactions (message_id, employee_id, emoji, lamport, created_ms, removed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![msg, who, emoji, lamport, 1000 + lamport, removed],
+            )
+            .unwrap();
+        }
+        for (i, (who, emoji, ts, read)) in [
+            ("B", "👍", 1005, 1),
+            ("B", "❤️", 1007, 0),
+            ("B", "🔥", 1009, 0),
+            ("C", "👍", 1003, 1),
+            ("D", "👍", 1004, 1),
+            ("D", "🎉", 1006, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO notifications (ts_ms, kind, conversation_id, message_id, title, is_read, actor, emoji, dedupe_key)
+                 VALUES (?1, 'reaction', ?2, ?3, '', ?4, ?5, ?6, ?7)",
+                params![ts, conv, msg, read, who, emoji, format!("old-{i}")],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(run(&conn).unwrap(), LATEST_VERSION - 14);
+
+        // The message: one reaction per person, the latest that was not taken back.
+        let shown: Vec<(String, String)> = messages::get(&conn, &msg)
+            .unwrap()
+            .unwrap()
+            .reactions
+            .into_iter()
+            .map(|r| (r.employee_id, r.emoji))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![("C".into(), "👍".into()), ("B".into(), "❤️".into())]
+        );
+        assert_eq!(
+            messages::reaction_in_force(&conn, &msg, "B").unwrap(),
+            Some(("❤️".into(), 1007))
+        );
+        assert_eq!(messages::reaction_in_force(&conn, &msg, "D").unwrap(), None);
+        // Nothing was taken out of the table: an older build reads the same rows.
+        assert_eq!(
+            messages::reactions_given(&conn, &msg, "B").unwrap(),
+            vec!["👍".to_string(), "❤️".to_string()]
+        );
+
+        // The notifications: one per person; B's is the one of the heart (unread,
+        // as it was), D's the newest of the two, C's untouched.
+        let mut left: Vec<(String, String, bool)> = notifications::list(&conn, 10)
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.actor.unwrap(), n.emoji.unwrap(), n.is_read))
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                ("B".into(), "❤️".into(), false),
+                ("C".into(), "👍".into(), true),
+                ("D".into(), "🎉".into(), false),
+            ]
+        );
+        // Running again changes nothing.
+        assert_eq!(run(&conn).unwrap(), 0);
+        assert_eq!(notifications::total(&conn).unwrap(), 3);
+    }
 }

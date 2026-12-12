@@ -322,6 +322,10 @@ export const api = {
      */
     send: (req: T.SendBroadcastRequest) => call<string>("broadcasts_send", { req }),
     status: (conversationId: string) => call<T.BroadcastStatus>("broadcasts_status", { conversationId }),
+    /** Remove one broadcast from this computer's list. Nothing is sent; it does not come back. */
+    remove: (conversationId: string) => call<void>("broadcasts_remove", { conversationId }),
+    /** Remove every broadcast from this computer's list; resolves to how many were removed. */
+    clear: () => call<number>("broadcasts_clear"),
   },
 
   storage: {

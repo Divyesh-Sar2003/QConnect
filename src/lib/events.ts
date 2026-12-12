@@ -26,6 +26,8 @@ export async function subscribeCoreEvents(): Promise<UnlistenFn> {
         net.onConfig(payload.data);
         // The bell follows the reaction-notification preference.
         void useNotificationStore.getState().load();
+        // Automatic clearing may have been switched on: the list is looked at again.
+        void useBroadcastStore.getState().load();
         break;
       case "settings_lock":
         useLockStore.getState().onStatus(payload.data);

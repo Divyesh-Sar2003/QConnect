@@ -51,6 +51,10 @@ pub struct UiConfig {
     /// Folder the user chose for received files. Empty: `Received Files` in the
     /// operating system's Documents folder. Applies to files received from then on.
     pub download_dir: String,
+    /// Remove a broadcast from this computer once it has been here for more than
+    /// twelve hours and has been read (`docs/11` §10). Off unless the user switches
+    /// it on: an existing installation keeps every broadcast.
+    pub broadcast_auto_clear: bool,
 }
 
 impl Default for UiConfig {
@@ -71,6 +75,7 @@ impl Default for UiConfig {
             notify_files: true,
             auto_accept_images: false,
             download_dir: String::new(),
+            broadcast_auto_clear: false,
         }
     }
 }

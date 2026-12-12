@@ -243,10 +243,108 @@ pub fn get(conn: &Connection, conv: &ConversationId) -> Result<Option<BroadcastR
         .optional()?)
 }
 
+/* ------------------------------------------------- removing from this device */
+
+/// A broadcast is removed from this computer automatically once it is older than
+/// this, if the user asked for that and has read it (`docs/11` §10).
+pub const AUTO_CLEAR_AFTER_MS: i64 = 12 * 60 * 60 * 1000;
+
+/// What the automatic clearing needs to know about a broadcast in the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClearCandidate {
+    pub conversation_id: ConversationId,
+    /// Since when it is on this computer: when it was received here, or for one
+    /// this employee sent, when it was sent.
+    pub since_ms: i64,
+    /// Received and not read yet.
+    pub unread: bool,
+}
+
+/// Which of `list` the automatic clearing removes at `now_ms`: nothing while the
+/// switch is off; otherwise every broadcast that has been here for more than twelve
+/// hours and is not unread. An unread broadcast is never removed by itself,
+/// however old it is, so nothing disappears unseen.
+pub fn auto_clear_due(enabled: bool, now_ms: i64, list: &[ClearCandidate]) -> Vec<ConversationId> {
+    if !enabled {
+        return vec![];
+    }
+    list.iter()
+        .filter(|b| !b.unread && now_ms.saturating_sub(b.since_ms) > AUTO_CLEAR_AFTER_MS)
+        .map(|b| b.conversation_id)
+        .collect()
+}
+
+/// Every broadcast still in this device's list, as the automatic clearing sees it.
+pub fn clear_candidates(
+    conn: &Connection,
+    me: Option<&str>,
+) -> Result<Vec<ClearCandidate>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT b.conversation_id, b.sender_employee, b.created_ms, m.received_ms, c.unread_count
+         FROM broadcasts b
+         JOIN conversations c ON c.conversation_id = b.conversation_id
+         LEFT JOIN messages m ON m.message_id = b.conversation_id
+         WHERE NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = b.conversation_id)",
+    )?;
+    let rows = st.query_map([], |r| {
+        let sender: String = r.get(1)?;
+        let created: i64 = r.get(2)?;
+        let received: Option<i64> = r.get(3)?;
+        let mine = me == Some(sender.as_str());
+        Ok(ClearCandidate {
+            conversation_id: r.get(0)?,
+            since_ms: if mine {
+                created
+            } else {
+                received.unwrap_or(created)
+            },
+            unread: !mine && r.get::<_, i64>(4)? > 0,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Remove a broadcast from this device's list. It is hidden here, as a message
+/// deleted "for me" is: its event stays in the log, so synchronization goes on and
+/// receiving it again changes nothing, and nobody is told. Returns whether it was
+/// in the list (false for something that is not a broadcast or is already removed).
+pub fn remove(conn: &Connection, conv: &ConversationId, now_ms: i64) -> Result<bool, StoreError> {
+    if !exists(conn, conv)? {
+        return Ok(false);
+    }
+    Ok(conn.execute(
+        "INSERT OR IGNORE INTO hidden_messages (message_id, conversation_id, hidden_ms) VALUES (?1, ?1, ?2)",
+        params![conv, now_ms],
+    )? > 0)
+}
+
+/// Every broadcast still in this device's list, sent or received.
+pub fn listed(conn: &Connection) -> Result<Vec<ConversationId>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT b.conversation_id FROM broadcasts b
+         WHERE NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = b.conversation_id)",
+    )?;
+    let rows = st.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Whether this broadcast was removed from this device's list.
+pub fn is_removed(conn: &Connection, conv: &ConversationId) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM hidden_messages WHERE message_id = ?1",
+            params![conv],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
 /// Broadcasts this employee has not read yet.
 pub fn unread_total(conn: &Connection) -> Result<u32, StoreError> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM broadcasts b JOIN conversations c ON c.conversation_id = b.conversation_id WHERE c.unread_count > 0",
+        "SELECT COUNT(*) FROM broadcasts b JOIN conversations c ON c.conversation_id = b.conversation_id WHERE c.unread_count > 0
+           AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = b.conversation_id)",
         [],
         |r| r.get::<_, i64>(0),
     )? as u32)
@@ -344,6 +442,92 @@ mod tests {
                 r.get(0)
             })?;
             assert_eq!(left, 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn automatic_clearing_takes_read_broadcasts_older_than_twelve_hours() {
+        let h = 60 * 60 * 1000;
+        let now = 1_000 * h;
+        let b = |since_ms: i64, unread: bool| ClearCandidate {
+            conversation_id: ConversationId::new(),
+            since_ms,
+            unread,
+        };
+        let list = vec![
+            b(now - 12 * h - 1, false), // just past twelve hours, read: goes
+            b(now - 12 * h, false),     // exactly twelve hours: stays
+            b(now - 12 * h + 1, false), // just short of it: stays
+            b(now - 48 * h, true),      // two days old but unread: stays
+            b(now - 48 * h, false),     // two days old, read (or sent): goes
+            b(now + h, false),          // a clock set back: stays
+            b(now, false),              // just arrived: stays
+        ];
+        assert_eq!(
+            auto_clear_due(true, now, &list),
+            vec![list[0].conversation_id, list[4].conversation_id]
+        );
+        // Switched off: nothing, whatever is in the list.
+        assert!(auto_clear_due(false, now, &list).is_empty());
+        assert!(auto_clear_due(true, now, &[]).is_empty());
+        // Later the ones that were too young have their turn; the unread one never.
+        let later = auto_clear_due(true, now + 14 * h, &list);
+        assert_eq!(later.len(), 6);
+        assert!(!later.contains(&list[3].conversation_id));
+    }
+
+    #[test]
+    fn a_removed_broadcast_leaves_the_list_and_nothing_else() {
+        let s = Store::open_in_memory().unwrap();
+        s.with_tx(|c| {
+            let dev = DeviceId::digest(b"sender");
+            let mut ids = vec![];
+            for (i, sender) in ["QT-A", "QT-B"].into_iter().enumerate() {
+                let conv = ConversationId::new();
+                create_shell(c, &conv, KIND_ALL, 10)?;
+                create(
+                    c,
+                    &NewBroadcast {
+                        conversation_id: &conv,
+                        audience: AUDIENCE_EVERYONE,
+                        departments_json: "[]",
+                        sender_employee: sender,
+                        sender_device: &dev,
+                        recipients: &["QT-C".to_string()],
+                        directory_version: 1,
+                        created_ms: 100 + i as u64,
+                        lamport: 1,
+                    },
+                )?;
+                ids.push(conv);
+            }
+            // The second one was received by QT-A and is unread.
+            c.execute(
+                "UPDATE conversations SET unread_count = 1 WHERE conversation_id = ?1",
+                params![ids[1]],
+            )?;
+            let seen = clear_candidates(c, Some("QT-A"))?;
+            assert_eq!(seen.len(), 2);
+            let of = |id: &ConversationId| seen.iter().find(|x| &x.conversation_id == id).unwrap();
+            assert!(!of(&ids[0]).unread, "one's own is never unread");
+            assert_eq!(of(&ids[0]).since_ms, 100, "sent: the time it was sent");
+            assert!(of(&ids[1]).unread);
+            assert_eq!(unread_total(c)?, 1);
+
+            // Not a broadcast: nothing happens.
+            assert!(!remove(c, &ConversationId::new(), 5)?);
+            assert!(remove(c, &ids[1], 5)?);
+            assert!(!remove(c, &ids[1], 6)?, "already removed");
+            assert!(is_removed(c, &ids[1])? && !is_removed(c, &ids[0])?);
+            assert_eq!(listed(c)?, vec![ids[0]]);
+            assert_eq!(list(c, 10)?.len(), 1);
+            assert_eq!(clear_candidates(c, Some("QT-A"))?.len(), 1);
+            assert_eq!(unread_total(c)?, 0);
+            // The broadcast itself, its recipients and its members are still stored.
+            assert!(exists(c, &ids[1])? && get(c, &ids[1])?.is_some());
+            assert_eq!(recipients(c, &ids[1])?.len(), 1);
             Ok(())
         })
         .unwrap();

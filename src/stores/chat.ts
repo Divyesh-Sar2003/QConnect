@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api, errorMessage } from "../lib/ipc";
 import { listChange, orderConversations, unreadTotal } from "../lib/chatList";
+import { chooseReaction } from "../lib/reactions";
 import type {
   ConnectedPeer,
   ConversationView,
@@ -65,6 +66,12 @@ interface ChatState {
   setPinned: (conversationId: string, pinned: boolean) => Promise<void>;
   setMuted: (conversationId: string, muted: boolean) => Promise<void>;
   deleteChat: (conversationId: string) => Promise<void>;
+  /**
+   * Choose an emoji on a message: one reaction per person, so another emoji takes
+   * the place of the one before and the same one again takes it back (docs/11 §10).
+   * Shown at once; the core's answer confirms it or puts back what was there.
+   */
+  react: (conversationId: string, messageId: string, emoji: string, me: string | null) => Promise<void>;
 
   onMessagesChanged: (conversationId: string) => void;
   onTyping: (conversationId: string, employeeId: string, typing: boolean) => void;
@@ -297,6 +304,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set({ error: errorMessage(e) });
     }
     await get().reloadList();
+  },
+
+  react: async (conversationId, messageId, emoji, me) => {
+    const before = get().messages[conversationId]?.find((m) => m.message_id === messageId);
+    const { remove, reactions } = chooseReaction(before?.reactions ?? [], me, emoji);
+    if (before) {
+      set((s) => ({
+        messages: {
+          ...s.messages,
+          [conversationId]: (s.messages[conversationId] ?? []).map((m) =>
+            m.message_id === messageId ? { ...m, reactions } : m,
+          ),
+        },
+      }));
+    }
+    try {
+      await api.messages.react(conversationId, messageId, emoji, remove);
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      // What the store really holds, in place of the guess.
+      await get().refresh(conversationId);
+    }
   },
 
   onMessagesChanged: (conversationId) => {

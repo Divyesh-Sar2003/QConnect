@@ -2,6 +2,7 @@ import { clsx } from "clsx";
 import { memo, useState } from "react";
 import { Bookmark, Check, CheckCheck, Clock, CornerUpLeft, Forward, MoreHorizontal, Pencil, SmilePlus, Trash2 } from "lucide-react";
 import { formatTime } from "../../lib/format";
+import { groupReactions, myReaction, reactionChipTitle } from "../../lib/reactions";
 import type { MessageRow } from "../../lib/types";
 import { EmojiPicker, QUICK_REACTIONS } from "./EmojiPicker";
 import { DeletionProgress } from "./DeletionProgress";
@@ -18,7 +19,11 @@ export interface BubbleActions {
   /** Show the earlier texts of an edited message. */
   onHistory: (m: MessageRow) => void;
   onDelete: (m: MessageRow) => void;
-  onReact: (m: MessageRow, emoji: string, remove: boolean) => void;
+  /**
+   * Choose an emoji: a person has one reaction on a message, so it takes the place
+   * of their earlier one, and the same emoji again takes it back.
+   */
+  onReact: (m: MessageRow, emoji: string) => void;
   /** Put the message into Saved Messages, or take it out. */
   onSave: (m: MessageRow) => void;
   /**
@@ -108,16 +113,6 @@ function selectionInside(el: Element | null): string | null {
   return sel.toString();
 }
 
-function groupReactions(m: MessageRow): { emoji: string; who: string[] }[] {
-  const out: { emoji: string; who: string[] }[] = [];
-  for (const r of m.reactions) {
-    const g = out.find((x) => x.emoji === r.emoji);
-    if (g) g.who.push(r.employee_id);
-    else out.push({ emoji: r.emoji, who: [r.employee_id] });
-  }
-  return out;
-}
-
 export const MessageBubble = memo(function MessageBubble({
   m,
   mine,
@@ -165,7 +160,9 @@ export const MessageBubble = memo(function MessageBubble({
   const [picker, setPicker] = useState(false);
   const [pickerUp, setPickerUp] = useState(false);
   const deleted = m.deleted_ms != null;
-  const reactions = groupReactions(m);
+  const reactions = groupReactions(m.reactions, me);
+  // This employee's own reaction: highlighted wherever it can be chosen.
+  const own = myReaction(m.reactions, me);
   // Swipe to reply: a message is pulled towards the free side of the conversation.
   const toward = mine ? -1 : 1;
   const swipe = useSwipeReply(canReply && !deleted && !editing, toward, () => actions.onReply(m));
@@ -236,21 +233,22 @@ export const MessageBubble = memo(function MessageBubble({
               <button
                 key={e}
                 type="button"
-                title={`React ${e}`}
-                onClick={() =>
-                  actions.onReact(
-                    m,
-                    e,
-                    m.reactions.some((r) => r.emoji === e && r.employee_id === me),
-                  )
+                title={
+                  own === e ? `Your reaction ${e} · click to take it back` : own ? `React ${e} instead of ${own}` : `React ${e}`
                 }
-                className="h-7 w-7 rounded-md text-[15px] grid place-items-center hover:bg-[var(--surface-2)]"
+                aria-pressed={own === e}
+                data-own-reaction={own === e || undefined}
+                onClick={() => actions.onReact(m, e)}
+                className={clsx(
+                  "h-7 w-7 rounded-md text-[15px] grid place-items-center",
+                  own === e ? "bg-brand-500/20 ring-1 ring-brand-500/50" : "hover:bg-[var(--surface-2)]",
+                )}
               >
                 {e}
               </button>
             ))}
             <IconButton
-              title="More reactions"
+              title={own ? "Choose another reaction" : "More reactions"}
               onClick={() => {
                 // Open towards the side of the window that has room for it.
                 const at = document.querySelector(`[data-mid="${m.message_id}"]`)?.getBoundingClientRect().top ?? 0;
@@ -307,11 +305,8 @@ export const MessageBubble = memo(function MessageBubble({
                   onClose={() => setPicker(false)}
                   onPick={(e) => {
                     setPicker(false);
-                    actions.onReact(
-                      m,
-                      e,
-                      m.reactions.some((r) => r.emoji === e && r.employee_id === me),
-                    );
+                    // The one already given takes it back; any other replaces it.
+                    actions.onReact(m, e);
                   }}
                 />
               </div>
@@ -417,13 +412,15 @@ export const MessageBubble = memo(function MessageBubble({
         {reactions.length > 0 && (
           <div className={clsx("flex flex-wrap gap-1 mt-1", mine && "justify-end")}>
             {reactions.map((r) => {
-              const iReacted = r.who.includes(me);
+              const iReacted = r.mine;
               return (
                 <button
                   key={r.emoji}
                   type="button"
-                  title={r.who.map(nameOf).join(", ")}
-                  onClick={() => actions.onReact(m, r.emoji, iReacted)}
+                  title={reactionChipTitle(r, nameOf)}
+                  aria-pressed={iReacted}
+                  data-own-reaction={iReacted || undefined}
+                  onClick={() => actions.onReact(m, r.emoji)}
                   className={clsx(
                     "h-6 px-1.5 rounded-full border text-[12.5px] flex items-center gap-1",
                     iReacted

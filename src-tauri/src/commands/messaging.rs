@@ -561,6 +561,25 @@ pub async fn broadcasts_status(
         .map_err(err)
 }
 
+/// Remove one broadcast from this computer's list. Nothing is sent.
+#[tauri::command]
+pub async fn broadcasts_remove(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .broadcast_remove(&conversation_id)
+        .await
+        .map_err(err)
+}
+
+/// Remove every broadcast from this computer's list; returns how many.
+#[tauri::command]
+pub async fn broadcasts_clear(state: State<'_, CoreState>) -> Result<u32, String> {
+    state.0.broadcasts_clear().await.map_err(err)
+}
+
 /// Create a department channel; returns its id. Needs the channel permission.
 #[tauri::command]
 pub async fn channels_create(

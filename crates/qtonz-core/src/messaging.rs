@@ -620,6 +620,9 @@ impl AppCore {
         Ok(())
     }
 
+    /// React to a message with `emoji`, or take that reaction back (`remove`).
+    /// A person has one reaction on a message: a new one takes the place of the
+    /// one before.
     pub async fn react(
         &self,
         conversation_id: &str,
@@ -627,19 +630,54 @@ impl AppCore {
         emoji: &str,
         remove: bool,
     ) -> anyhow::Result<()> {
-        let body = Reaction {
-            message_id: Self::parse_msg(message_id)?,
-            emoji: emoji.trim().to_string(),
+        let conv = Self::parse_conv(conversation_id)?;
+        let id = Self::parse_msg(message_id)?;
+        let emoji = emoji.trim().to_string();
+        // One reaction per person and message (`docs/11` §10). Every device works
+        // that out by itself from the events it holds, so the rule does not depend
+        // on what is written here. All the same, what this employee had on the
+        // message before is taken back explicitly: a build from before the rule
+        // shows every emoji that was added and not removed, and with these
+        // removals it shows the same single reaction as everybody else. Taking
+        // one's reaction back removes the others too, so that an older one hidden
+        // behind it does not come forward. The removals are written first and the
+        // new reaction last, with the highest Lamport value: in whatever order
+        // they arrive, the outcome is the new emoji alone.
+        let mut earlier: Vec<String> = match self.employee_id() {
+            Some(me) => {
+                self.store
+                    .run(move |c| messages::reactions_given(c, &id, me.as_str()))
+                    .await?
+            }
+            None => vec![],
         };
+        earlier.retain(|e| *e != emoji);
+        for old in earlier {
+            let body = cbor::encode(&Reaction {
+                message_id: id,
+                emoji: old,
+            })?;
+            // Sent on like any event, but the interface is told once, at the end:
+            // it would otherwise show the message for a moment with no reaction.
+            let authored = self
+                .sync_run(move |s| s.author(conv, EventKind::ReactionRemoved, body))
+                .await?;
+            for d in &authored.targets {
+                self.drain_queue(*d).await;
+            }
+        }
         let kind = if remove {
             EventKind::ReactionRemoved
         } else {
             EventKind::ReactionAdded
         };
         self.author(
-            Self::parse_conv(conversation_id)?,
+            conv,
             kind,
-            cbor::encode(&body)?,
+            cbor::encode(&Reaction {
+                message_id: id,
+                emoji,
+            })?,
         )
         .await?;
         Ok(())

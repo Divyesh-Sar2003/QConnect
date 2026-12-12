@@ -6,6 +6,7 @@ import { FolderOpen, Moon, MonitorCog, Sun } from "lucide-react";
 import { PageHeader } from "../components/layout/PageHeader";
 import { Button, Section, Toggle } from "../components/ui";
 import { api, errorMessage } from "../lib/ipc";
+import { AUTO_CLEAR_DESCRIPTION, AUTO_CLEAR_HOURS } from "../lib/broadcastClear";
 import { playSound } from "../lib/sounds";
 import type { ReceivedDirInfo, Theme, UiConfig } from "../lib/types";
 import { useNetworkStore } from "../stores/network";
@@ -249,6 +250,16 @@ export function SettingsPage() {
               checked={ui?.auto_accept_images ?? false}
               disabled={off}
               onChange={(v) => setUi({ auto_accept_images: v })}
+            />
+          </Section>
+
+          <Section title="Broadcasts" description="What is kept on the Broadcast screen of this computer.">
+            <Toggle
+              label={`Clear broadcasts after ${AUTO_CLEAR_HOURS} hours`}
+              description={AUTO_CLEAR_DESCRIPTION}
+              checked={ui?.broadcast_auto_clear ?? false}
+              disabled={off}
+              onChange={(v) => setUi({ broadcast_auto_clear: v })}
             />
           </Section>
         </div>

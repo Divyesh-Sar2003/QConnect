@@ -111,6 +111,8 @@ macro_rules! command_list {
             commands::messaging::messages_delete_for_me,
             commands::messaging::messages_deletion_status,
             commands::messaging::broadcasts_status,
+            commands::messaging::broadcasts_remove,
+            commands::messaging::broadcasts_clear,
             $($admin)*
         ]
     };

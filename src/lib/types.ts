@@ -102,6 +102,11 @@ export interface UiConfig {
   auto_accept_images: boolean;
   /** Folder the user chose for received files; empty: Documents/Received Files. */
   download_dir: string;
+  /**
+   * Remove a broadcast from this computer once it has been here for more than
+   * twelve hours and has been read. Off unless the user switches it on.
+   */
+  broadcast_auto_clear: boolean;
 }
 
 export interface LoggingConfig {
@@ -650,6 +655,8 @@ export interface NotificationView {
   message_text: string | null;
   message_deleted: boolean;
   message_has_files: boolean;
+  /** The message, or the broadcast, was removed from this computer: nothing to go to. */
+  message_hidden: boolean;
   /** The beginning of the message as it reads now; `null` if deleted or gone. */
   excerpt: string | null;
 }
@@ -963,6 +970,7 @@ export interface GroupNotice {
   text: string | null;
 }
 
+/** One person's reaction on a message. A person has at most one (docs/11 §10). */
 export interface ReactionRow {
   employee_id: string;
   emoji: string;

@@ -9,9 +9,18 @@ use ts_rs::TS;
 
 pub const KIND_REACTION: &str = "reaction";
 
-/// Record that `actor` reacted with `emoji` to a message of this employee. Returns
-/// whether a notification was created: `false` when this reaction has notified before
-/// (the same event again, a rebuilt view, or the reaction taken back and given again).
+/// Bring the notification about `actor`'s reaction to a message of this employee in
+/// line with the reaction that is in force (`emoji`, given at `ts_ms`).
+///
+/// A person has one reaction on a message, so there is one notification per person
+/// and message. If there is one already it is made to show `emoji` and nothing is
+/// announced again, whether it was read or not: replacing a thumbs-up by a heart is
+/// the same piece of news, corrected. (Rows from before that rule, one per emoji,
+/// are folded into the oldest.) Without one, a notification is created if `create`
+/// says that there is something new to tell.
+///
+/// Returns whether a notification was created.
+#[allow(clippy::too_many_arguments)]
 pub fn record_reaction(
     conn: &Connection,
     conv: &ConversationId,
@@ -20,8 +29,28 @@ pub fn record_reaction(
     emoji: &str,
     ts_ms: i64,
     already_read: bool,
+    create: bool,
 ) -> Result<bool, StoreError> {
-    let key = format!("reaction:{message}:{actor}:{emoji}");
+    let existing: Option<i64> = conn.query_row(
+        "SELECT MIN(id) FROM notifications WHERE kind = 'reaction' AND message_id = ?1 AND actor = ?2",
+        params![message, actor],
+        |r| r.get(0),
+    )?;
+    if let Some(id) = existing {
+        conn.execute(
+            "DELETE FROM notifications WHERE kind = 'reaction' AND message_id = ?1 AND actor = ?2 AND id != ?3",
+            params![message, actor, id],
+        )?;
+        conn.execute(
+            "UPDATE notifications SET emoji = ?2, ts_ms = ?3 WHERE id = ?1 AND emoji IS NOT ?2",
+            params![id, emoji, ts_ms],
+        )?;
+        return Ok(false);
+    }
+    if !create {
+        return Ok(false);
+    }
+    let key = format!("reaction:{message}:{actor}");
     Ok(conn.execute(
         "INSERT OR IGNORE INTO notifications (ts_ms, kind, conversation_id, message_id, title, body, is_read, actor, emoji, dedupe_key)
          VALUES (?1, 'reaction', ?2, ?3, '', NULL, ?4, ?5, ?6, ?7)",
@@ -40,15 +69,15 @@ pub fn last_id(conn: &Connection) -> Result<i64, StoreError> {
 }
 
 /// Close a step that started at `mark`: a reaction notification created in it whose
-/// reaction has, by the end of the same step, already been taken back is dropped
-/// (the employee would be told about something that is no longer there). Returns
-/// the number of notifications the step leaves behind.
+/// person has, by the end of the same step, no reaction left on that message is
+/// dropped (the employee would be told about something that is no longer there).
+/// Returns the number of notifications the step leaves behind.
 pub fn settle_since(conn: &Connection, mark: i64) -> Result<usize, StoreError> {
     conn.execute(
-        "DELETE FROM notifications WHERE id > ?1 AND kind = 'reaction' AND EXISTS (
+        "DELETE FROM notifications WHERE id > ?1 AND kind = 'reaction' AND NOT EXISTS (
              SELECT 1 FROM reactions r
              WHERE r.message_id = notifications.message_id AND r.employee_id = notifications.actor
-               AND r.emoji = notifications.emoji AND r.removed = 1)",
+               AND r.removed = 0)",
         params![mark],
     )?;
     Ok(conn.query_row(
@@ -108,13 +137,17 @@ pub struct NotificationRow {
     pub message_deleted: bool,
     /// The message carries files.
     pub message_has_files: bool,
+    /// The message was removed from this computer (deleted "for me", its chat
+    /// deleted here, or a broadcast cleared): there is nothing to go to.
+    pub message_hidden: bool,
 }
 
 /// Newest first.
 pub fn list(conn: &Connection, limit: u32) -> Result<Vec<NotificationRow>, StoreError> {
     let mut st = conn.prepare(
         "SELECT n.id, n.ts_ms, n.kind, n.conversation_id, n.message_id, n.actor, n.emoji, n.is_read,
-                c.kind, c.title, m.text, m.deleted_ms IS NOT NULL, COALESCE(m.has_attachments, 0)
+                c.kind, c.title, m.text, m.deleted_ms IS NOT NULL, COALESCE(m.has_attachments, 0),
+                EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = n.message_id)
          FROM notifications n
          LEFT JOIN conversations c ON c.conversation_id = n.conversation_id
          LEFT JOIN messages m ON m.message_id = n.message_id
@@ -135,6 +168,7 @@ pub fn list(conn: &Connection, limit: u32) -> Result<Vec<NotificationRow>, Store
             message_text: r.get(10)?,
             message_deleted: r.get::<_, Option<i64>>(11)?.unwrap_or(0) != 0,
             message_has_files: r.get::<_, i64>(12)? != 0,
+            message_hidden: r.get::<_, i64>(13)? != 0,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -146,24 +180,37 @@ mod tests {
     use crate::Store;
 
     #[test]
-    fn a_reaction_notifies_once_and_read_state_is_kept() {
+    fn a_reaction_notifies_once_per_person_and_read_state_is_kept() {
         let s = Store::open_in_memory().unwrap();
         s.with_tx(|c| {
             let conv = ConversationId::new();
             let msg = EventId::new();
-            assert!(record_reaction(c, &conv, &msg, "QT-B", "👍", 100, false)?);
+            assert!(record_reaction(
+                c, &conv, &msg, "QT-B", "👍", 100, false, true
+            )?);
             assert!(
-                !record_reaction(c, &conv, &msg, "QT-B", "👍", 200, false)?,
+                !record_reaction(c, &conv, &msg, "QT-B", "👍", 200, false, true)?,
                 "same reaction"
             );
-            assert!(
-                record_reaction(c, &conv, &msg, "QT-B", "🔥", 300, false)?,
-                "another emoji"
+            // Another emoji of the same person replaces what the notification
+            // shows: no second one, and what was unread stays unread.
+            assert!(!record_reaction(
+                c, &conv, &msg, "QT-B", "🔥", 300, false, true
+            )?);
+            let all = list(c, 10)?;
+            assert_eq!(all.len(), 1);
+            assert_eq!(
+                (all[0].emoji.as_deref(), all[0].ts_ms, all[0].is_read),
+                (Some("🔥"), 300, false)
             );
             assert!(
-                record_reaction(c, &conv, &msg, "QT-C", "👍", 400, false)?,
+                record_reaction(c, &conv, &msg, "QT-C", "👍", 400, false, true)?,
                 "another person"
             );
+            // Nothing to create when the caller has nothing new to tell.
+            assert!(!record_reaction(
+                c, &conv, &msg, "QT-D", "👍", 450, false, false
+            )?);
             assert!(record_reaction(
                 c,
                 &conv,
@@ -171,26 +218,50 @@ mod tests {
                 "QT-B",
                 "👍",
                 50,
+                true,
                 true
             )?);
-            assert_eq!((total(c)?, unread_count(c)?), (4, 3));
+            assert_eq!((total(c)?, unread_count(c)?), (3, 2));
             let all = list(c, 10)?;
-            assert_eq!(all.len(), 4);
             assert_eq!(all[0].actor.as_deref(), Some("QT-C"), "newest first");
             assert_eq!(all[0].emoji.as_deref(), Some("👍"));
-            assert!(all[3].is_read);
+            assert!(all[2].is_read);
             // The conversation and the message are not on this device: still listed.
             assert!(all[0].conversation_kind.is_none() && all[0].message_text.is_none());
+            assert!(!all[0].message_hidden);
 
             assert_eq!(mark_read(c, Some(all[0].id))?, 1);
             assert_eq!(mark_read(c, Some(all[0].id))?, 0);
-            assert_eq!(unread_count(c)?, 2);
-            // Reading it and then seeing the same reaction again does not bring it back.
-            assert!(!record_reaction(c, &conv, &msg, "QT-C", "👍", 900, false)?);
-            assert_eq!(unread_count(c)?, 2);
-            assert_eq!(mark_read(c, None)?, 2);
+            assert_eq!(unread_count(c)?, 1);
+            // Reading it and then seeing the same reaction again, or another emoji
+            // in its place, does not bring it back.
+            assert!(!record_reaction(
+                c, &conv, &msg, "QT-C", "👍", 900, false, true
+            )?);
+            assert!(!record_reaction(
+                c, &conv, &msg, "QT-C", "❤️", 950, false, true
+            )?);
+            assert_eq!(unread_count(c)?, 1);
+            assert_eq!(list(c, 10)?[0].emoji.as_deref(), Some("❤️"));
+            assert_eq!(mark_read(c, None)?, 1);
             assert_eq!(unread_count(c)?, 0);
             assert_eq!(list(c, 2)?.len(), 2);
+
+            // Rows from before the rule, one per emoji of the same person, are
+            // folded into the oldest when the reaction is next looked at.
+            let old = EventId::new();
+            for (emoji, key) in [("👍", "k1"), ("🎉", "k2")] {
+                c.execute(
+                    "INSERT INTO notifications (ts_ms, kind, conversation_id, message_id, title, is_read, actor, emoji, dedupe_key)
+                     VALUES (10, 'reaction', ?1, ?2, '', 0, 'QT-B', ?3, ?4)",
+                    params![conv, old, emoji, key],
+                )?;
+            }
+            assert_eq!(total(c)?, 5);
+            assert!(!record_reaction(
+                c, &conv, &old, "QT-B", "🎉", 20, false, true
+            )?);
+            assert_eq!(total(c)?, 4);
             Ok(())
         })
         .unwrap();

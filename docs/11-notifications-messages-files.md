@@ -1012,6 +1012,147 @@ file alone while another request still needs it.
 | Mark on received files | `crates/qtonz-core/src/received.rs` (`mark_received_from_elsewhere`) |
 | Interface | `src/components/chat/AttachmentView.tsx` (transfer by file and message), `GroupPanel.tsx` (who may change a channel) |
 
+## 10. One reaction per person; clearing the Broadcast screen (stage 10)
+
+(There is no §9: stage 9 was the on-screen check, recorded under Progress.)
+
+### One reaction per person and message
+
+**What the reader sees.** On any message — direct, group, channel, broadcast,
+Notes to Self — a person has one reaction. Choosing another emoji puts it in the
+place of the one before; choosing the same one again takes it back. One's own
+reaction is highlighted in the chips under the message and in the row of quick
+reactions over it (and on a broadcast card); the tooltips say "click to take
+yours back" / "React 🔥 instead of 👍". The change is shown at once and
+confirmed by the core. The count beside each emoji is the number of people.
+
+**The rule, and where it is decided.** No new event kind and no change to the
+protocol (version 5): reactions are still `ReactionAdded` / `ReactionRemoved`.
+
+- The `reactions` table keeps what it kept: one row per (message, employee,
+  emoji), each decided by its own last-writer-wins rule on `(lamport,
+  created_ms)`, a removal winning a tie. That part never depended on the order
+  of arrival.
+- **Which row counts is worked out when the rows are read**
+  (`messages::REACTION_IN_FORCE`): of the rows of one employee on one message
+  that are not removed, the one with the highest `(lamport, created_ms, emoji)`
+  is in force; the others count as removed. In words: the latest reaction given
+  that was not taken back by a later removal of the same emoji.
+- Because it is a function of rows that are themselves independent of the
+  order of arrival, every device shows the same single reaction for the same
+  events, whatever build wrote them and in whatever order they came, also after
+  a view is rebuilt from the log (the rebuild fills the same rows). There is one
+  place that reads reactions for display, `messages::load_reactions`, and
+  everything goes through it (chat, search, broadcast list and status).
+- **Existing data** needs no change for the same reason: a message that
+  carries several reactions of one person shows the winning one from the first
+  start of this version. The rows stay as the events wrote them.
+- **What the core writes** (`AppCore::react`): before the new reaction, a
+  `ReactionRemoved` for every other emoji of this employee on that message that
+  still stands; then the `ReactionAdded`, last and with the highest Lamport
+  value. Taking the reaction back removes the others too. So a build from
+  before the rule, which shows every emoji not removed, ends with the same
+  picture. The order of arrival does not matter: the new emoji alone wins
+  already, and the removals only tidy up. The interface is told once, after the
+  last event, so the message is never shown for a moment without a reaction.
+
+**Notifications.** One entry per person and message (it was one per person,
+message and emoji). The entry shows the reaction in force. Replacing 👍 by ❤️
+corrects the entry there is and announces nothing again — no second popup, no
+second bell count — whether it had been read or not; a read entry stays read.
+A reaction given and taken back within one step still tells nobody; a reaction
+replaced within one step is announced once, as it stands at the end. When a
+person takes their reaction back later, the entry stays in the history as it
+last read (as before). The popup takes its text from the same record, so it and
+the history say the same. Migration **0015** folds the entries an installation
+already has into one per person and message (the one of the reaction in force,
+otherwise the newest) and makes it show the reaction in force.
+
+### Stated, not hidden (reactions)
+
+- **The tie-break is the emoji, not the event id.** The rows do not record
+  which event wrote them. Two reactions of one person with the same Lamport
+  value and the same millisecond (two computers of one employee, neither having
+  heard of the other) are decided by comparing the emoji text; every device
+  decides the same.
+- **Events of an older build, with nothing removed in between:** if the
+  latest is taken back, the one given before it is in force again (👍, then ❤️,
+  then ❤️ removed: 👍). That is what "the latest that was not taken back" says,
+  and what the older build shows too. This build never leaves such a row
+  behind: it removes them all.
+- An older build still lets its own user add several; those people see several
+  on their own computer and one on every updated computer.
+- A replacement is two or more events instead of one; they are queued and
+  delivered like any others.
+- A popup for a changed reaction is never shown a second time, also when the
+  first one was read long ago.
+
+### Clearing the Broadcast screen
+
+**What the reader sees.**
+
+- **Remove from this computer** on every broadcast card (it was "Remove for
+  me"), with a confirmation.
+- **Clear** in the header of the Broadcast screen: a confirmation that says how
+  many broadcasts will be removed and, if any are unread, how many of them;
+  grey while the list is empty.
+- **Clear after 12 hours**, a switch in the same header and under Settings ▸
+  Broadcasts. Off unless the user switches it on.
+- Every confirmation says the same: only this computer is affected, nothing is
+  sent, everyone else keeps their copy, it does not come back, and files
+  received through it stay in Received Files.
+
+**Rules.**
+
+| Rule | Where |
+|---|---|
+| Removing is local: the broadcast's one message is put into `hidden_messages` (the "delete for me" table); no event is written or removed, nothing is queued | `repo/broadcasts.rs` (`remove`), `broadcasts.rs` (`remove_broadcasts`) |
+| It does not come back: the list leaves out what is hidden, and receiving the event again, a reaction, a read marker or an offer changes nothing about that | `repo/broadcasts.rs` (`list`) |
+| Sent and received alike | the same function |
+| Unread counts drop: the conversation's count is recomputed without hidden messages, and the rail and the task bar count the list | `messages::recompute_unread`; `stores/broadcasts.ts` |
+| Automatic clearing: only with `ui.broadcast_auto_clear` on; a broadcast that has been on this computer for **more than** 12 hours and is **not unread**. "On this computer since": the time it was received here; for one this employee sent, the time it was sent. An unread broadcast is never removed by itself, however old | `repo/broadcasts.rs` (`auto_clear_due`, pure; `clear_candidates`) |
+| When it is looked at: at start, every 10 minutes while the application runs (also in the tray), and whenever the list is loaded | `broadcasts.rs` (`spawn_broadcast_auto_clear`, `broadcasts`) |
+| The switch is a personal preference (`UiConfig.broadcast_auto_clear`, absent in an existing settings file = off), saved without an administrator session | `config.rs`; `lock::merge_unprivileged` |
+| Files stay: Received Files lists a file whatever became of its message | `attachments::received` (unchanged) |
+
+**What refers to a removed broadcast.** The broadcast is still stored, so its
+status, reactions and read markers keep being applied. A notification about it
+(somebody reacted to a broadcast one sent and has since cleared) is still
+recorded and shown; `NotificationRow.message_hidden` tells the history, which
+says "The broadcast was removed from this computer" and does not navigate. A
+click on a popup leads to the Broadcast screen, which says "That broadcast was
+removed from this computer…" instead of showing nothing.
+
+### Stated, not hidden (broadcasts)
+
+- **There is no way to bring a removed broadcast back** on that computer.
+- "Clear" removes every broadcast on this computer, whatever filter or search
+  is on, including ones beyond the 500 the screen lists.
+- A sender who clears a broadcast can no longer open its details (who has it,
+  who read it) or delete it for everyone from that computer.
+- Removing an unread broadcast by hand means the sender is never told that it
+  was read.
+- Automatic clearing waits for the 10-minute look: a broadcast goes up to ten
+  minutes after its twelve hours, sooner if the list is loaded.
+- The twelve hours are by this computer's clock; a clock set back delays it.
+- Reactions to a cleared broadcast one sent are still announced.
+
+### Where it is
+
+| Part | File |
+|---|---|
+| The reaction in force, the rows an older build shows | `crates/qtonz-store/src/repo/messages.rs` (`REACTION_IN_FORCE`, `reaction_in_force`, `reactions_given`, `load_reactions`) |
+| Notifications: one per person and message, the step rule, `message_hidden` | `crates/qtonz-store/src/repo/notifications.rs` (`record_reaction`, `settle_since`, `list`); `crates/qtonz-sync/src/apply.rs` |
+| Migration | `migrations/0015_one_reaction.sql` |
+| Writing a reaction | `crates/qtonz-core/src/messaging.rs` (`react`) |
+| Choosing, grouping, tooltips, and their test | `src/lib/reactions.ts`, `reactions.test.ts` |
+| Interface (reactions) | `MessageBubble.tsx`, `ChatPane.tsx`, `stores/chat.ts` (`react`), `BroadcastsView.tsx`, `stores/broadcasts.ts` (`react`) |
+| Removing, the due decision | `crates/qtonz-store/src/repo/broadcasts.rs` (`remove`, `listed`, `is_removed`, `auto_clear_due`, `clear_candidates`, `AUTO_CLEAR_AFTER_MS`) |
+| Operations, the timer | `crates/qtonz-core/src/broadcasts.rs` (`broadcast_remove`, `broadcasts_clear`, `broadcasts_auto_clear_at`, `spawn_broadcast_auto_clear`); `config.rs` |
+| Commands (common list) | `broadcasts_remove(conversation_id)`, `broadcasts_clear()` → number removed |
+| Confirmation wording, and its test | `src/lib/broadcastClear.ts`, `broadcastClear.test.ts` |
+| Interface (clearing) | `BroadcastsView.tsx`, `components/broadcast/ClearBroadcastsDialog.tsx`, `SettingsPage.tsx`, `NotificationsView.tsx`, `stores/broadcasts.ts`, `lib/events.ts` |
+
 ## Progress
 
 ### Stage 2 — 12 December 2026
@@ -1302,3 +1443,35 @@ logo inside the application. The loading screen shows the logo, the name and a
 loading bar only; a failed start still shows its reason. Seen on screen: the
 loading screen from 0.8 s to 5.7 s after start with no step list, the logo in the
 rail and on the sign-up screen, and the new icon inside both built programs.
+
+### Stage 10 — 13 December 2026
+
+**Automated.** `cargo fmt`, `cargo clippy -D warnings` (workspace, and the shell
+with `--features admin`) clean; 366 Rust tests pass, 1 ignored; 105 frontend
+tests pass; `tsc` clean; both frontends build. No new event kind; the protocol
+version stays 5; migration 0015. New and changed tests:
+
+| Test | What it proves |
+|---|---|
+| `one_reaction_per_person_whatever_order_the_events_arrive_in` (sync, six devices in a group) | an older build's events (👍, ❤️ with no removal between, 🔥 given and taken back) handed to five devices in five different orders, one by one and as one batch: every device shows ❤️ alone, the same after its view is rebuilt from the log, and only the author of the message is told, once; this build's replacement (removals, then 🎉) in five orders: 🎉 alone everywhere, announced to nobody again, and no other row left standing; another person's reaction counts beside it; the same emoji again leaves none; two rows with equal Lamport value and time written in opposite orders give the same answer |
+| `replacing_a_reaction_leaves_one_notification` (sync) | the heart arriving before the thumbs-up it replaced, the written order, and all three events in one step: one notification each, showing the heart, unread; given and taken back (also replaced and taken back) within one step: none; changed after it was read: corrected and still read |
+| `a_reaction_notifies_the_author_of_the_message_exactly_once`, `emoji_sequences_round_trip_as_plain_unicode` (sync, changed) | another emoji of the same person corrects the entry instead of adding one; each emoji in turn is the one reaction, code point for code point, and taking the last back brings the one before forward (older build's events) |
+| `several_reactions_of_one_person_become_one_when_the_database_is_updated` (store) | a schema-14 database with several reactions and notifications per person: after the update one reaction per person is shown, the rows are untouched, one notification per person is left (the one in force, or the newest), and a second run changes nothing |
+| `a_reaction_notifies_once_per_person_and_read_state_is_kept` (store) | one entry per person and message; another emoji corrects it; read stays read; old entries are folded |
+| `a_person_has_one_reaction_on_a_message` (core, two devices, one restart) | replace is shown at once and reaches the other device; exactly `ReactionRemoved` + `ReactionAdded` are written; the rows an older build shows are the one emoji; the same emoji takes it back; two emojis written the old way show the later one, choosing the hidden one makes it the only row, and taking the shown one back leaves none; each person has their own; the same in Notes to Self and on a broadcast; the same after a restart |
+| `reaction_notifications_history_preferences_and_toast` (core, changed) | a changed reaction: one entry, the popup text and the history agree, nothing announced after it was read |
+| `clearing_broadcasts_is_local_and_never_takes_an_unread_one_by_itself` (core, three devices, one restart) | switch off: nothing goes at +100 h; the switch passes `merge_unprivileged`; on: nothing unread goes at +100 h, a read one stays at +11 h and goes at +13 h; the interface is told; the event log and the queue are as before and the sender and the third device keep all three, the sender still knowing it was read; the received file stays listed and on disk; an unread one removed by hand and the unread count drops; a second removal and a non-broadcast are refused; removed ones stay removed across a restart, a reconnect, a new reaction arriving in one and a fresh offer; Clear removes all three on the third device, count 0, log unchanged, the others untouched; a new broadcast arrives as usual; sent ones go by the time they were sent while recipients keep theirs; a reaction to a cleared broadcast is recorded with `message_hidden` and brings nothing back |
+| `automatic_clearing_takes_read_broadcasts_older_than_twelve_hours`, `a_removed_broadcast_leaves_the_list_and_nothing_else` (store) | the boundary (12 h + 1 ms goes, exactly 12 h stays), unread kept, switch off = nothing, a clock set back; the sent/received time, the unread total, what stays stored |
+| `reactions.test.ts` (8 tests), `broadcastClear.test.ts` (3 tests) | add, replace, take back, several of one's own from before the rule, counts per emoji, one's own marked, tooltips by name; the counts and wording of the Clear confirmation |
+
+**Not checked.** Nothing was looked at on screen: the application was not
+started. The highlight of one's own reaction, the optimistic change, the Clear
+button and switch in the header (their place and width at 960 pixels), the
+confirmation dialogs, the Settings section, the "removed from this computer"
+lines in Notifications and on the Broadcast screen are covered by the tests of
+their rules, the type check and the builds only. The 10-minute timer itself was
+not waited for (the function it calls is tested with the time passed in). A real
+computer on the older build beside an updated one was not tried (its events were
+written by hand in the tests). A channel has no reaction test of its own (same
+read path as a group). The taskbar badge was not seen dropping; it counts the
+same list the test counts. macOS and Linux were not tried.

@@ -306,8 +306,10 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
       onCancelEdit: () => setEditing(null),
       onHistory: (m) => setHistoryOf(m.message_id),
       onDelete: (m) => setConfirmDelete(m),
-      onReact: (m, emoji, remove) => {
-        void api.messages.react(id, m.message_id, emoji, remove).catch((e) => setError(errorMessage(e)));
+      // One reaction per person: the store works out whether this takes the
+      // reaction back or puts it in the place of another, and shows it at once.
+      onReact: (m, emoji) => {
+        void useChatStore.getState().react(id, m.message_id, emoji, me || null);
       },
       onSave: (m) => {
         void (m.is_saved ? api.saved.remove(m.message_id) : api.saved.add(m.message_id)).catch((e) =>

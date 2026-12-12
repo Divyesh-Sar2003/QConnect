@@ -48,6 +48,9 @@ export function NotificationsView() {
   const go = (n: NotificationView) => {
     if (!n.is_read) void markRead(n.id);
     if (!n.conversation_id || !n.conversation_kind) return;
+    // Removed from this computer (a cleared broadcast, a message deleted here):
+    // there is nothing to go to, and the line under the entry says so.
+    if (n.message_hidden) return;
     if (n.conversation_kind.startsWith("broadcast_")) {
       void navigate("/broadcasts", { state: { focus: n.conversation_id } });
     } else {
@@ -103,7 +106,13 @@ export function NotificationsView() {
                   onClick={() => go(n)}
                   data-notification={n.id}
                   data-unread={!n.is_read || undefined}
-                  title={n.conversation_kind ? "Open the message" : "The conversation is no longer on this computer"}
+                  title={
+                    n.message_hidden
+                      ? "It was removed from this computer"
+                      : n.conversation_kind
+                        ? "Open the message"
+                        : "The conversation is no longer on this computer"
+                  }
                   className={clsx(
                     "w-full flex items-center gap-3 px-3 py-2.5 rounded-xl border text-left transition-colors",
                     n.is_read
@@ -118,7 +127,11 @@ export function NotificationsView() {
                       {n.conversation_kind && <SourceBadge source={n.source} />}
                     </span>
                     <span className="block text-[12.5px] text-muted truncate">
-                      {n.message_deleted
+                      {n.message_hidden
+                        ? n.conversation_kind?.startsWith("broadcast_")
+                          ? "The broadcast was removed from this computer"
+                          : "The message was removed from this computer"
+                        : n.message_deleted
                         ? "The message has since been deleted"
                         : n.excerpt
                           ? `“${n.excerpt}”`

@@ -359,6 +359,7 @@ impl AppCore {
         core.spawn_auto_download(auto_rx);
         core.start_file_server(config.discovery.file_port).await;
         core.spawn_auto_backup();
+        core.spawn_broadcast_auto_clear();
         core.refresh_unicast_targets().await;
         if let Err(e) = core.peers.start(config.discovery.messaging_port).await {
             warn!(
@@ -5860,11 +5861,14 @@ mod tests {
             1,
             "the history still lists it"
         );
+        // B changes the reaction: a person has one on a message, so the entry
+        // there is shows the new emoji, and there is still one entry.
         b.react(&dm, &hello, "😢", false).await.unwrap();
-        until("the second reaction is recorded", 10, || async {
-            a.notifications().await.len() == 2
+        until("the changed reaction is recorded", 10, || async {
+            a.notifications().await[0].row.emoji.as_deref() == Some("😢")
         })
         .await;
+        assert_eq!(a.notifications().await.len(), 1);
         while let Ok(ev) = events.try_recv() {
             if let CoreEvent::NotificationsChanged { unread, new, sound } = ev {
                 assert_eq!(
@@ -5877,20 +5881,46 @@ mod tests {
         cfg.ui.reaction_notifications = true;
         cfg.ui.notification_sound = false;
         a.update_config(cfg).await.unwrap();
-        assert_eq!(a.notifications_unread().await, 2);
-
-        // Reading one, then all.
-        let newest = a.notifications().await[0].row.id;
-        a.notifications_mark_read(Some(newest)).await.unwrap();
         assert_eq!(a.notifications_unread().await, 1);
+        // The popup and the history say the same: the reaction as it is now.
         assert_eq!(
             a.reaction_toast().await.unwrap().title,
-            "Newbie reacted 🔥 to your message",
-            "the newest unread one"
+            "Newbie reacted 😢 to your message",
         );
-        a.notifications_mark_read(None).await.unwrap();
+        // The message itself shows one reaction of Newbie (and A's own), on both.
+        for core in [&a, &b] {
+            let m = core.messages(&dm, None, 10).await.unwrap().remove(0);
+            let mut shown: Vec<(String, String)> = m
+                .reactions
+                .into_iter()
+                .map(|r| (r.employee_id, r.emoji))
+                .collect();
+            shown.sort();
+            assert_eq!(
+                shown,
+                vec![
+                    ("QPL001".to_string(), "👍".to_string()),
+                    ("QPL002".to_string(), "😢".to_string())
+                ]
+            );
+        }
+
+        // Reading it.
+        let newest = a.notifications().await[0].row.id;
+        a.notifications_mark_read(Some(newest)).await.unwrap();
         assert_eq!(a.notifications_unread().await, 0);
         assert!(a.reaction_toast().await.is_none());
+        // Changed once more after it was read: corrected, and not announced again.
+        b.react(&dm, &hello, "🔥", false).await.unwrap();
+        until("the entry shows the fire again", 10, || async {
+            a.notifications().await[0].row.emoji.as_deref() == Some("🔥")
+        })
+        .await;
+        assert_eq!(a.notifications().await.len(), 1);
+        assert_eq!(a.notifications_unread().await, 0);
+        assert!(a.reaction_toast().await.is_none());
+        a.notifications_mark_read(None).await.unwrap();
+        assert_eq!(a.notifications_unread().await, 0);
 
         // A reaction to a broadcast I sent, with the sound switched off.
         while events.try_recv().is_ok() {}
@@ -5939,10 +5969,473 @@ mod tests {
         a.shutdown().await;
         drop(a);
         let a = AppCore::start(paths).await.unwrap();
-        assert_eq!(a.notifications().await.len(), 3);
+        assert_eq!(a.notifications().await.len(), 2);
         assert_eq!(a.notifications_unread().await, 1);
         a.shutdown().await;
         b.shutdown().await;
+    }
+
+    /// Round H, stage 10, on one host with two real devices: a person has one
+    /// reaction on a message. Another emoji takes the place of the one before, the
+    /// same emoji again takes it back, and what an older build would show is the
+    /// same single reaction, because the earlier one is taken back explicitly.
+    #[tokio::test]
+    async fn a_person_has_one_reaction_on_a_message() {
+        use qtonz_proto::events::{EventKind, Reaction};
+        use qtonz_store::repo::messages as messages_repo;
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let dm = a.open_dm("QPL002").await.unwrap();
+        let hello = a
+            .send_message(&dm, "Release 2.5 is out", None)
+            .await
+            .unwrap();
+        wait_texts(&b, &dm, &["Release 2.5 is out"], 15).await;
+        // (employee, emoji) of every reaction shown on the message, sorted.
+        let shown = |core: Arc<AppCore>, conv: String, id: String| async move {
+            let mut v: Vec<(String, String)> = core
+                .messages(&conv, None, 50)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.message_id.to_string() == id)
+                .map(|m| m.reactions)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.employee_id, r.emoji))
+                .collect();
+            v.sort();
+            v
+        };
+        // What a build from before the rule shows: every emoji not taken back.
+        let rows = |core: Arc<AppCore>, id: String, who: &'static str| async move {
+            let id = qtonz_proto::EventId::parse(&id).unwrap();
+            core.store
+                .run(move |c| messages_repo::reactions_given(c, &id, who))
+                .await
+                .unwrap()
+        };
+        let one = |emoji: &str| vec![("QPL002".to_string(), emoji.to_string())];
+        let kinds = |core: Arc<AppCore>, conv: String| async move {
+            core.dump_events(&conv)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.kind)
+                .collect::<Vec<_>>()
+        };
+
+        // The first reaction: one event.
+        b.react(&dm, &hello, "👍", false).await.unwrap();
+        assert_eq!(shown(b.clone(), dm.clone(), hello.clone()).await, one("👍"));
+        until("A sees the thumbs-up", 10, || async {
+            shown(a.clone(), dm.clone(), hello.clone()).await == one("👍")
+        })
+        .await;
+        let before = kinds(b.clone(), dm.clone()).await;
+
+        // Another emoji takes its place, at once on B and then on A.
+        b.react(&dm, &hello, "❤️", false).await.unwrap();
+        assert_eq!(shown(b.clone(), dm.clone(), hello.clone()).await, one("❤️"));
+        until("A sees the heart alone", 10, || async {
+            shown(a.clone(), dm.clone(), hello.clone()).await == one("❤️")
+        })
+        .await;
+        // Two events were written for it: the old one taken back, then the new one.
+        let after = kinds(b.clone(), dm.clone()).await;
+        assert_eq!(
+            after[before.len()..],
+            ["ReactionRemoved".to_string(), "ReactionAdded".to_string()]
+        );
+        for core in [&a, &b] {
+            assert_eq!(
+                rows(core.clone(), hello.clone(), "QPL002").await,
+                vec!["❤️".to_string()],
+                "an older build shows the same"
+            );
+        }
+        // A was told once, and the entry shows the reaction as it is now.
+        let told = a.notifications().await;
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].row.emoji.as_deref(), Some("❤️"));
+
+        // The same emoji again takes it back.
+        b.react(&dm, &hello, "❤️", true).await.unwrap();
+        assert!(shown(b.clone(), dm.clone(), hello.clone()).await.is_empty());
+        until("A sees no reaction", 10, || async {
+            shown(a.clone(), dm.clone(), hello.clone()).await.is_empty()
+        })
+        .await;
+
+        // A build from before the rule on B: two emojis with no removal between.
+        let conv = AppCore::parse_conv(&dm).unwrap();
+        let id = AppCore::parse_msg(&hello).unwrap();
+        for emoji in ["🔥", "🎉"] {
+            b.author(
+                conv,
+                EventKind::ReactionAdded,
+                qtonz_proto::cbor::encode(&Reaction {
+                    message_id: id,
+                    emoji: emoji.into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        // Both devices show the later one alone, though both rows stand.
+        assert_eq!(shown(b.clone(), dm.clone(), hello.clone()).await, one("🎉"));
+        until("A shows the later one alone", 10, || async {
+            shown(a.clone(), dm.clone(), hello.clone()).await == one("🎉")
+        })
+        .await;
+        assert_eq!(rows(a.clone(), hello.clone(), "QPL002").await.len(), 2);
+        // Choosing the one hidden behind it makes it the only one, in the rows too.
+        b.react(&dm, &hello, "🔥", false).await.unwrap();
+        until("A shows the fire alone", 10, || async {
+            shown(a.clone(), dm.clone(), hello.clone()).await == one("🔥")
+                && rows(a.clone(), hello.clone(), "QPL002").await == vec!["🔥".to_string()]
+        })
+        .await;
+        // Two again, and the one shown is taken back: the other does not come forward.
+        b.author(
+            conv,
+            EventKind::ReactionAdded,
+            qtonz_proto::cbor::encode(&Reaction {
+                message_id: id,
+                emoji: "🎉".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(shown(b.clone(), dm.clone(), hello.clone()).await, one("🎉"));
+        b.react(&dm, &hello, "🎉", true).await.unwrap();
+        assert!(shown(b.clone(), dm.clone(), hello.clone()).await.is_empty());
+        until("A shows none, and no row is left standing", 10, || async {
+            shown(a.clone(), dm.clone(), hello.clone()).await.is_empty()
+                && rows(a.clone(), hello.clone(), "QPL002").await.is_empty()
+        })
+        .await;
+        assert_eq!(a.notifications().await.len(), 1, "still one entry about B");
+
+        // Each person has their own: A's reaction does not touch B's.
+        b.react(&dm, &hello, "👍", false).await.unwrap();
+        a.react(&dm, &hello, "👍", false).await.unwrap();
+        a.react(&dm, &hello, "😂", false).await.unwrap();
+        let both = vec![
+            ("QPL001".to_string(), "😂".to_string()),
+            ("QPL002".to_string(), "👍".to_string()),
+        ];
+        for core in [&a, &b] {
+            until("both show one each", 10, || async {
+                shown(core.clone(), dm.clone(), hello.clone()).await == both
+            })
+            .await;
+        }
+
+        // The same in Notes to Self and on a broadcast.
+        let notes = a.notes_open().await.unwrap();
+        let note = a.send_message(&notes, "buy stamps", None).await.unwrap();
+        a.react(&notes, &note, "👍", false).await.unwrap();
+        a.react(&notes, &note, "🙏", false).await.unwrap();
+        assert_eq!(
+            shown(a.clone(), notes.clone(), note.clone()).await,
+            vec![("QPL001".to_string(), "🙏".to_string())]
+        );
+        let bc = a.broadcast_everyone("Fire drill at noon").await.unwrap();
+        until("B has the broadcast", 10, || async {
+            b.broadcasts().await.len() == 1
+        })
+        .await;
+        b.react(&bc, &bc, "👍", false).await.unwrap();
+        b.react(&bc, &bc, "😮", false).await.unwrap();
+        until("A sees one reaction on the broadcast", 10, || async {
+            let r = a.broadcast_status(&bc).await.unwrap().broadcast.reactions;
+            r.len() == 1 && r[0].emoji == "😮" && r[0].employee_id == "QPL002"
+        })
+        .await;
+        assert_eq!(b.broadcasts().await[0].reactions.len(), 1);
+
+        // After a restart the same picture.
+        let paths = a.paths.clone();
+        a.shutdown().await;
+        drop(a);
+        let a = AppCore::start(paths).await.unwrap();
+        assert_eq!(shown(a.clone(), dm.clone(), hello.clone()).await, both);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Round H, stage 10, on one host with three real devices: removing a broadcast
+    /// from this computer, clearing them all, and the automatic clearing after
+    /// twelve hours are this computer's own affair. Nothing is sent, the others
+    /// keep theirs, nothing comes back, and nothing unread is cleared by itself.
+    #[tokio::test]
+    async fn clearing_broadcasts_is_local_and_never_takes_an_unread_one_by_itself() {
+        use crate::api::messaging::SendBroadcastRequest;
+        const HOUR: i64 = 60 * 60 * 1000;
+        let (da, db, dc, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
+        until("everyone is connected to everyone", 30, || async {
+            b.users().await.len() == 3
+                && b.connected_peers().await.len() == 2
+                && c.connected_peers().await.len() == 2
+        })
+        .await;
+        // The broadcasts in a device's list, by id, sorted.
+        let listed = |core: Arc<AppCore>| async move {
+            let mut v: Vec<String> = core
+                .broadcasts()
+                .await
+                .into_iter()
+                .map(|x| x.row.conversation_id.to_string())
+                .collect();
+            v.sort();
+            v
+        };
+        // What the rail and the task bar count: received and not read.
+        let unread = |core: Arc<AppCore>| async move {
+            core.broadcasts()
+                .await
+                .iter()
+                .filter(|x| !x.mine && x.row.unread_count > 0)
+                .count()
+        };
+        let events = |core: Arc<AppCore>, id: String| async move {
+            core.dump_events(&id).await.unwrap().len()
+        };
+        let sorted = |ids: &[&String]| {
+            let mut v: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+            v.sort();
+            v
+        };
+
+        // Three broadcasts from Admin; the first carries a file.
+        std::fs::write(work.path().join("rota.txt"), pattern(20_000, 4)).unwrap();
+        let x1 = a
+            .broadcast_send(SendBroadcastRequest {
+                audience: "everyone".into(),
+                departments: vec![],
+                recipients: vec![],
+                text: "The new rota".into(),
+                files: vec![work.path().join("rota.txt").display().to_string()],
+            })
+            .await
+            .unwrap();
+        let x2 = a
+            .broadcast_everyone("Office closed on Friday")
+            .await
+            .unwrap();
+        let x3 = a.broadcast_everyone("Fire drill at noon").await.unwrap();
+        let all = sorted(&[&x1, &x2, &x3]);
+        for core in [&a, &b, &c] {
+            until("everybody has all three", 15, || async {
+                listed(core.clone()).await == all
+            })
+            .await;
+        }
+        assert_eq!(unread(b.clone()).await, 3);
+        assert_eq!(unread(a.clone()).await, 0);
+        // B accepts the file: it is in Received Files.
+        let file = attachment_of(&b, &x1, "rota.txt").await.unwrap();
+        b.download_attachment(&x1, &file.attachment_id.to_hex())
+            .await
+            .unwrap();
+        wait_state(&b, &x1, "rota.txt", "local", 20).await;
+        until("the copy is in Received Files", 10, || async {
+            b.received_files()
+                .await
+                .first()
+                .is_some_and(|f| f.attachment.received_path.is_some())
+        })
+        .await;
+        let copy = b.received_files().await[0]
+            .attachment
+            .received_path
+            .clone()
+            .unwrap();
+        assert!(std::path::Path::new(&copy).is_file());
+
+        /* ---- automatic clearing ---- */
+        let now = qtonz_store::now_ms();
+        // Off unless the user says so: nothing goes, however old.
+        assert!(!b.config().await.ui.broadcast_auto_clear);
+        assert_eq!(b.broadcasts_auto_clear_at(now + 100 * HOUR, true).await, 0);
+        assert_eq!(listed(b.clone()).await, all);
+        // It is a personal preference: saved without an administrator session.
+        let stored = b.config().await;
+        let mut prefs = stored.clone();
+        prefs.ui.broadcast_auto_clear = true;
+        let merged = crate::lock::merge_unprivileged(&stored, &crate::lock::redact_config(prefs))
+            .expect("a personal preference");
+        assert!(merged.ui.broadcast_auto_clear);
+        b.update_config(merged).await.unwrap();
+        // On: nothing unread is ever taken, and nothing younger than twelve hours.
+        assert_eq!(
+            listed(b.clone()).await,
+            all,
+            "loading the list takes nothing yet"
+        );
+        assert_eq!(b.broadcasts_auto_clear_at(now + 100 * HOUR, true).await, 0);
+        b.mark_read(&x1).await.unwrap();
+        until("A knows that B has read the first", 10, || async {
+            a.broadcast_status(&x1)
+                .await
+                .unwrap()
+                .broadcast
+                .row
+                .read_count
+                == 1
+        })
+        .await;
+        assert_eq!(unread(b.clone()).await, 2);
+        assert_eq!(b.broadcasts_auto_clear_at(now + 11 * HOUR, true).await, 0);
+        let (log_b, queued) = (
+            events(b.clone(), x1.clone()).await,
+            b.network_status().await.pending_messages,
+        );
+        let mut seen = b.bus().subscribe();
+        assert_eq!(b.broadcasts_auto_clear_at(now + 13 * HOUR, true).await, 1);
+        assert_eq!(listed(b.clone()).await, sorted(&[&x2, &x3]));
+        assert_eq!(
+            unread(b.clone()).await,
+            2,
+            "the unread ones are still there"
+        );
+        // The interface is told, so the list and the counts follow.
+        let mut told = false;
+        while let Ok(ev) = seen.try_recv() {
+            told |= matches!(ev, CoreEvent::MessagesChanged { .. });
+        }
+        assert!(told);
+        // Nothing was sent and nothing left the log; the others have all three.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(events(b.clone(), x1.clone()).await, log_b);
+        assert_eq!(b.network_status().await.pending_messages, queued);
+        assert_eq!(listed(a.clone()).await, all);
+        assert_eq!(listed(c.clone()).await, all);
+        assert_eq!(
+            a.broadcast_status(&x1)
+                .await
+                .unwrap()
+                .broadcast
+                .row
+                .read_count,
+            1
+        );
+        // The file it brought stays in Received Files, and on disk.
+        let files = b.received_files().await;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].attachment.name, "rota.txt");
+        assert!(std::path::Path::new(&copy).is_file());
+        // A second look removes nothing more.
+        assert_eq!(b.broadcasts_auto_clear_at(now + 13 * HOUR, true).await, 0);
+
+        /* ---- remove one ---- */
+        // An unread one can be removed by hand; the count drops with it.
+        b.broadcast_remove(&x2).await.unwrap();
+        assert_eq!(listed(b.clone()).await, vec![x3.clone()]);
+        assert_eq!(unread(b.clone()).await, 1);
+        assert!(b.broadcast_remove(&x2).await.is_err(), "already removed");
+        let dm = b.open_dm("QPL001").await.unwrap();
+        assert!(b.broadcast_remove(&dm).await.is_err(), "not a broadcast");
+        assert!(b.broadcast_status(&x2).await.is_ok(), "still stored");
+
+        // It survives a restart, and reconnecting brings nothing back.
+        let paths = b.paths.clone();
+        b.shutdown().await;
+        drop(b);
+        let b = AppCore::start(paths).await.unwrap();
+        assert!(b.config().await.ui.broadcast_auto_clear);
+        assert_eq!(listed(b.clone()).await, vec![x3.clone()]);
+        until("B is connected again", 20, || async {
+            b.connected_peers().await.len() == 2
+        })
+        .await;
+        // Something new in a removed broadcast arrives (Carol reacts to it), the
+        // devices exchange what they hold: it stays removed.
+        c.react(&x2, &x2, "👍", false).await.unwrap();
+        let log_x2 = events(c.clone(), x2.clone()).await;
+        until("Carol's reaction reaches B's log", 15, || async {
+            events(b.clone(), x2.clone()).await == log_x2
+        })
+        .await;
+        for peer in b.peers.connected().await {
+            b.send_offer(peer.device_id()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(listed(b.clone()).await, vec![x3.clone()]);
+        assert_eq!(unread(b.clone()).await, 1);
+        assert_eq!(listed(c.clone()).await, all);
+
+        /* ---- clear all ---- */
+        assert_eq!(unread(c.clone()).await, 3);
+        let log_c = events(c.clone(), x3.clone()).await;
+        assert_eq!(c.broadcasts_clear().await.unwrap(), 3);
+        assert!(listed(c.clone()).await.is_empty());
+        assert_eq!(unread(c.clone()).await, 0);
+        assert_eq!(
+            c.broadcasts_clear().await.unwrap(),
+            0,
+            "nothing left to clear"
+        );
+        assert_eq!(events(c.clone(), x3.clone()).await, log_c);
+        assert_eq!(listed(a.clone()).await, all, "the sender has them");
+        assert_eq!(listed(b.clone()).await, vec![x3.clone()]);
+        // A new broadcast arrives as usual.
+        let x4 = a.broadcast_everyone("Lift is repaired").await.unwrap();
+        until("Carol has the new one alone", 10, || async {
+            listed(c.clone()).await == vec![x4.clone()]
+        })
+        .await;
+        until("B has it beside the one it kept", 10, || async {
+            listed(b.clone()).await == sorted(&[&x3, &x4])
+        })
+        .await;
+
+        /* ---- one's own, and what refers to a removed broadcast ---- */
+        // Sent broadcasts are cleared by the time they were sent; the recipients keep theirs.
+        let mut cfg = a.config().await;
+        cfg.ui.broadcast_auto_clear = true;
+        a.update_config(cfg).await.unwrap();
+        assert_eq!(a.broadcasts_auto_clear_at(now + 11 * HOUR, true).await, 0);
+        assert_eq!(
+            a.broadcasts_auto_clear_at(qtonz_store::now_ms() + 13 * HOUR, true)
+                .await,
+            4
+        );
+        assert!(listed(a.clone()).await.is_empty());
+        assert_eq!(listed(b.clone()).await, sorted(&[&x3, &x4]));
+        // Somebody reacts to one of them: A is told, the entry says that the
+        // broadcast is no longer here, and nothing comes back.
+        b.react(&x3, &x3, "👍", false).await.unwrap();
+        let about = |core: Arc<AppCore>, id: String| async move {
+            core.notifications()
+                .await
+                .into_iter()
+                .find(|n| n.row.message_id.map(|m| m.to_string()) == Some(id.clone()))
+        };
+        until("A is told about the reaction", 10, || async {
+            about(a.clone(), x3.clone()).await.is_some()
+        })
+        .await;
+        let n = about(a.clone(), x3.clone()).await.unwrap();
+        assert!(n.row.message_hidden && !n.row.is_read);
+        assert_eq!(n.place, "Broadcast");
+        assert!(a.reaction_toast().await.is_some());
+        assert!(listed(a.clone()).await.is_empty());
+        assert!(a.broadcast_status(&x3).await.is_ok(), "still stored");
+
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
     }
 
     /// Module E8 on one host, three real devices: deleting for me stays on one

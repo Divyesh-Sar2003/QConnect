@@ -4015,11 +4015,18 @@ mod tests {
             vec![("QT-A".to_string(), "❤️".to_string(), false)]
         );
 
-        // Another emoji and another person are separate notifications.
+        // Another emoji of the same person takes the place of the first: the
+        // notification there is shows it and nothing is announced again. Another
+        // person is a notification of their own.
         react(b, conv, mine, "🔥", false);
+        assert_eq!(flush_counting(b, a), 0);
+        assert_eq!(
+            notes(a),
+            vec![("QT-B".to_string(), "🔥".to_string(), false)]
+        );
         react(c, conv, mine, "👍", false);
-        assert_eq!(flush_counting(b, a) + flush_counting(c, a), 2);
-        assert_eq!(notes(a).len(), 3);
+        assert_eq!(flush_counting(c, a), 1);
+        assert_eq!(notes(a).len(), 2);
 
         // Taken back and given again: not announced a second time, and what A has
         // already read stays read.
@@ -4029,8 +4036,10 @@ mod tests {
         react(b, conv, mine, "👍", true);
         react(b, conv, mine, "👍", false);
         assert_eq!(flush_counting(b, a), 0);
-        assert_eq!(notes(a).len(), 3);
+        assert_eq!(notes(a).len(), 2);
         assert!(notes(a).iter().all(|n| n.2));
+        // The thumbs-up was given last, so it is B's reaction and what A's history shows.
+        assert!(notes(a).contains(&("QT-B".to_string(), "👍".to_string(), true)));
 
         // The conversation's view is rebuilt from the log (as a late group change
         // does): every reaction is applied again and none notifies again.
@@ -4048,7 +4057,8 @@ mod tests {
         assert!(stats.applied >= 6);
         assert_eq!(stats.new_notifications, 0);
         assert_eq!(view(a, &conv), before);
-        assert_eq!(notes(a).len(), 3);
+        assert_eq!(notes(a).len(), 2);
+        assert!(notes(a).contains(&("QT-B".to_string(), "👍".to_string(), true)));
 
         // A reaction that lost against a later removal before it arrived tells nobody.
         let add = react(c, conv, theirs, "😢", false);
@@ -4105,6 +4115,275 @@ mod tests {
         assert_eq!(notes(a), vec![("QT-B".to_string(), "👍".to_string(), true)]);
     }
 
+    /* ------------------------------------------- one reaction per person */
+
+    /// The view of `conv` on `n` after it has been thrown away and made again from
+    /// the event log, as a late change to a group's membership does.
+    fn rebuilt(n: &Node, conv: &ConversationId) -> View {
+        let me = n.emp.to_string();
+        n.store
+            .with_tx(|tx| {
+                let local = messages::wipe_view(tx, conv)?;
+                ev::reset_content(tx, conv)?;
+                apply_pending(tx, conv, Some(&me), now_ms())?;
+                messages::restore_local(tx, &local)?;
+                Ok(())
+            })
+            .unwrap();
+        view(n, conv)
+    }
+
+    /// Hand `events` of `from` to `to` one by one, in the given order.
+    fn hand_over(from: &Node, to: &Node, events: &[&Event]) -> usize {
+        let mut made = 0;
+        for e in events {
+            made += to
+                .engine
+                .receive_batch(from.dev(), std::slice::from_ref(*e))
+                .unwrap()
+                .notifications;
+        }
+        made
+    }
+
+    /// Round H, stage 10: a person has at most one reaction on a message, and which
+    /// one is decided where the events are applied, so a device that runs older or
+    /// changed software cannot make two devices disagree.
+    #[test]
+    fn one_reaction_per_person_whatever_order_the_events_arrive_in() {
+        let n = network(&["QT-A", "QT-B", "QT-C", "QT-D", "QT-E", "QT-F"]);
+        let (a, b) = (&n[0], &n[1]);
+        let others = [&n[2], &n[3], &n[4], &n[5]];
+        let conv = group(a, &[b, others[0], others[1], others[2], others[3]], true);
+        for x in n.iter().skip(1) {
+            flush(a, x, true);
+        }
+        let m = say(a, conv, "Release is out").unwrap().event.id;
+        for x in n.iter().skip(1) {
+            flush(a, x, true);
+        }
+
+        // What a build from before the rule writes: two different emojis with no
+        // removal between them, then a third that is given and taken back.
+        let thumbs = react(b, conv, m, "👍", false).event;
+        let heart = react(b, conv, m, "❤️", false).event;
+        let fire = react(b, conv, m, "🔥", false).event;
+        let no_fire = react(b, conv, m, "🔥", true).event;
+        let want = vec![("QT-B".to_string(), "❤️".to_string())];
+        // The device that wrote them shows one, the latest that was not taken back.
+        assert_eq!(view(b, &conv)[0].3, want);
+
+        // Every other device receives the same four events in another order.
+        let orders: [Vec<&Event>; 5] = [
+            vec![&thumbs, &heart, &fire, &no_fire],
+            vec![&no_fire, &fire, &heart, &thumbs],
+            vec![&heart, &no_fire, &thumbs, &fire],
+            vec![&fire, &thumbs, &no_fire, &heart],
+            vec![&no_fire, &heart, &fire, &thumbs],
+        ];
+        let receivers = [a, others[0], others[1], others[2], others[3]];
+        for (to, order) in receivers.iter().zip(orders.iter()) {
+            let made = hand_over(b, to, order);
+            assert_eq!(view(to, &conv)[0].3, want, "order {:?}", to.emp);
+            // Only the author of the message is told, and once.
+            assert_eq!(made, usize::from(to.emp.as_str() == "QT-A"));
+            // Made again from the log, the view is the same.
+            assert_eq!(rebuilt(to, &conv)[0].3, want, "rebuilt on {:?}", to.emp);
+            assert_eq!(view(to, &conv), view(b, &conv));
+        }
+        // One of them gets all four in a single batch, backwards: nothing changes.
+        let out = others[0]
+            .engine
+            .receive_batch(
+                b.dev(),
+                &[no_fire.clone(), fire.clone(), heart.clone(), thumbs.clone()],
+            )
+            .unwrap();
+        assert_eq!(out.duplicates, 4);
+        assert_eq!(view(others[0], &conv)[0].3, want);
+        // A's history has one entry about B, showing the heart.
+        assert_eq!(
+            notes(a),
+            vec![("QT-B".to_string(), "❤️".to_string(), false)]
+        );
+        // The thumbs-up is still a row that was never removed (what an older build
+        // shows beside the heart); it only does not count.
+        assert_eq!(
+            a.store
+                .with_conn(|c| messages::reactions_given(c, &m, "QT-B"))
+                .unwrap(),
+            vec!["👍".to_string(), "❤️".to_string()]
+        );
+
+        // What this build writes when the reaction is replaced: the earlier ones
+        // taken back, then the new one. In either order, on every device: the new
+        // one alone, and after it also for a build that knows nothing of the rule.
+        let no_thumbs = react(b, conv, m, "👍", true).event;
+        let no_heart = react(b, conv, m, "❤️", true).event;
+        let party = react(b, conv, m, "🎉", false).event;
+        let want = vec![("QT-B".to_string(), "🎉".to_string())];
+        assert_eq!(view(b, &conv)[0].3, want);
+        let orders: [Vec<&Event>; 5] = [
+            vec![&no_thumbs, &no_heart, &party],
+            vec![&party, &no_heart, &no_thumbs],
+            vec![&no_heart, &party, &no_thumbs],
+            vec![&party, &no_thumbs, &no_heart],
+            vec![&no_thumbs, &party, &no_heart],
+        ];
+        for (to, order) in receivers.iter().zip(orders.iter()) {
+            // The new emoji arriving before the removals is shown at once.
+            if std::ptr::eq(order[0], &party) {
+                hand_over(b, to, &order[..1]);
+                assert_eq!(view(to, &conv)[0].3, want);
+            }
+            assert_eq!(hand_over(b, to, order), 0, "replacing announces nothing");
+            assert_eq!(view(to, &conv)[0].3, want);
+            assert_eq!(rebuilt(to, &conv)[0].3, want);
+            assert_eq!(
+                to.store
+                    .with_conn(|c| messages::reactions_given(c, &m, "QT-B"))
+                    .unwrap(),
+                vec!["🎉".to_string()],
+                "an older build shows the same single reaction"
+            );
+        }
+        assert_eq!(
+            notes(a),
+            vec![("QT-B".to_string(), "🎉".to_string(), false)]
+        );
+
+        // Somebody else's reaction is their own: the counts per emoji add up.
+        let also = react(others[0], conv, m, "🎉", false).event;
+        hand_over(others[0], a, &[&also]);
+        let mut shown = view(a, &conv)[0].3.clone();
+        shown.sort();
+        assert_eq!(
+            shown,
+            vec![
+                ("QT-B".to_string(), "🎉".to_string()),
+                ("QT-C".to_string(), "🎉".to_string())
+            ]
+        );
+
+        // The same emoji again takes it back: B has none, on every device.
+        let none = react(b, conv, m, "🎉", true).event;
+        assert!(view(b, &conv)[0].3.is_empty());
+        for to in &receivers[1..] {
+            hand_over(b, to, &[&none]);
+            assert!(view(to, &conv)[0].3.iter().all(|(who, _)| who != "QT-B"));
+        }
+        hand_over(b, a, &[&none]);
+        assert_eq!(
+            view(a, &conv)[0].3,
+            vec![("QT-C".to_string(), "🎉".to_string())]
+        );
+        // What A was told stays in the history as it last read; nothing is added.
+        assert_eq!(notes(a).len(), 2);
+
+        // Two reactions with the same Lamport value and time (two computers of one
+        // person, neither having heard of the other): the rows decide, the same
+        // way in whichever order they were written.
+        let (x, y) = (others[1], others[2]);
+        for (node, order) in [(x, ["👍", "🔥"]), (y, ["🔥", "👍"])] {
+            node.store
+                .with_conn(|c| {
+                    for e in order {
+                        messages::apply_reaction(c, &m, "QT-F", e, false, 900, 900)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let of_f = |n: &Node| {
+            n.store
+                .with_conn(|c| messages::reaction_in_force(c, &m, "QT-F"))
+                .unwrap()
+                .map(|r| r.0)
+        };
+        assert!(of_f(x).is_some());
+        assert_eq!(of_f(x), of_f(y));
+    }
+
+    /// The author of a message hears once about a person's reaction, whatever
+    /// order that person's events arrive in and however often they change it.
+    #[test]
+    fn replacing_a_reaction_leaves_one_notification() {
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let conv = a.engine.ensure_dm(&b.emp).unwrap();
+        let first = say(a, conv, "one").unwrap().event.id;
+        let second = say(a, conv, "two").unwrap().event.id;
+        let third = say(a, conv, "three").unwrap().event.id;
+        flush(a, b, true);
+
+        // Thumbs-up, then a heart in its place: the heart arrives first.
+        let thumbs = react(b, conv, first, "👍", false).event;
+        let no_thumbs = react(b, conv, first, "👍", true).event;
+        let heart = react(b, conv, first, "❤️", false).event;
+        assert_eq!(hand_over(b, a, &[&heart]), 1);
+        assert_eq!(hand_over(b, a, &[&thumbs, &no_thumbs]), 0);
+        assert_eq!(
+            notes(a),
+            vec![("QT-B".to_string(), "❤️".to_string(), false)]
+        );
+
+        // In the order they were written: one announcement for the thumbs-up, and
+        // the heart corrects the entry without a second one. It stays unread.
+        let thumbs = react(b, conv, second, "👍", false).event;
+        let no_thumbs = react(b, conv, second, "👍", true).event;
+        let heart = react(b, conv, second, "❤️", false).event;
+        assert_eq!(hand_over(b, a, &[&thumbs]), 1);
+        assert_eq!(hand_over(b, a, &[&no_thumbs, &heart]), 0);
+        let about_second: Vec<(String, bool)> = a
+            .store
+            .with_conn(|c| qtonz_store::repo::notifications::list(c, 100))
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.message_id == Some(second))
+            .map(|r| (r.emoji.unwrap(), r.is_read))
+            .collect();
+        assert_eq!(about_second, vec![("❤️".to_string(), false)]);
+
+        // All of it in one step: one announcement, of the reaction that stands.
+        let thumbs = react(b, conv, third, "👍", false).event;
+        let no_thumbs = react(b, conv, third, "👍", true).event;
+        let heart = react(b, conv, third, "❤️", false).event;
+        let out = a
+            .engine
+            .receive_batch(b.dev(), &[thumbs, no_thumbs, heart])
+            .unwrap();
+        assert_eq!(out.notifications, 1);
+        assert_eq!(notes(a).len(), 3);
+        assert!(notes(a).iter().all(|n| n.1 == "❤️" && !n.2));
+
+        // Given and taken back within one step still tells nobody, and a reaction
+        // replaced and then taken back within one step neither.
+        let fourth = say(a, conv, "four").unwrap().event.id;
+        flush(a, b, true);
+        let up = react(b, conv, fourth, "👍", false).event;
+        let down = react(b, conv, fourth, "👍", true).event;
+        let heart = react(b, conv, fourth, "❤️", false).event;
+        let no_heart = react(b, conv, fourth, "❤️", true).event;
+        let out = a
+            .engine
+            .receive_batch(b.dev(), &[up, down, heart, no_heart])
+            .unwrap();
+        assert_eq!((out.inserted, out.notifications), (4, 0));
+        assert_eq!(notes(a).len(), 3);
+
+        // Read, and then changed once more: the entry shows the new emoji and is
+        // not unread again.
+        a.store
+            .with_conn(|x| qtonz_store::repo::notifications::mark_read(x, None))
+            .unwrap();
+        let no_heart = react(b, conv, first, "❤️", true).event;
+        let fire = react(b, conv, first, "🔥", false).event;
+        assert_eq!(hand_over(b, a, &[&no_heart, &fire]), 0);
+        assert!(notes(a).contains(&("QT-B".to_string(), "🔥".to_string(), true)));
+        assert_eq!(notes(a).len(), 3);
+        assert!(notes(a).iter().all(|n| n.2));
+    }
+
     /* ---------------------------------------------------------------- emoji */
 
     /// Module E7: an emoji is stored and sent as the plain Unicode text it is. Skin
@@ -4143,27 +4422,42 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].message.text.as_deref(), Some(text.as_str()));
 
-        // Each of them as a reaction, from B.
+        // Each of them as a reaction, from B, one after the other: a person has
+        // one reaction on a message, so each takes the place of the one before,
+        // and each arrives exactly as it was given.
         for e in samples {
             react(b, conv, sent.event.id, e, false);
+            flush(b, a, true);
+            assert_eq!(
+                view(a, &conv)[0].3,
+                vec![("QT-B".to_string(), e.to_string())]
+            );
+            assert_eq!(view(a, &conv), view(b, &conv));
+            // A's one notification about B shows it code point for code point.
+            let told: Vec<String> = notes(a).into_iter().map(|n| n.1).collect();
+            assert_eq!(told, vec![e.to_string()]);
         }
-        flush(b, a, true);
-        let stored: Vec<String> = view(a, &conv)[0].3.iter().map(|(_, e)| e.clone()).collect();
+        // Every one of them is in the table as its own row, named by its code points.
+        let rows = a
+            .store
+            .with_conn(|c| messages::reactions_given(c, &sent.event.id, "QT-B"))
+            .unwrap();
         let mut want: Vec<String> = samples.iter().map(|s| s.to_string()).collect();
-        let mut got = stored.clone();
+        let mut got = rows.clone();
         want.sort();
         got.sort();
         assert_eq!(got, want);
-        assert_eq!(view(a, &conv), view(b, &conv));
-        // A is told about each, with the emoji exactly as it was given.
-        let mut told: Vec<String> = notes(a).into_iter().map(|n| n.1).collect();
-        told.sort();
-        assert_eq!(told, want);
-        // Taking one back names it by the same code points.
-        react(b, conv, sent.event.id, samples[0], true);
+        // Taking one back names it by the same code points. These events are what a
+        // build from before the rule writes (nothing was removed in between), so
+        // with the last one gone the one given before it is in force.
+        let last = samples.len() - 1;
+        react(b, conv, sent.event.id, samples[last], true);
         flush(b, a, true);
-        assert_eq!(view(a, &conv)[0].3.len(), samples.len() - 1);
-        assert!(!view(a, &conv)[0].3.iter().any(|(_, e)| e == samples[0]));
+        assert_eq!(
+            view(a, &conv)[0].3,
+            vec![("QT-B".to_string(), samples[last - 1].to_string())]
+        );
+        assert_eq!(view(a, &conv), view(b, &conv));
 
         // The limit on a reaction is 16 code points: the longest emoji in use fit,
         // arbitrary text does not.

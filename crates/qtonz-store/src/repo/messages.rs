@@ -188,8 +188,59 @@ pub fn revisions(conn: &Connection, id: &EventId) -> Result<Vec<RevisionRow>, St
     Ok(rows)
 }
 
+/// SQL condition: the row `r` of `reactions` is the reaction in force of its
+/// employee on its message.
+///
+/// A person has at most one reaction on a message (`docs/11` section 10). The table
+/// still keeps one row per (message, employee, emoji), each decided by its own
+/// last-writer-wins rule, because that is what the events say and what an older
+/// build shows. Of the rows of one employee that are not removed, the one with the
+/// highest `(lamport, created_ms, emoji)` is in force and the others count as
+/// removed. It is worked out when it is read, from rows whose content does not
+/// depend on the order in which the events arrived, so every device answers the
+/// same, also for rows written before the rule existed.
+pub const REACTION_IN_FORCE: &str = "r.removed = 0 AND NOT EXISTS (
+        SELECT 1 FROM reactions o
+        WHERE o.message_id = r.message_id AND o.employee_id = r.employee_id AND o.removed = 0
+          AND (o.lamport, o.created_ms, o.emoji) > (r.lamport, r.created_ms, r.emoji))";
+
+/// The reaction of `employee` on a message that is in force, with the time it was
+/// given; `None` if they have none.
+pub fn reaction_in_force(
+    conn: &Connection,
+    id: &EventId,
+    employee: &str,
+) -> Result<Option<(String, i64)>, StoreError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT r.emoji, r.created_ms FROM reactions r
+                 WHERE r.message_id = ?1 AND r.employee_id = ?2 AND {REACTION_IN_FORCE}"
+            ),
+            params![id, employee],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Every emoji of `employee` on a message whose row is not removed: the one in
+/// force and, from an older build or older data, any that it stands in front of.
+pub fn reactions_given(
+    conn: &Connection,
+    id: &EventId,
+    employee: &str,
+) -> Result<Vec<String>, StoreError> {
+    let mut st = conn.prepare_cached(
+        "SELECT emoji FROM reactions WHERE message_id = ?1 AND employee_id = ?2 AND removed = 0
+         ORDER BY lamport, created_ms, emoji",
+    )?;
+    let rows = st.query_map(params![id, employee], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Last-writer-wins per (message, employee, emoji); `removed` rows are tombstones.
-/// Returns true if this event decided the state.
+/// Returns true if this event decided the state of its row. Which of an employee's
+/// rows is shown is decided when they are read ([`REACTION_IN_FORCE`]).
 pub fn apply_reaction(
     conn: &Connection,
     id: &EventId,
@@ -566,9 +617,11 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
 }
 
 fn load_reactions(conn: &Connection, rows: &mut [MessageRow]) -> Result<(), StoreError> {
-    let mut st = conn.prepare_cached(
-        "SELECT employee_id, emoji FROM reactions WHERE message_id = ?1 AND removed = 0 ORDER BY created_ms, employee_id",
-    )?;
+    // One reaction per person: the one in force.
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT r.employee_id, r.emoji FROM reactions r WHERE r.message_id = ?1 AND {REACTION_IN_FORCE}
+         ORDER BY r.created_ms, r.employee_id"
+    ))?;
     for m in rows.iter_mut() {
         m.reactions = st
             .query_map(params![m.message_id], |r| {

@@ -502,24 +502,35 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
                 e.lamport,
                 e.created_ms,
             )?;
+            // One reaction per person and message (`docs/11` §10). The event above
+            // settled the row of its own emoji; which of the author's rows is in
+            // force follows from the rows alone (`messages::REACTION_IN_FORCE`),
+            // so it is the same whatever order the events came in, and the same
+            // after the view is rebuilt from the log.
+            //
             // Somebody else reacted to a message this employee wrote: that is worth
-            // telling them, once. Not for a reaction that lost against a later
+            // telling them, once per person and message. The notification shows the
+            // reaction in force: another emoji in its place corrects the one there
+            // is and announces nothing. Not for a reaction that lost against a later
             // removal, not for one's own, not on a deleted message.
-            if changed
-                && e.kind == EventKind::ReactionAdded
-                && !m.deleted
+            if !m.deleted
                 && ctx.me.as_deref() == Some(m.sender_employee.as_str())
                 && author != m.sender_employee
             {
-                notifications::record_reaction(
-                    conn,
-                    &e.conversation_id,
-                    &body.message_id,
-                    author,
-                    &body.emoji,
-                    e.created_ms as i64,
-                    now_ms - (e.created_ms as i64) > REACTION_NEWS_MS,
-                )?;
+                if let Some((emoji, given_ms)) =
+                    messages::reaction_in_force(conn, &body.message_id, author)?
+                {
+                    notifications::record_reaction(
+                        conn,
+                        &e.conversation_id,
+                        &body.message_id,
+                        author,
+                        &emoji,
+                        given_ms,
+                        now_ms - given_ms > REACTION_NEWS_MS,
+                        changed && e.kind == EventKind::ReactionAdded,
+                    )?;
+                }
             }
             Ok(Step::Applied)
         }

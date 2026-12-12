@@ -2,11 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { UNKNOWN_EMPLOYEE } from "../lib/format";
 import { useLocation, useNavigate } from "react-router";
 import { clsx } from "clsx";
-import { Check, CheckCheck, Clock, Download, Megaphone, MessageSquare, Pencil, Search, SmilePlus, Trash2, X } from "lucide-react";
+import { Check, CheckCheck, Clock, Download, Eraser, Megaphone, MessageSquare, Pencil, Search, SmilePlus, Trash2, X } from "lucide-react";
 import { EditHistoryDialog, InlineEditor } from "../components/chat/EditHistory";
 import { AttachmentView } from "../components/chat/AttachmentView";
 import { DeletionProgress } from "../components/chat/DeletionProgress";
 import { BroadcastComposer } from "../components/broadcast/BroadcastComposer";
+import { ClearBroadcastsDialog } from "../components/broadcast/ClearBroadcastsDialog";
 import { PageHeader } from "../components/layout/PageHeader";
 import { Badge, Button, EmptyState, Input } from "../components/ui";
 import { Avatar } from "../components/chat/Avatar";
@@ -15,7 +16,10 @@ import { SourceBadge } from "../components/chat/SourceBadge";
 import { useBroadcastStore } from "../stores/broadcasts";
 import { useChatStore } from "../stores/chat";
 import { useIdentityStore } from "../stores/identity";
+import { useNetworkStore } from "../stores/network";
 import { api, errorMessage } from "../lib/ipc";
+import { AUTO_CLEAR_DESCRIPTION, AUTO_CLEAR_HOURS, clearCounts, isUnreadBroadcast } from "../lib/broadcastClear";
+import { groupReactions, myReaction, reactionChipTitle } from "../lib/reactions";
 import { formatClock, formatDay, plural } from "../lib/format";
 import type { BroadcastStatus, BroadcastView, MessageSource } from "../lib/types";
 
@@ -53,6 +57,10 @@ export function BroadcastsView() {
   const broadcasts = useBroadcastStore((s) => s.broadcasts);
   const loaded = useBroadcastStore((s) => s.loaded);
   const load = useBroadcastStore((s) => s.load);
+  const storeError = useBroadcastStore((s) => s.error);
+  const config = useNetworkStore((s) => s.config);
+  const savingConfig = useNetworkStore((s) => s.saving);
+  const saveConfig = useNetworkStore((s) => s.saveConfig);
   const me = useIdentityStore((s) => s.status?.employee_id ?? null);
   const directory = useIdentityStore((s) => s.directory);
   const peers = useIdentityStore((s) => s.peers);
@@ -63,15 +71,18 @@ export function BroadcastsView() {
   const [filter, setFilter] = useState<Filter>("all");
   const [audience, setAudience] = useState<MessageSource | "any">("any");
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState<string | null>(
-    (location.state as { focus?: string } | null)?.focus ?? null,
-  );
+  // Where a notification led: a broadcast to show, if it is still on this computer.
+  const focus = (location.state as { focus?: string } | null)?.focus ?? null;
+  const [selected, setSelected] = useState<string | null>(focus);
+  const [focusDismissed, setFocusDismissed] = useState<string | null>(null);
+  // What is being asked: nothing, clearing everything, or removing one broadcast.
+  const [asking, setAsking] = useState<"all" | BroadcastView | null>(null);
   const [status, setStatus] = useState<BroadcastStatus | null>(null);
   const [ownError, setOwnError] = useState<string | null>(null);
   // Downloads report their failures through the chat store.
   const fileError = useChatStore((s) => s.error);
   const clearFileError = useChatStore((s) => s.setError);
-  const error = ownError ?? fileError;
+  const error = ownError ?? storeError ?? fileError;
   const setError = (e: string | null) => {
     setOwnError(e);
     if (e === null) clearFileError(null);
@@ -80,6 +91,29 @@ export function BroadcastsView() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // A notification about a broadcast that was removed from this computer leads
+  // here all the same: say so instead of showing nothing. Worked out from the
+  // list as it is, so a broadcast that is only just arriving is not called removed
+  // once the list has it.
+  const focusGone =
+    focus != null && loaded && focusDismissed !== focus && !broadcasts.some((b) => b.conversation_id === focus);
+
+  const counts = useMemo(() => clearCounts(broadcasts), [broadcasts]);
+  const autoClear = config?.ui.broadcast_auto_clear ?? false;
+  const setAutoClear = (on: boolean) => {
+    if (!config) return;
+    setError(null);
+    void saveConfig({ ...config, ui: { ...config.ui, broadcast_auto_clear: on } }).then((ok) => {
+      if (!ok) {
+        const { issues, error: failure } = useNetworkStore.getState();
+        setError(issues.map((i) => i.message).join(" ") || failure || "The preference could not be saved.");
+        return;
+      }
+      // Switched on: what is already due goes now.
+      void load();
+    });
+  };
 
   const nameOf = (employeeId: string) =>
     directory?.employees.find((e) => e.employee_id === employeeId)?.display_name ?? UNKNOWN_EMPLOYEE;
@@ -130,9 +164,9 @@ export function BroadcastsView() {
     };
   }, [selected, broadcasts, peers]);
 
+  // One reaction per person: the store decides between replacing and taking back.
   const react = (b: BroadcastView, emoji: string) => {
-    const mine = b.reactions.some((r) => r.employee_id === me && r.emoji === emoji);
-    api.messages.react(b.conversation_id, b.conversation_id, emoji, mine).catch((e) => setError(errorMessage(e)));
+    void useBroadcastStore.getState().react(b.conversation_id, emoji, me);
   };
 
   const remove = (b: BroadcastView) => {
@@ -145,15 +179,18 @@ export function BroadcastsView() {
     api.messages.delete(b.conversation_id, b.conversation_id).catch((e) => setError(errorMessage(e)));
   };
 
-  const removeForMe = (b: BroadcastView) => {
-    if (
-      !window.confirm(
-        "Remove this broadcast from your own list?\n\nOnly this computer is affected. Nothing is sent, everyone else still has it, and it cannot be brought back here.",
-      )
-    )
+  // Confirmed in the dialog: one broadcast, or all of them, leave this computer.
+  const confirmRemoval = () => {
+    const what = asking;
+    setAsking(null);
+    if (!what) return;
+    if (what === "all") {
+      setSelected(null);
+      void useBroadcastStore.getState().clear();
       return;
-    if (selected === b.conversation_id) setSelected(null);
-    api.messages.deleteForMe(b.conversation_id).catch((e) => setError(errorMessage(e)));
+    }
+    if (selected === what.conversation_id) setSelected(null);
+    void useBroadcastStore.getState().remove(what.conversation_id);
   };
 
   const reply = (b: BroadcastView) => {
@@ -167,6 +204,50 @@ export function BroadcastsView() {
         <PageHeader
           title="Broadcast"
           subtitle="One message to everyone, to departments or to chosen people. Each person receives it as a broadcast; a reply goes to the sender only."
+          actions={
+            <>
+              <label
+                className={clsx("flex items-center gap-2 text-[12.5px] text-muted", (!config || savingConfig) && "opacity-50")}
+                title={AUTO_CLEAR_DESCRIPTION}
+              >
+                <span>Clear after {AUTO_CLEAR_HOURS} hours</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoClear}
+                  aria-label={`Remove read broadcasts from this computer after ${AUTO_CLEAR_HOURS} hours`}
+                  data-testid="broadcast-auto-clear"
+                  disabled={!config || savingConfig}
+                  onClick={() => setAutoClear(!autoClear)}
+                  className={clsx(
+                    "relative shrink-0 h-5 w-9 rounded-full transition-colors duration-200",
+                    autoClear ? "bg-brand-500" : "bg-[var(--border-strong)]",
+                  )}
+                >
+                  <span
+                    className={clsx(
+                      "absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform duration-200",
+                      autoClear && "translate-x-4",
+                    )}
+                  />
+                </button>
+              </label>
+              <Button
+                size="sm"
+                type="button"
+                disabled={counts.total === 0}
+                data-testid="broadcast-clear"
+                title={
+                  counts.total === 0
+                    ? "There is no broadcast on this computer to remove"
+                    : "Remove every broadcast from this computer. Nothing is sent; everyone else keeps theirs."
+                }
+                onClick={() => setAsking("all")}
+              >
+                <Eraser size={15} /> Clear
+              </Button>
+            </>
+          }
         />
         <div className="flex-1 overflow-y-auto px-6 py-4 flex flex-col gap-4">
           <BroadcastComposer
@@ -181,6 +262,21 @@ export function BroadcastsView() {
             <div role="alert" className="rounded-xl border border-danger/25 bg-danger/10 text-danger text-[13px] px-3 py-2 flex items-start gap-2">
               <span className="flex-1">{error}</span>
               <button type="button" title="Dismiss" onClick={() => setError(null)}>
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
+          {focusGone && (
+            <div
+              role="status"
+              data-testid="broadcast-removed-notice"
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] text-[13px] text-muted px-3 py-2 flex items-start gap-2"
+            >
+              <span className="flex-1">
+                That broadcast was removed from this computer, so there is nothing to show. Everyone else still has it.
+              </span>
+              <button type="button" title="Dismiss" onClick={() => setFocusDismissed(focus)}>
                 <X size={14} />
               </button>
             </div>
@@ -249,7 +345,7 @@ export function BroadcastsView() {
                     onSelect={() => setSelected(b.conversation_id === selected ? null : b.conversation_id)}
                     onReact={(emoji) => react(b, emoji)}
                     onDelete={() => remove(b)}
-                    onRemoveForMe={() => removeForMe(b)}
+                    onRemoveForMe={() => setAsking(b)}
                     onReply={() => reply(b)}
                   />
                 </li>
@@ -258,6 +354,15 @@ export function BroadcastsView() {
           )}
         </div>
       </div>
+
+      {asking && (
+        <ClearBroadcastsDialog
+          counts={asking === "all" ? counts : { total: 1, unread: isUnreadBroadcast(asking) ? 1 : 0 }}
+          one={asking === "all" ? undefined : asking.mine ? "your broadcast" : `the broadcast from ${asking.sender_name}`}
+          onCancel={() => setAsking(null)}
+          onConfirm={confirmRemoval}
+        />
+      )}
 
       {current && (
         <StatusPanel
@@ -299,11 +404,9 @@ function BroadcastCard({
   const deleted = b.deleted_ms != null;
   const unread = !b.mine && b.unread_count > 0 && !deleted;
   const [picker, setPicker] = useState(false);
-  const grouped = useMemo(() => {
-    const m = new Map<string, string[]>();
-    for (const r of b.reactions) m.set(r.emoji, [...(m.get(r.emoji) ?? []), r.employee_id]);
-    return [...m.entries()];
-  }, [b.reactions]);
+  // One reaction per person: this employee's own is highlighted wherever it can be chosen.
+  const grouped = useMemo(() => groupReactions(b.reactions, me), [b.reactions, me]);
+  const own = myReaction(b.reactions, me);
 
   return (
     <article
@@ -379,32 +482,30 @@ function BroadcastCard({
 
       {!deleted && (
         <div className="flex items-center gap-1.5 flex-wrap">
-          {grouped.map(([emoji, who]) => {
-            const mine = me != null && who.includes(me);
-            return (
-              <button
-                key={emoji}
-                type="button"
-                onClick={() => onReact(emoji)}
-                title={`${who.map(nameOf).join(", ")}${mine ? " · click to take yours back" : ""}`}
-                aria-pressed={mine}
-                className={clsx(
-                  "h-7 px-2 rounded-full border text-[13px] inline-flex items-center gap-1",
-                  mine ? "border-brand-500/50 bg-brand-500/10" : "border-[var(--border)] hover:bg-[var(--surface-2)]",
-                )}
-              >
-                <span>{emoji}</span>
-                <span className="text-[12px] text-muted">{who.length}</span>
-              </button>
-            );
-          })}
-          <span className="inline-flex items-center gap-0.5 ml-1" aria-label="React">
-            {QUICK_REACTIONS.filter((e) => !grouped.some(([g]) => g === e)).map((e) => (
+          {grouped.map((g) => (
+            <button
+              key={g.emoji}
+              type="button"
+              onClick={() => onReact(g.emoji)}
+              title={reactionChipTitle(g, nameOf)}
+              aria-pressed={g.mine}
+              data-own-reaction={g.mine || undefined}
+              className={clsx(
+                "h-7 px-2 rounded-full border text-[13px] inline-flex items-center gap-1",
+                g.mine ? "border-brand-500/50 bg-brand-500/10" : "border-[var(--border)] hover:bg-[var(--surface-2)]",
+              )}
+            >
+              <span>{g.emoji}</span>
+              <span className="text-[12px] text-muted">{g.who.length}</span>
+            </button>
+          ))}
+          <span className="inline-flex items-center gap-0.5 ml-1" aria-label={own ? "Change your reaction" : "React"}>
+            {QUICK_REACTIONS.filter((e) => !grouped.some((g) => g.emoji === e)).map((e) => (
               <button
                 key={e}
                 type="button"
                 onClick={() => onReact(e)}
-                title={`React with ${e}`}
+                title={own ? `React with ${e} instead of ${own}` : `React with ${e}`}
                 className="h-7 w-7 rounded-lg text-[15px] grid place-items-center opacity-60 hover:opacity-100 hover:bg-[var(--surface-2)]"
               >
                 {e}
@@ -413,8 +514,8 @@ function BroadcastCard({
             <span className="relative">
               <button
                 type="button"
-                title="More reactions"
-                aria-label="More reactions"
+                title={own ? "Choose another reaction" : "More reactions"}
+                aria-label={own ? "Choose another reaction" : "More reactions"}
                 onClick={() => setPicker((p) => !p)}
                 className="h-7 w-7 rounded-lg grid place-items-center text-muted hover:text-[var(--text)] hover:bg-[var(--surface-2)]"
               >
@@ -426,7 +527,7 @@ function BroadcastCard({
                     onClose={() => setPicker(false)}
                     onPick={(e) => {
                       setPicker(false);
-                      // Picking one you already gave takes it back, as the chips do.
+                      // The one already given takes it back; any other takes its place.
                       onReact(e);
                     }}
                   />
@@ -462,9 +563,10 @@ function BroadcastCard({
           variant="ghost"
           type="button"
           onClick={onRemoveForMe}
-          title="Remove from my list: this computer only, nothing is sent"
+          data-testid="broadcast-remove"
+          title="Remove from this computer: nothing is sent, everyone else keeps it"
         >
-          Remove for me
+          <Eraser size={14} /> Remove from this computer
         </Button>
         {b.mine && !deleted && b.text && !editing && (
           <Button
