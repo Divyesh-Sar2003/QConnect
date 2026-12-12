@@ -1266,3 +1266,31 @@ its transfer runs through another message is covered by the code path only, not
 by a test. The waiting-event bound was not measured on a large database (one
 `COUNT` per event of an author outside the department). macOS and Linux were
 not tried.
+
+### Stage 9 — on screen, 12 December 2026
+
+Windows 11, release programs of version 0.4.0 on scratch data (one Admin, one
+employee), driven through the real commands and with real mouse input.
+
+| Checked | Result |
+|---|---|
+| Navigation rail, 1280 px and at the minimum 960x640 | labels at full width; icons with badges when narrow; nothing cut off with all Admin entries |
+| Chat list | Notes to Self first; All / Unread / Direct chips; file name and "Forwarded" in previews; waiting-file and unread counts |
+| Chat-row menu | Mark as unread, Pin, Mute, Delete chat |
+| File request | Accept / Decline card, nothing fetched before Accept; after Accept the file verified and copied to Received Files\<conversation>; the sender reads "Received by <name>" |
+| Group details | picture set on one computer and shown on the other; "Created by"; Creator / Admin / Member badges |
+| Message menu | the eight actions in order; Edit off on somebody else's message; only this menu open |
+| Forward dialog, Saved Messages, Settings, Received Files | open and show the expected content |
+| Swipe to reply (real drags) | 30 px: nothing; 120 px: reply mode with the cursor in the box; Escape cancels; a vertical drag: nothing; a drag on the text selects text |
+
+Found on screen and fixed: an error in the employee application's status bar
+(it asked for the Admin-only connection log; present since 0.3.0); role badges
+running over the designation in the group panel; the Admin name cut off in the
+rail.
+
+**Not checked.** Sounds by ear. macOS and Linux on a real desktop. Two physical
+computers. An installed copy (the installers were built, not run). A channel on
+screen (needs a second department and a grant). Touchpad two-finger swipe. A
+connection dropping in the middle of a transfer. Explorer's reaction to the zone
+mark on received files. An update from 0.3.0 with real data (covered by the
+migration tests only).
