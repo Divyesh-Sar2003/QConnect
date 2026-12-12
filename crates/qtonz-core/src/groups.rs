@@ -238,15 +238,15 @@ impl AppCore {
     /// Who is refused, in words, when a change to a group or channel is not allowed.
     fn refusal(channel: bool, e: anyhow::Error) -> anyhow::Error {
         if channel {
-            anyhow!("only the person who created the channel, or an administrator of the organization, can change it ({e})")
+            anyhow!("only the person who created the channel, or someone who has permission to create channels, can change it ({e})")
         } else {
             anyhow!("only a group administrator can change the group ({e})")
         }
     }
 
     /// Change name, description and/or permissions. In a group: administrators
-    /// only. In a department channel: its creator or an administrator of the
-    /// organization, and there are no permissions to change. The conversation stays
+    /// only. In a department channel: its creator or a holder of the permission to
+    /// create channels, and there are no permissions to change. The conversation stays
     /// the same one: its id, members and messages are not touched.
     pub async fn group_update(
         &self,

@@ -291,8 +291,8 @@ pub async fn groups_info(
 }
 
 /// Set the picture of a group or channel from an image file (`path`), or remove it
-/// (`path` absent). Group administrators; for a channel its creator or an
-/// administrator of the organization.
+/// (`path` absent). Group administrators; for a channel its creator or a
+/// holder of the permission to create channels.
 #[tauri::command]
 pub async fn groups_set_picture(
     state: State<'_, CoreState>,
@@ -307,7 +307,7 @@ pub async fn groups_set_picture(
 }
 
 /// Change name, description and/or permissions (group administrators; for a
-/// channel its creator or an administrator of the organization).
+/// channel its creator or a holder of the permission to create channels).
 #[tauri::command]
 pub async fn groups_update(
     state: State<'_, CoreState>,

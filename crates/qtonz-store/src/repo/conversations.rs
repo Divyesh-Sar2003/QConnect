@@ -17,7 +17,32 @@ pub fn exists(conn: &Connection, conv: &ConversationId) -> Result<bool, StoreErr
         .is_some())
 }
 
-/// Create a DM conversation between two employees (idempotent).
+/// The stored kind of a conversation, `None` if there is no such row.
+pub fn kind_of(conn: &Connection, conv: &ConversationId) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT kind FROM conversations WHERE conversation_id = ?1",
+            params![conv],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Stored kind of a direct conversation.
+pub const KIND_DM: &str = "dm";
+
+/// A row with this id exists and is of another kind than the caller means: the id
+/// of a direct conversation and of Notes to Self can be computed by anybody, so
+/// finding a row under it proves nothing about what the row is. Nothing is ever
+/// written into such a row on the strength of its id.
+fn wrong_kind(conv: &ConversationId, wanted: &str, found: &str) -> StoreError {
+    StoreError::Internal(format!(
+        "conversation {conv} is stored as \"{found}\", not \"{wanted}\"; nothing was written to it"
+    ))
+}
+
+/// Create a DM conversation between two employees (idempotent). Fails if a
+/// conversation of another kind is stored under that id.
 pub fn ensure_dm(
     conn: &Connection,
     conv: &ConversationId,
@@ -25,8 +50,10 @@ pub fn ensure_dm(
     b: &str,
     now_ms: i64,
 ) -> Result<(), StoreError> {
-    if exists(conn, conv)? {
-        return Ok(());
+    match kind_of(conn, conv)?.as_deref() {
+        Some(KIND_DM) => return Ok(()),
+        Some(other) => return Err(wrong_kind(conv, KIND_DM, other)),
+        None => {}
     }
     conn.execute(
         "INSERT INTO conversations (conversation_id, kind, created_ms, updated_ms) VALUES (?1, 'dm', ?2, ?2)",
@@ -48,15 +75,17 @@ pub const NOTES_TITLE: &str = "Notes to Self";
 
 /// Create the Notes to Self conversation of `owner` (idempotent): a conversation
 /// of its own kind whose only member is that employee. Returns whether it was
-/// created now.
+/// created now. Fails if a conversation of another kind is stored under that id.
 pub fn ensure_notes(
     conn: &Connection,
     conv: &ConversationId,
     owner: &str,
     now_ms: i64,
 ) -> Result<bool, StoreError> {
-    if exists(conn, conv)? {
-        return Ok(false);
+    match kind_of(conn, conv)?.as_deref() {
+        Some(KIND_NOTES) => return Ok(false),
+        Some(other) => return Err(wrong_kind(conv, KIND_NOTES, other)),
+        None => {}
     }
     conn.execute(
         "INSERT INTO conversations (conversation_id, kind, title, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?4)",
@@ -448,4 +477,47 @@ pub fn cleared_lamport(conn: &Connection, conv: &ConversationId) -> Result<u64, 
         )
         .optional()?
         .unwrap_or(0) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::{channels, groups};
+    use crate::Store;
+    use qtonz_proto::EmployeeId;
+
+    /// The ids of Notes to Self and of a direct conversation can be computed by
+    /// anybody. A row of another kind that sits on such an id is never taken for
+    /// the notes or the direct conversation (`docs/11` §8, finding 1).
+    #[test]
+    fn a_row_of_another_kind_is_never_taken_for_notes_or_a_direct_conversation() {
+        let s = Store::open_in_memory().unwrap();
+        s.with_conn(|c| {
+            let (a, b) = (EmployeeId::new("A"), EmployeeId::new("B"));
+            let notes = ConversationId::for_notes(&a);
+            let dm = ConversationId::for_dm(&a, &b);
+
+            // A group and a channel squatting on the two ids.
+            groups::create_shell(c, &notes, 1)?;
+            channels::create_shell(c, &dm, 1)?;
+            assert!(ensure_notes(c, &notes, "A", 2).is_err());
+            assert!(ensure_dm(c, &dm, "A", "B", 2).is_err());
+            assert!(!is_notes(c, &notes)?);
+            assert!(members(c, &notes)?.is_empty(), "nothing was added to it");
+            assert!(members(c, &dm)?.is_empty());
+
+            // The real ones are made once and found again.
+            c.execute("DELETE FROM conversations", [])?;
+            assert!(ensure_notes(c, &notes, "A", 3)?);
+            assert!(!ensure_notes(c, &notes, "A", 4)?);
+            ensure_dm(c, &dm, "A", "B", 3)?;
+            ensure_dm(c, &dm, "A", "B", 4)?;
+            assert_eq!(members(c, &dm)?, vec!["A", "B"]);
+            // Nor is the one taken for the other.
+            assert!(ensure_dm(c, &notes, "A", "B", 5).is_err());
+            assert!(ensure_notes(c, &dm, "A", 5).is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
 }

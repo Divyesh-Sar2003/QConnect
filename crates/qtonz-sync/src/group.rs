@@ -45,18 +45,50 @@ pub const MAX_AVATAR_EDGE: u32 = 512;
 /// May these bytes be stored as the picture of a group or channel? They must be a
 /// JPEG no larger than [`MAX_AVATAR_BYTES`] and [`MAX_AVATAR_EDGE`] that decodes
 /// completely. Checked by every device before it stores a picture, whoever sent it.
+///
+/// The bytes come from another computer. The size and signature are checked first,
+/// then the dimensions the header states, and only then is the picture decoded; a
+/// decoder that panics on them counts as "not a picture" ([`without_panic`]), so
+/// such an event is rejected like any other bad one instead of aborting the
+/// transaction it arrived in, again and again.
 pub fn avatar_ok(bytes: &[u8]) -> bool {
     if bytes.len() > MAX_AVATAR_BYTES || !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return false;
     }
-    let mut reader =
-        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_AVATAR_EDGE);
-    limits.max_image_height = Some(MAX_AVATAR_EDGE);
-    limits.max_alloc = Some(8 * 1024 * 1024);
-    reader.limits(limits);
-    reader.decode().is_ok()
+    let reader = || {
+        let mut reader =
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_AVATAR_EDGE);
+        limits.max_image_height = Some(MAX_AVATAR_EDGE);
+        limits.max_alloc = Some(8 * 1024 * 1024);
+        reader.limits(limits);
+        reader
+    };
+    without_panic(|| {
+        let Ok((w, h)) = reader().into_dimensions() else {
+            return false;
+        };
+        if w == 0 || h == 0 || w > MAX_AVATAR_EDGE || h > MAX_AVATAR_EDGE {
+            return false;
+        }
+        #[cfg(test)]
+        AVATAR_DECODES.with(|n| n.set(n.get() + 1));
+        reader().decode().is_ok()
+    })
+}
+
+/// Run a check on bytes from elsewhere; a panic inside it is the answer "no".
+/// (The panic hook still logs it once.)
+pub(crate) fn without_panic(check: impl FnOnce() -> bool) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many pictures this thread has decoded: the tests of `docs/11` §8 count
+    /// with it that nothing is decoded before authority is known, and nothing twice.
+    pub(crate) static AVATAR_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The picture a `GroupUpdated` event asks for is acceptable (or it asks for none).
@@ -170,7 +202,15 @@ impl State {
 }
 
 fn valid_creation(conv: &ConversationId, e: &Event) -> Option<GroupCreated> {
-    if e.kind != EventKind::GroupCreated || e.id.as_uuid() != conv.as_uuid() {
+    if e.kind != EventKind::GroupCreated
+        || e.id.as_uuid() != conv.as_uuid()
+        || e.conversation_id != *conv
+    {
+        return None;
+    }
+    // The id of a direct conversation or of somebody's Notes to Self can be
+    // computed by anyone: no group is ever created on one.
+    if conv.is_derived() {
         return None;
     }
     let body: GroupCreated = cbor::decode(&e.body).ok()?;
@@ -682,6 +722,19 @@ mod tests {
             .unwrap();
             out
         };
+        // Too many bytes, the wrong signature and too many pixels are turned away
+        // before anything is decoded.
+        let decoded = AVATAR_DECODES.with(|n| n.get());
+        for early in [&b"hello".to_vec(), &png, &heavy, &wide] {
+            assert!(!avatar_ok(early));
+        }
+        assert_eq!(AVATAR_DECODES.with(|n| n.get()), decoded);
+        // A decoder that panics on hostile bytes is an answer, "not a picture",
+        // not the end of the transaction the event arrived in.
+        assert!(!without_panic(|| panic!(
+            "index out of bounds in a decoder"
+        )));
+        assert!(without_panic(|| true));
         for bad in [b"hello".to_vec(), cut, png, heavy, wide] {
             assert!(!avatar_ok(&bad));
             let id = l.push("A", EventKind::GroupUpdated, picture(bad));

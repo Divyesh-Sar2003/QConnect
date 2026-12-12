@@ -90,19 +90,6 @@ pub fn created_ms(conn: &Connection, conv: &ConversationId) -> Result<Option<u64
         .map(|v| v as u64))
 }
 
-/// Is `employee` an active administrator of the organization in this device's
-/// directory?
-pub fn is_org_admin(conn: &Connection, employee: &str) -> Result<bool, StoreError> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM users WHERE employee_id = ?1 AND is_admin = 1 AND status = 'active'",
-            params![employee],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
-}
-
 /// Store the name, description and picture of a channel as its events define them.
 pub fn set_meta(
     conn: &Connection,
@@ -212,7 +199,9 @@ pub fn replace_grants(
 /// Was `employee` allowed to create a channel at `at_ms` (the creation time the event
 /// states)? True if a grant covers that moment: issued before it (within the clock
 /// tolerance) and not revoked by then. The answer for a given event does not change
-/// when the grant is revoked later.
+/// when the grant is revoked later. The same question decides who, besides its
+/// creator, may rename a channel or change its picture at `at_ms`
+/// (`qtonz_sync::channel::may_manage_at`).
 pub fn may_create(conn: &Connection, employee: &str, at_ms: u64) -> Result<bool, StoreError> {
     Ok(conn
         .query_row(

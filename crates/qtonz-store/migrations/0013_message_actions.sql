@@ -42,6 +42,9 @@ CREATE INDEX idx_saved_messages_recent ON saved_messages(saved_ms DESC);
 -- Saved Messages replaces "Starred": every star becomes a saved message, so nobody
 -- loses one. The time of saving is not known for a star; the time of this migration
 -- stands in for it, with the message's own time breaking the tie in the list.
+-- Not a message this employee deleted "for me" (`hidden_messages`): it stays gone.
+-- (That condition was added in place after a review, before this migration had
+-- been part of any released installer: docs/11 section 8, finding 5.)
 INSERT OR IGNORE INTO saved_messages
   (message_id, conversation_id, conversation_title, conversation_kind, sender_employee, sender_name,
    text, created_ms, saved_ms, attachments)
@@ -65,4 +68,5 @@ SELECT m.message_id, m.conversation_id,
             FROM attachments a WHERE a.message_id = m.message_id),
          '[]')
 FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id
-WHERE m.is_starred = 1 AND m.deleted_ms IS NULL;
+WHERE m.is_starred = 1 AND m.deleted_ms IS NULL
+  AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id);

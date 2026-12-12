@@ -29,6 +29,10 @@ const MAX_BATCH_BYTES: usize = 700 * 1024;
 /// A queued event sent to a connected device is not re-sent for this long unless the
 /// device reconnects (its ACK normally removes the row within milliseconds).
 pub const RETRY_AFTER_MS: i64 = 30_000;
+/// How many events may wait unapplied in one department channel for authors whom
+/// this device's directory does not put in the department. Beyond it such events are
+/// not accepted (and not acknowledged, so they are offered again later).
+pub const MAX_WAITING_PER_CHANNEL: usize = 2000;
 
 pub struct SyncEngine {
     store: Arc<Store>,
@@ -156,8 +160,13 @@ impl SyncEngine {
                 if !conversations::exists(tx, &conv)? {
                     return Err(SyncError::UnknownConversation);
                 }
-                // Whoever may manage a channel (its creator, an administrator of the
-                // organization) changes its name and picture without being in its
+                // A row of another kind on the id of a direct conversation or of
+                // notes is not that conversation: nothing is written into it.
+                if squatted(tx, &conv)? {
+                    return Err(SyncError::Invalid(SQUATTED.into()));
+                }
+                // Whoever may manage a channel (its creator, a holder of a channel
+                // grant) changes its name and picture without being in its
                 // department.
                 if !conversations::is_member(tx, &conv, me.as_str())?
                     && !(kind == EventKind::GroupUpdated
@@ -489,10 +498,14 @@ impl SyncEngine {
                 for (conv, _) in channels::all(tx)? {
                     let change = crate::channel::follow_directory(tx, &conv, now)?;
                     let stats = apply_pending(tx, &conv, me.as_ref().map(|m| m.as_str()), now)?;
+                    // The grants may have changed too: a change of name or picture
+                    // that this device accepted before it knew of a revocation no
+                    // longer counts, here as on every other device.
+                    let dropped = crate::channel::recompute(tx, &conv, None)? == Some(true);
                     out.members_added |= !change.added.is_empty();
                     out.new_messages += stats.new_messages;
                     out.notifications += stats.new_notifications;
-                    if !change.is_empty() || stats.applied > 0 {
+                    if !change.is_empty() || stats.applied > 0 || dropped {
                         out.changed.push(conv);
                     }
                 }
@@ -973,6 +986,22 @@ fn employee_of(conn: &Connection, device: &DeviceId) -> Result<Option<String>, S
         .optional()?)
 }
 
+/// Why nothing is taken into, written into or offered from a squatted row.
+const SQUATTED: &str =
+    "this conversation id belongs to a direct conversation or to somebody's notes, and what is stored under it is neither";
+
+/// A conversation of another kind stored under an id that is computed from names
+/// (a direct conversation's, or somebody's Notes to Self). No rule of this build
+/// creates such a row; one written by an earlier build, or by anything else, is
+/// inert: nothing is accepted into it, authored in it or offered from it.
+fn squatted(conn: &Connection, conv: &ConversationId) -> Result<bool, SyncError> {
+    if !conv.is_derived() {
+        return Ok(false);
+    }
+    Ok(conversations::kind_of(conn, conv)?
+        .is_some_and(|k| k != conversations::KIND_DM && k != conversations::KIND_NOTES))
+}
+
 fn devices_of(conn: &Connection, employee: &str) -> Result<Vec<DeviceId>, SyncError> {
     let mut st =
         conn.prepare("SELECT device_id FROM devices WHERE employee_id = ?1 AND status = 'active'")?;
@@ -986,20 +1015,24 @@ fn shared_conversations(
     peer_emp: &str,
     me: Option<&EmployeeId>,
 ) -> Result<Vec<ConversationId>, SyncError> {
+    let mut shared = Vec::new();
     if me.map(|m| m.as_str() == peer_emp).unwrap_or(false) {
-        Ok(conversations::all_ids(conn)?)
+        for conv in conversations::all_ids(conn)? {
+            if !squatted(conn, &conv)? {
+                shared.push(conv);
+            }
+        }
     } else {
         // "Ever", not "currently": someone removed from a group must still learn
         // that they were removed. What they receive is limited by `Visibility`.
         // Never somebody's Notes to Self: those are shared with nobody.
-        let mut shared = Vec::new();
         for conv in groups::with_member_ever(conn, peer_emp)? {
-            if !conversations::is_notes(conn, &conv)? {
+            if !conversations::is_notes(conn, &conv)? && !squatted(conn, &conv)? {
                 shared.push(conv);
             }
         }
-        Ok(shared)
     }
+    Ok(shared)
 }
 
 pub fn is_control(kind: EventKind) -> bool {
@@ -1104,7 +1137,13 @@ fn bootstrap_groups(
     };
     for e in events.iter().filter(|e| e.kind == EventKind::GroupCreated) {
         let conv = e.conversation_id;
-        if e.id.as_uuid() != conv.as_uuid() || groups::kind(conn, &conv)?.is_some() {
+        // A group's id is the id of its creating event, drawn when it was created:
+        // never one that is computed from names (a direct conversation's, or
+        // somebody's Notes to Self), whoever the event names as members.
+        if e.id.as_uuid() != conv.as_uuid()
+            || conv.is_derived()
+            || groups::kind(conn, &conv)?.is_some()
+        {
             continue;
         }
         let Ok(body) = qtonz_proto::cbor::decode::<GroupCreated>(&e.body) else {
@@ -1241,6 +1280,19 @@ fn validate(
     // A broadcast likewise: its members are named by its creating event, which may be
     // in this very batch and is applied after all of it has been stored.
     let kind = groups::kind(conn, &e.conversation_id).map_err(|x| x.to_string())?;
+    // The id of a direct conversation, or of somebody's Notes to Self, can be
+    // computed by anyone. Whatever else is stored under such an id is not a
+    // conversation anything is taken into; and an event that would create a group,
+    // a broadcast or a channel never belongs under one.
+    if e.conversation_id.is_derived()
+        && (squatted(conn, &e.conversation_id).map_err(|x| x.to_string())?
+            || matches!(
+                e.kind,
+                EventKind::GroupCreated | EventKind::BroadcastCreated | EventKind::ChannelCreated
+            ))
+    {
+        return Err(SQUATTED.into());
+    }
     if kind.as_deref() == Some(channels::KIND) {
         // A device takes channel events only while its own employee is in the
         // department (or for what that employee wrote elsewhere). A sender whose
@@ -1252,6 +1304,36 @@ fn validate(
                 channels::in_department(conn, me.as_str(), &d).map_err(|x| x.to_string())?;
             if !member && author != me.as_str() {
                 return Err("this employee is not in the channel's department".into());
+            }
+        }
+        if e.kind == EventKind::GroupUpdated {
+            // A change of name or picture: only from who might manage the channel
+            // at the time it states, a question every device answers alike from
+            // the signed directory. Refused here, it is neither stored nor looked
+            // at again; a device whose directory is only late is offered it again.
+            if !crate::channel::may_manage_at(conn, &e.conversation_id, author, e.created_ms)
+                .map_err(|x| x.to_string())?
+            {
+                return Err(
+                    "its author neither created the channel nor held a channel grant at that time"
+                        .into(),
+                );
+            }
+        } else if e.kind != EventKind::ChannelCreated
+            && !conversations::is_member(conn, &e.conversation_id, author)
+                .map_err(|x| x.to_string())?
+        {
+            // Somebody the directory does not put in the department: the event
+            // will wait (the directory may only be late). Not without limit.
+            let waiting: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE applied = 0 AND conversation_id = ?1",
+                    params![e.conversation_id],
+                    |r| r.get(0),
+                )
+                .map_err(|x| x.to_string())?;
+            if waiting >= MAX_WAITING_PER_CHANNEL as i64 {
+                return Err("too many events are already waiting in this channel".into());
             }
         }
         return Ok(());
@@ -3084,7 +3166,8 @@ mod tests {
     #[test]
     fn channel_is_managed_by_its_creator_and_administrators_only() {
         // A creates the channel for DEV without being in DEV. B, C and D are in DEV;
-        // D is an administrator of the organization.
+        // D is an administrator of the organization, which gives no say over a
+        // channel: its creator has that, and whoever holds a channel grant.
         let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
         let (a, b, c, d) = (&n[0], &n[1], &n[2], &n[3]);
         let all = [a, b, c, d];
@@ -3094,7 +3177,8 @@ mod tests {
             move_to(&all, emp, "DEV");
         }
         make_admin(&all, "QT-D");
-        grants(&all, &[("QT-A", now_ms() as u64 - 1_000, None)]);
+        let granted = now_ms() as u64 - 1_000;
+        grants(&all, &[("QT-A", granted, None)]);
         let conv = a
             .engine
             .create_channel("DEV", "Releases", "Build talk")
@@ -3211,24 +3295,43 @@ mod tests {
             assert_eq!(channel_meta(x, &conv).2, Some(jpeg(31)));
         }
 
-        // B's computer is made to believe B is an administrator (a changed program
-        // would simply skip the check). Its rename leaves B, and C does not apply it.
-        make_admin(&[b], "QT-B");
+        // B's computer is made to believe B holds a channel grant (a changed program
+        // would simply skip the check). Its rename leaves B; C and D refuse it when
+        // it arrives and keep nothing of it. Nothing has to be done to either of
+        // them, then or later, for the two to agree.
+        grants(&[b], &[("QT-A", granted, None), ("QT-B", granted, None)]);
         rename(b, conv, "Hijacked").unwrap();
-        flush(b, c, true);
-        flush(b, d, true);
-        assert_eq!(channel_meta(c, &conv).0, "Release notes");
-        assert_eq!(channel_meta(d, &conv).0, "Release notes");
-        // Had the directory really said so and only been late, it applies on arrival.
-        make_admin(&[c], "QT-B");
-        let outcome = follow(&[c]);
-        assert!(outcome[0].changed.contains(&conv));
-        assert_eq!(channel_meta(c, &conv).0, "Hijacked");
-        assert_eq!(channel_meta(d, &conv).0, "Release notes");
+        for x in [c, d] {
+            let held = log(x, &conv);
+            flush(b, x, true);
+            assert_eq!(log(x, &conv), held, "refused on receipt");
+            assert_eq!(channel_meta(x, &conv).0, "Release notes");
+            follow(&[x]);
+            assert_eq!(channel_meta(x, &conv).0, "Release notes");
+        }
+        // An administrator of the organization has no say by being one.
+        assert!(rename(d, conv, "Shipping").is_err());
 
-        // An administrator in the department renames it, and removes the picture.
-        // D never applied B's rename; C did. After D's change they agree again,
-        // because D's change is the later one on both.
+        // The directory gives C and D channel grants. D renames the channel and
+        // removes the picture.
+        let t = now_ms() as u64;
+        grants(
+            &[a, c, d],
+            &[
+                ("QT-A", granted, None),
+                ("QT-C", t - 1, None),
+                ("QT-D", t - 1, None),
+            ],
+        );
+        grants(
+            &[b],
+            &[
+                ("QT-A", granted, None),
+                ("QT-B", granted, None),
+                ("QT-C", t - 1, None),
+                ("QT-D", t - 1, None),
+            ],
+        );
         rename(d, conv, "Shipping").unwrap();
         update(
             d,
@@ -3258,19 +3361,563 @@ mod tests {
 
         // Two changes made without knowing of each other: whichever sorts later
         // wins on every device, in whatever order they arrive.
-        let one = rename(b, conv, "From B").unwrap();
+        let one = rename(c, conv, "From C").unwrap();
         let two = rename(d, conv, "From D").unwrap();
         assert_eq!(one.event.lamport, two.event.lamport);
-        flush(b, d, true);
-        flush(d, b, true);
+        flush(c, d, true);
         flush(d, c, true);
-        flush(b, c, true);
-        make_admin(&[d], "QT-B");
-        follow(&[d]);
+        flush(d, b, true);
+        flush(c, b, true);
         let winner = channel_meta(b, &conv).0;
-        assert!(winner == "From B" || winner == "From D");
+        assert!(winner == "From C" || winner == "From D");
         assert_eq!(channel_meta(c, &conv).0, winner);
         assert_eq!(channel_meta(d, &conv).0, winner);
+    }
+
+    /* ------------------------------------------- stage 8: review and fixes */
+
+    /// An event with any id, conversation and body, signed by `n`'s own key: what a
+    /// changed program can send.
+    fn signed(
+        n: &Node,
+        id: EventId,
+        conv: ConversationId,
+        seq: u64,
+        lamport: u64,
+        kind: EventKind,
+        body: Vec<u8>,
+    ) -> Event {
+        let mut e = Event {
+            id,
+            conversation_id: conv,
+            author_device: n.dev(),
+            author_employee: n.emp.clone(),
+            seq,
+            lamport,
+            created_ms: now_ms() as u64,
+            kind,
+            body,
+            signature: vec![],
+        };
+        e.signature = n.engine.key.sign(&e.signing_bytes().unwrap()).to_vec();
+        e
+    }
+
+    fn kind_of(n: &Node, conv: &ConversationId) -> Option<String> {
+        n.store.with_conn(|c| groups::kind(c, conv)).unwrap()
+    }
+
+    fn decodes() -> usize {
+        crate::group::AVATAR_DECODES.with(|n| n.get())
+    }
+
+    /// Finding 1. The id of somebody's Notes to Self, and of a direct conversation,
+    /// can be computed by anyone. No group, broadcast or channel can be created on
+    /// such an id, whoever is named in it and whoever hands it over; so the notes
+    /// and the direct conversation that are made there later are what they say.
+    #[test]
+    fn nothing_is_created_on_the_id_of_notes_or_of_a_direct_conversation() {
+        let n = network(&["QT-A", "QT-B", "QT-C"]);
+        let (a, b, c) = (&n[0], &n[1], &n[2]);
+        let all = [a, b, c];
+        for emp in ["QT-A", "QT-B", "QT-C"] {
+            move_to(&all, emp, "DEV");
+        }
+        grants(&all, &[("QT-B", now_ms() as u64 - 1_000, None)]);
+        let notes = ConversationId::for_notes(&a.emp);
+        let dm_ac = ConversationId::for_dm(&a.emp, &c.emp);
+        let dm_ab = ConversationId::for_dm(&a.emp, &b.emp);
+        let group_body = || {
+            cbor::encode(&GroupCreated {
+                name: "Notes to Self".into(),
+                description: String::new(),
+                image: None,
+                members: vec![a.emp.clone(), b.emp.clone()],
+                admins: vec![b.emp.clone()],
+                permissions: GroupPermissions::default(),
+            })
+            .unwrap()
+        };
+        let broadcast_body = || {
+            cbor::encode(&BroadcastCreated {
+                audience: BroadcastAudience::Selected,
+                departments: vec![],
+                recipients: vec![a.emp.clone()],
+                text: "hello".into(),
+                attachments: vec![],
+                directory_version: 1,
+            })
+            .unwrap()
+        };
+        let channel_body = || {
+            cbor::encode(&ChannelCreated {
+                department_id: "DEV".into(),
+                name: "Notes".into(),
+                description: String::new(),
+            })
+            .unwrap()
+        };
+        let mut seq = 0;
+        for conv in [notes, dm_ac, dm_ab] {
+            for (kind, body) in [
+                (EventKind::GroupCreated, group_body()),
+                (EventKind::BroadcastCreated, broadcast_body()),
+                (EventKind::ChannelCreated, channel_body()),
+            ] {
+                seq += 1;
+                let e = signed(b, EventId(conv.0), conv, seq, 1, kind, body);
+                // The rules that need nothing but the event say no as well.
+                assert!(!crate::group::replay(&conv, std::slice::from_ref(&e)).created);
+                assert!(crate::broadcast::valid_creation(&conv, &e).is_err());
+                assert!(crate::channel::valid_creation(&conv, &e).is_err());
+                for from in [b, c] {
+                    a.engine
+                        .receive_batch(from.dev(), std::slice::from_ref(&e))
+                        .unwrap();
+                    let kind_here = kind_of(a, &conv);
+                    assert!(
+                        kind_here.is_none() || kind_here.as_deref() == Some("dm"),
+                        "{kind:?} made a {kind_here:?} of {conv}"
+                    );
+                }
+            }
+        }
+        // Nothing was made of the notes or of the conversation with C at all, and
+        // the one with B (who is a party to it) is a direct conversation of two.
+        assert_eq!(kind_of(a, &notes), None);
+        assert_eq!(kind_of(a, &dm_ac), None);
+        if let Some(k) = kind_of(a, &dm_ab) {
+            assert_eq!(k, "dm");
+            assert_eq!(channel_members(a, &dm_ab), vec!["QT-A", "QT-B"]);
+            assert!(texts(a, &dm_ab).is_empty());
+        }
+
+        // A's notes are A's: one member, sent to nobody.
+        let conv = a.engine.ensure_notes().unwrap();
+        assert_eq!(conv, notes);
+        assert_eq!(kind_of(a, &notes).as_deref(), Some("notes"));
+        assert_eq!(channel_members(a, &notes), vec!["QT-A"]);
+        let note = say(a, notes, "for my eyes").unwrap();
+        assert!(note.targets.is_empty());
+        assert_eq!(a.engine.pending_count(), 0);
+        let with_c = a.engine.ensure_dm(&c.emp).unwrap();
+        assert_eq!(with_c, dm_ac);
+        assert_eq!(channel_members(a, &dm_ac), vec!["QT-A", "QT-C"]);
+        assert_eq!(say(a, dm_ac, "hello C").unwrap().targets, vec![c.dev()]);
+
+        // A device that already holds such a row (written before this rule):
+        // nothing more is taken into it, and it is never used as the notes.
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let notes = ConversationId::for_notes(&a.emp);
+        a.store
+            .with_tx(|tx| {
+                groups::create_shell(tx, &notes, 1)?;
+                tx.execute(
+                    "INSERT INTO conversation_members (conversation_id, employee_id, role, joined_lamport, joined_ms) VALUES (?1, 'QT-A', 'admin', 0, 1), (?1, 'QT-B', 'member', 0, 1)",
+                    params![notes],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let e = signed(
+            b,
+            EventId::new(),
+            notes,
+            1,
+            2,
+            EventKind::MessageCreated,
+            msg("hi"),
+        );
+        let out = a
+            .engine
+            .receive_batch(b.dev(), std::slice::from_ref(&e))
+            .unwrap();
+        assert_eq!(
+            (out.inserted, out.ack.len(), out.rejected.len()),
+            (0, 0, 1),
+            "{out:?}"
+        );
+        assert!(
+            a.engine.ensure_notes().is_err(),
+            "not silently used as the notes"
+        );
+        assert!(
+            say(a, notes, "a note").is_err(),
+            "and nothing is written into it"
+        );
+        assert!(log(a, &notes).is_empty());
+        assert!(a
+            .engine
+            .offer(b.dev())
+            .unwrap()
+            .unwrap()
+            .conversations
+            .iter()
+            .all(|x| x.conversation_id != notes));
+    }
+
+    /// Findings 2 and 3. Who may rename a channel is decided from records that
+    /// every device holds for the time the change states: the creator always, and
+    /// whoever held a channel grant at that time. The order in which a device
+    /// receives the change and a later revocation makes no difference; nobody's
+    /// directory has to be edited for the devices to agree; a change by anyone
+    /// else is refused on receipt, stored nowhere, and its picture never decoded.
+    #[test]
+    fn channel_changes_are_judged_the_same_on_every_device() {
+        let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
+        let (a, b, c, d) = (&n[0], &n[1], &n[2], &n[3]);
+        let all = [a, b, c, d];
+        let dev = [b, c, d];
+        move_to(&all, "QT-A", "QA");
+        for emp in ["QT-B", "QT-C", "QT-D"] {
+            move_to(&all, emp, "DEV");
+        }
+        let t = now_ms() as u64;
+        grants(
+            &all,
+            &[("QT-A", t - 1_000, None), ("QT-B", t - 1_000, None)],
+        );
+        let conv = a
+            .engine
+            .create_channel("DEV", "Releases", "")
+            .unwrap()
+            .event
+            .conversation_id;
+        for x in dev {
+            flush(a, x, true);
+        }
+
+        // B holds a grant and renames the channel. C receives the change at once.
+        let by_b = rename(b, conv, "Named by B").unwrap();
+        flush(b, c, true);
+        assert_eq!(channel_meta(c, &conv).0, "Named by B");
+        // Then B's grant is revoked as of a moment after that change. The directory
+        // that says so reaches A and D first. D receives the change only now, after
+        // the revocation: it counts all the same, as it does for C.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let revoked = now_ms() as u64;
+        let after = [
+            ("QT-A", t - 1_000, None),
+            ("QT-B", t - 1_000, Some(revoked)),
+        ];
+        grants(&[a, d], &after);
+        follow(&[a, d]);
+        flush(b, d, true);
+        for x in dev {
+            assert_eq!(
+                channel_meta(x, &conv).0,
+                "Named by B",
+                "the same everywhere"
+            );
+        }
+        assert_eq!(log(c, &conv), log(d, &conv));
+
+        // B and C have not heard of the revocation yet. B renames again, after it.
+        // C, who does not know better, shows that; D refuses it. When the
+        // directory reaches B and C the change drops out there: the same again.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let too_late = rename(b, conv, "After the revocation").unwrap();
+        assert!(too_late.event.created_ms > revoked);
+        flush(b, c, true);
+        assert_eq!(channel_meta(c, &conv).0, "After the revocation");
+        let out = d
+            .engine
+            .receive_batch(b.dev(), std::slice::from_ref(&too_late.event))
+            .unwrap();
+        assert_eq!((out.inserted, out.ack.len()), (0, 0), "{out:?}");
+        grants(&[b, c], &after);
+        let outcome = follow(&[b, c]);
+        assert!(outcome[1].changed.contains(&conv));
+        for x in dev {
+            assert_eq!(
+                channel_meta(x, &conv).0,
+                "Named by B",
+                "the same everywhere"
+            );
+        }
+
+        // From the revocation on B's own device refuses, and a change signed by B
+        // all the same is not accepted by anyone: not stored, not acknowledged.
+        assert!(rename(b, conv, "Hijacked").is_err());
+        let forged = signed(
+            b,
+            EventId::new(),
+            conv,
+            too_late.event.seq + 1,
+            too_late.event.lamport + 1,
+            EventKind::GroupUpdated,
+            cbor::encode(&GroupUpdated {
+                name: Some("Hijacked".into()),
+                avatar: Some(jpeg(9).into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        // An administrator of the organization is not, by that, a manager.
+        make_admin(&all, "QT-D");
+        assert!(rename(d, conv, "By the administrator").is_err());
+        let by_admin = signed(
+            d,
+            EventId::new(),
+            conv,
+            1,
+            by_b.event.lamport + 1,
+            EventKind::GroupUpdated,
+            cbor::encode(&GroupUpdated {
+                name: Some("By the administrator".into()),
+                avatar: Some(jpeg(10).into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let decoded = decodes();
+        for x in [c, d, b] {
+            let held = log(x, &conv);
+            for (from, e) in [(b, &forged), (d, &by_admin), (c, &forged)] {
+                if from.dev() == x.dev() {
+                    continue;
+                }
+                let out = x
+                    .engine
+                    .receive_batch(from.dev(), std::slice::from_ref(e))
+                    .unwrap();
+                assert_eq!(
+                    (out.inserted, out.ack.len(), out.rejected.len()),
+                    (0, 0, 1),
+                    "{out:?}"
+                );
+            }
+            assert_eq!(log(x, &conv), held, "nothing is kept waiting");
+            follow(&[x]);
+            assert_eq!(channel_meta(x, &conv).0, "Named by B");
+        }
+        assert_eq!(decodes(), decoded, "no picture of theirs was decoded");
+
+        // A directory that is only late: D has not heard of C's grant yet. C's
+        // change is refused by D for now and offered again; when the directory
+        // arrives D takes it. (The directory arriving is not a repair: it is the
+        // signed record every device ends up with.)
+        let t2 = now_ms() as u64;
+        let with_c = [
+            ("QT-A", t - 1_000, None),
+            ("QT-B", t - 1_000, Some(revoked)),
+            ("QT-C", t2 - 1_000, None),
+        ];
+        grants(&[a, b, c], &with_c);
+        let picture = jpeg(50);
+        let by_c = update(
+            c,
+            conv,
+            GroupUpdated {
+                name: Some("Named by C".into()),
+                avatar: Some(picture.clone().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        flush(c, b, true);
+        let out = d
+            .engine
+            .receive_batch(c.dev(), std::slice::from_ref(&by_c.event))
+            .unwrap();
+        assert_eq!((out.inserted, out.ack.len()), (0, 0));
+        assert_eq!(channel_meta(d, &conv).0, "Named by B");
+        grants(&[d], &with_c);
+        follow(&[d]);
+        connect(c, d);
+        for x in dev {
+            assert_eq!(
+                channel_meta(x, &conv),
+                (
+                    "Named by C".to_string(),
+                    String::new(),
+                    Some(picture.clone())
+                )
+            );
+        }
+        // (B and C also keep, marked rejected, the change B made after the
+        // revocation; D never took it.)
+        assert_eq!(log(b, &conv), log(c, &conv));
+
+        // A picture is decoded once, when its event is applied: not again for
+        // every later change, and not when the directory changes.
+        let decoded = decodes();
+        rename(c, conv, "Renamed again").unwrap();
+        rename(c, conv, "And again").unwrap();
+        follow(&[c]);
+        flush(c, d, true);
+        follow(&[d]);
+        assert_eq!(decodes(), decoded);
+        assert_eq!(
+            channel_meta(d, &conv),
+            (
+                "And again".to_string(),
+                String::new(),
+                Some(picture.clone())
+            )
+        );
+
+        // A manager's own malformed picture is kept in the log, rejected once,
+        // and not looked at again.
+        let bad = signed(
+            c,
+            EventId::new(),
+            conv,
+            99,
+            50,
+            EventKind::GroupUpdated,
+            cbor::encode(&GroupUpdated {
+                avatar: Some(b"<html>not a picture</html>".to_vec().into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let out = d
+            .engine
+            .receive_batch(c.dev(), std::slice::from_ref(&bad))
+            .unwrap();
+        assert_eq!(out.inserted, 1, "{:?}", out.rejected);
+        assert_eq!(channel_meta(d, &conv).2, Some(picture));
+        let decoded = decodes();
+        follow(&[d]);
+        rename(c, conv, "Last").unwrap();
+        flush(c, d, true);
+        assert_eq!(decodes(), decoded);
+        assert_eq!(channel_meta(d, &conv).0, "Last");
+    }
+
+    /// Finding 3. Events in a channel whose author the directory does not put in
+    /// the department wait; how many may wait is bounded, so a device cannot be
+    /// made to keep (and look at again on every change) an endless number.
+    #[test]
+    fn the_events_waiting_in_a_channel_are_bounded() {
+        let n = network(&["QT-A", "QT-B", "QT-X"]);
+        let (a, b, x) = (&n[0], &n[1], &n[2]);
+        let all = [a, b, x];
+        move_to(&all, "QT-A", "DEV");
+        move_to(&all, "QT-B", "DEV");
+        move_to(&all, "QT-X", "QA");
+        grants(&all, &[("QT-A", now_ms() as u64 - 1_000, None)]);
+        let conv = a
+            .engine
+            .create_channel("DEV", "Releases", "")
+            .unwrap()
+            .event
+            .conversation_id;
+        flush(a, b, true);
+        // X is not in the department. Its messages are handed to B by a device
+        // that is (B cannot know whether X is only not listed yet).
+        let cap = MAX_WAITING_PER_CHANNEL;
+        let events: Vec<Event> = (1..=cap as u64 + 40)
+            .map(|i| {
+                signed(
+                    x,
+                    EventId::new(),
+                    conv,
+                    i,
+                    i + 1,
+                    EventKind::MessageCreated,
+                    msg("spam"),
+                )
+            })
+            .collect();
+        let mut stored = 0;
+        for chunk in events.chunks(200) {
+            stored += b.engine.receive_batch(a.dev(), chunk).unwrap().inserted;
+        }
+        assert_eq!(stored, cap);
+        assert!(texts(b, &conv).is_empty());
+        // What members write is taken as before.
+        say(a, conv, "real").unwrap();
+        flush(a, b, true);
+        assert_eq!(texts(b, &conv), vec!["real"]);
+        // When X does join the department, what waited is shown and the rest is
+        // accepted when it is offered again.
+        move_to(&all, "QT-X", "DEV");
+        follow(&[b]);
+        assert_eq!(texts(b, &conv).len(), cap + 1);
+        let rest = b.engine.receive_batch(a.dev(), &events[cap..]).unwrap();
+        assert_eq!(rest.inserted, 40);
+        assert_eq!(texts(b, &conv).len(), cap + 41);
+    }
+
+    /// Hardening. A forward's display name is shown as soon as the message
+    /// arrives: nothing in it may reorder or hide the text around it.
+    #[test]
+    fn a_forward_origin_with_invisible_or_direction_characters_is_refused() {
+        use qtonz_proto::events::ForwardedFrom;
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let conv = a.engine.ensure_dm(&b.emp).unwrap();
+        b.engine.ensure_dm(&a.emp).unwrap();
+        let forward = |name: &str| {
+            cbor::encode(&MessageCreated {
+                text: "as written".into(),
+                mentions: vec![],
+                reply_to: None,
+                attachments: vec![],
+                forwarded_from: Some(ForwardedFrom {
+                    employee_id: EmployeeId::new("QT-C"),
+                    display_name: name.into(),
+                }),
+            })
+            .unwrap()
+        };
+        let mut seq = 0;
+        for bad in [
+            "Carol\u{202E}nimdA",     // right-to-left override
+            "Carol\u{2066}x\u{2069}", // isolates
+            "Car\u{200B}ol",          // zero width space
+            "Carol\u{200F}",          // right-to-left mark
+            "\u{FEFF}Carol",          // zero width no-break space
+            "Carol\u{2028}Admin",     // line separator
+            "Car\u{00AD}ol",          // soft hyphen
+            "Carol\u{E0041}",         // tag character
+        ] {
+            assert!(
+                a.engine
+                    .author(conv, EventKind::MessageCreated, forward(bad))
+                    .is_err(),
+                "{bad:?} written"
+            );
+            // Signed by a program that skips the check: stored, never shown.
+            seq += 1;
+            let e = signed(
+                a,
+                EventId::new(),
+                conv,
+                100 + seq,
+                100 + seq,
+                EventKind::MessageCreated,
+                forward(bad),
+            );
+            let out = b
+                .engine
+                .receive_batch(a.dev(), std::slice::from_ref(&e))
+                .unwrap();
+            assert_eq!(out.new_messages, 0, "{bad:?} shown");
+            assert!(b
+                .store
+                .with_conn(|c| messages::get(c, &e.id))
+                .unwrap()
+                .is_none());
+        }
+        // Names in other scripts, with accents, spaces and punctuation, are fine.
+        for good in [
+            "Carol D'souza-Müller",
+            "कैरल डिसूज़ा",
+            "محمد علي",
+            "王 小明",
+            "Zoë O’Neil (QA)",
+        ] {
+            assert!(
+                a.engine
+                    .author(conv, EventKind::MessageCreated, forward(good))
+                    .is_ok(),
+                "{good:?} refused"
+            );
+        }
     }
 
     /* -------------------------------------------------------- notifications */

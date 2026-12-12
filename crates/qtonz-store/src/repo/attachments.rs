@@ -13,6 +13,25 @@
 //! | `cancelled` | the user cancelled; the partial file was discarded |
 //! | `failed` | the last attempt did not produce a file that matches |
 //! | `local` | the file is on this device and verified |
+//!
+//! A state belongs to one row, that is to one file *in one message*: the same
+//! bytes named by two messages are two requests, answered separately.
+//!
+//! Having the bytes is not the same as having accepted them somewhere. A row
+//! becomes `local` in exactly three ways (`docs/11` §8, finding 4):
+//!
+//! 1. this device's own employee wrote the message ([`NewAttachment::own`],
+//!    [`set_local`] after sending): they attached or forwarded the file themselves;
+//! 2. the user accepted the file through that message and it was fetched from a
+//!    member of that conversation and verified ([`set_local`]);
+//! 3. the user accepted it through that message and the bytes were already on this
+//!    device ([`accept_held`]): complete at once, nothing fetched.
+//!
+//! Only 1 and 2 set `verified_ms`, and only a row with `verified_ms` is given out
+//! by the file server ([`servable`]). In case 3 nobody in that conversation has
+//! shown that they hold the file: a message that merely names the hash of a file
+//! from another conversation must not become a way to fetch it, even after its
+//! recipient was talked into accepting it.
 
 use crate::error::StoreError;
 use base64::Engine;
@@ -44,6 +63,9 @@ pub struct NewAttachment<'a> {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub thumb: &'a [u8],
+    /// The message was written by this device's own employee (on this or another
+    /// of their devices). Only then may the row be `local` from the start.
+    pub own: bool,
 }
 
 pub fn insert(conn: &Connection, a: &NewAttachment<'_>) -> Result<(), StoreError> {
@@ -63,16 +85,61 @@ pub fn insert(conn: &Connection, a: &NewAttachment<'_>) -> Result<(), StoreError
             (!a.thumb.is_empty()).then_some(a.thumb),
         ],
     )?;
-    // The same file may already be on this device from another message.
-    conn.execute(
-        "UPDATE attachments SET state = 'local',
-             local_path = (SELECT local_path FROM attachments o WHERE o.attachment_id = ?1 AND o.state = 'local' LIMIT 1),
-             mime_sniffed = (SELECT mime_sniffed FROM attachments o WHERE o.attachment_id = ?1 AND o.state = 'local' LIMIT 1)
-         WHERE attachment_id = ?1 AND message_id = ?2
-           AND EXISTS (SELECT 1 FROM attachments o WHERE o.attachment_id = ?1 AND o.state = 'local')",
-        params![a.attachment_id, a.message_id],
-    )?;
+    // This employee's own message (a forward, or the same file sent again) naming
+    // a file that is on this device: it is here, and theirs to share there. For a
+    // message of anybody else the row waits for the user's answer even if the same
+    // bytes are on disk: naming a hash obtains nothing.
+    if a.own {
+        conn.execute(
+            "UPDATE attachments SET state = 'local',
+                 local_path = (SELECT local_path FROM attachments o WHERE o.attachment_id = ?1 AND o.state = 'local' AND o.local_path IS NOT NULL LIMIT 1),
+                 mime_sniffed = (SELECT mime_sniffed FROM attachments o WHERE o.attachment_id = ?1 AND o.state = 'local' AND o.local_path IS NOT NULL LIMIT 1),
+                 verified_ms = COALESCE(
+                   (SELECT MAX(verified_ms) FROM attachments o WHERE o.attachment_id = ?1 AND o.state = 'local'),
+                   CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+             WHERE attachment_id = ?1 AND message_id = ?2 AND state = 'remote'
+               AND EXISTS (SELECT 1 FROM attachments o WHERE o.attachment_id = ?1 AND o.state = 'local' AND o.local_path IS NOT NULL)",
+            params![a.attachment_id, a.message_id],
+        )?;
+    }
     Ok(())
+}
+
+/// Where this device holds the bytes of a file, through any message: (stored path,
+/// type found in the content). For completing an accepted request without a
+/// transfer ([`accept_held`]); never a reason to serve the file.
+pub fn held(
+    conn: &Connection,
+    attachment: &ContentHash,
+) -> Result<Option<(String, Option<String>)>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT local_path, mime_sniffed FROM attachments
+             WHERE attachment_id = ?1 AND state = 'local' AND local_path IS NOT NULL
+             ORDER BY verified_ms IS NULL, rowid LIMIT 1",
+            params![attachment],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// The user accepted (file, message) and the bytes are already on this device at
+/// `path`: the request is complete without a transfer. `verified_ms` stays empty,
+/// so the file server does not give the file out through this row ([`servable`]).
+/// Returns whether the row changed.
+pub fn accept_held(
+    conn: &Connection,
+    attachment: &ContentHash,
+    message: &EventId,
+    path: &str,
+    mime_sniffed: Option<&str>,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE attachments SET state = 'local', local_path = ?3, mime_sniffed = ?4, verified_ms = NULL,
+                transfer_error = NULL, partial_bytes = 0
+         WHERE attachment_id = ?1 AND message_id = ?2 AND state != 'local'",
+        params![attachment, message, path, mime_sniffed],
+    )? > 0)
 }
 
 /// What one recipient answered about a file (`FileResponse`, `docs/11` §6).
@@ -199,7 +266,10 @@ pub fn get(
 }
 
 /// What a holder needs to answer a request: the file must be named by a message of
-/// that conversation that has not been deleted, and be on this device.
+/// that conversation that has not been deleted, and be on this device through that
+/// message: sent in it by this employee, or fetched through it from a member of
+/// that conversation (`verified_ms`; see the module documentation). Bytes that are
+/// here through another conversation are not given out in this one.
 /// Returns (display name, size, declared type, local path).
 pub fn servable(
     conn: &Connection,
@@ -211,7 +281,7 @@ pub fn servable(
             "SELECT a.name, a.size, COALESCE(a.mime_sniffed, a.mime), a.local_path FROM attachments a
              JOIN messages m ON m.message_id = a.message_id
              WHERE a.conversation_id = ?1 AND a.attachment_id = ?2 AND m.deleted_ms IS NULL
-               AND a.state = 'local' AND a.local_path IS NOT NULL LIMIT 1",
+               AND a.state = 'local' AND a.local_path IS NOT NULL AND a.verified_ms IS NOT NULL LIMIT 1",
             params![conv, attachment],
             |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?, r.get(3)?)),
         )
@@ -236,50 +306,78 @@ pub fn referenced(
         .is_some())
 }
 
-/// The file is on this device and verified: every message naming it now has it.
+/// The file of (file, message) is on this device and verified: this employee sent
+/// it in that message, or it was fetched through that message. Only that row: the
+/// same file named by another message is another request.
 pub fn set_local(
     conn: &Connection,
     attachment: &ContentHash,
+    message: &EventId,
     path: &str,
     mime_sniffed: Option<&str>,
     now_ms: i64,
 ) -> Result<(), StoreError> {
     conn.execute(
-        "UPDATE attachments SET state = 'local', local_path = ?2, mime_sniffed = ?3, verified_ms = ?4,
-                transfer_error = NULL, partial_bytes = 0 WHERE attachment_id = ?1",
-        params![attachment, path, mime_sniffed, now_ms],
+        "UPDATE attachments SET state = 'local', local_path = ?3, mime_sniffed = ?4, verified_ms = ?5,
+                transfer_error = NULL, partial_bytes = 0 WHERE attachment_id = ?1 AND message_id = ?2",
+        params![attachment, message, path, mime_sniffed, now_ms],
     )?;
     Ok(())
 }
 
-/// Change the state of a file that is not on this device (`local` rows are left alone).
+/// Change the state of (file, message) while the file is not here through that
+/// message (a `local` row is left alone).
 pub fn set_state(
     conn: &Connection,
     attachment: &ContentHash,
+    message: &EventId,
     state: &str,
 ) -> Result<(), StoreError> {
     conn.execute(
-        "UPDATE attachments SET state = ?2 WHERE attachment_id = ?1 AND state != 'local'",
-        params![attachment, state],
+        "UPDATE attachments SET state = ?3 WHERE attachment_id = ?1 AND message_id = ?2 AND state != 'local'",
+        params![attachment, message, state],
     )?;
     Ok(())
 }
 
-/// A transfer stopped without a file: record how (`paused`, `interrupted`,
-/// `cancelled`, `failed`), why, and how much of the partial file is kept.
+/// The transfer of (file, message) stopped without a file, or the user answered
+/// that request: record how (`declined`, `downloading`, `paused`, `interrupted`,
+/// `cancelled`, `failed`), why, and how much of the partial file is kept. One row:
+/// what is done about a file in one conversation says nothing about the same file
+/// in another.
 pub fn stop(
     conn: &Connection,
     attachment: &ContentHash,
+    message: &EventId,
     state: &str,
     error: Option<&str>,
     partial_bytes: u64,
 ) -> Result<(), StoreError> {
     conn.execute(
-        "UPDATE attachments SET state = ?2, transfer_error = ?3, partial_bytes = ?4
-         WHERE attachment_id = ?1 AND state != 'local'",
-        params![attachment, state, error, partial_bytes as i64],
+        "UPDATE attachments SET state = ?3, transfer_error = ?4, partial_bytes = ?5
+         WHERE attachment_id = ?1 AND message_id = ?2 AND state != 'local'",
+        params![attachment, message, state, error, partial_bytes as i64],
     )?;
     Ok(())
+}
+
+/// Is a partial file of `attachment` still wanted by a request other than
+/// `message` (one that is paused, interrupted or under way)? The partial file is
+/// kept per file, so it is discarded only when no request needs it.
+pub fn part_wanted_elsewhere(
+    conn: &Connection,
+    attachment: &ContentHash,
+    message: &EventId,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM attachments WHERE attachment_id = ?1 AND message_id != ?2
+               AND state IN ('downloading', 'paused', 'interrupted') LIMIT 1",
+            params![attachment, message],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 /// After a restart nothing is downloading any more: what was on its way shows as
@@ -294,7 +392,8 @@ pub fn reset_interrupted(conn: &Connection) -> Result<usize, StoreError> {
     )?)
 }
 
-/// Rows whose stored file has disappeared or been found damaged go back to `remote`.
+/// Rows whose stored file has disappeared or been found damaged go back to `remote`
+/// (every row of that file: the bytes are gone for all of them).
 pub fn forget_local(conn: &Connection, attachment: &ContentHash) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE attachments SET state = 'remote', local_path = NULL, verified_ms = NULL WHERE attachment_id = ?1",
@@ -601,6 +700,7 @@ mod tests {
             width: None,
             height: None,
             thumb,
+            own: false,
         }
     }
 
@@ -634,24 +734,31 @@ mod tests {
             assert!(servable(c, &conv, &file)?.is_none());
 
             // A restart: what was on its way is interrupted, what was paused stays so.
-            set_state(c, &file, DOWNLOADING)?;
+            set_state(c, &file, &m1, DOWNLOADING)?;
             assert_eq!(reset_interrupted(c)?, 1);
             let row = &for_message(c, &m1)?[0];
             assert_eq!(row.state, INTERRUPTED);
             assert!(row.transfer_error.is_some());
-            stop(c, &file, PAUSED, None, 700)?;
+            stop(c, &file, &m1, PAUSED, None, 700)?;
             assert_eq!(reset_interrupted(c)?, 0);
             let row = &for_message(c, &m1)?[0];
             assert_eq!((row.state.as_str(), row.partial_bytes), (PAUSED, 700));
             assert!(row.transfer_error.is_none());
-            stop(c, &file, FAILED, Some("checksum"), 0)?;
+            stop(c, &file, &m1, FAILED, Some("checksum"), 0)?;
             let row = &for_message(c, &m1)?[0];
             assert_eq!(row.state, FAILED);
             assert_eq!(row.transfer_error.as_deref(), Some("checksum"));
 
-            set_local(c, &file, "C:/a/Plan _v2_.pdf", Some("application/pdf"), 9)?;
-            set_state(c, &file, FAILED)?; // a local file is not downgraded
-            stop(c, &file, CANCELLED, None, 0)?; // nor by a late stop
+            set_local(
+                c,
+                &file,
+                &m1,
+                "C:/a/Plan _v2_.pdf",
+                Some("application/pdf"),
+                9,
+            )?;
+            set_state(c, &file, &m1, FAILED)?; // a local file is not downgraded
+            stop(c, &file, &m1, CANCELLED, None, 0)?; // nor by a late stop
             let row = &for_message(c, &m1)?[0];
             assert_eq!(row.state, LOCAL);
             assert!(
@@ -673,13 +780,63 @@ mod tests {
                 "knowing the hash is not enough"
             );
 
-            // The same file in a second message is local at once.
+            // The same file named by somebody else's message in another
+            // conversation is a request of its own: it waits, although the bytes
+            // are here, and the file is not given out there.
             let m2 = message(c, &other, 1);
             insert(c, &new(&file, &m2, &other, &[]))?;
+            assert_eq!(get(c, &file, &m2)?.unwrap().state, REMOTE);
+            assert!(servable(c, &other, &file)?.is_none());
+            // Declined there: the first conversation is not touched.
+            stop(c, &file, &m2, DECLINED, None, 0)?;
+            assert_eq!(get(c, &file, &m2)?.unwrap().state, DECLINED);
+            assert_eq!(get(c, &file, &m1)?.unwrap().state, LOCAL);
+            assert!(!part_wanted_elsewhere(c, &file, &m1)?);
+            stop(c, &file, &m2, PAUSED, None, 10)?;
+            assert!(part_wanted_elsewhere(c, &file, &m1)?);
+            assert!(!part_wanted_elsewhere(c, &file, &m2)?);
+            // Accepted there: complete from the bytes that are here, shown as
+            // received, and still not given out in that conversation.
+            let (path, sniffed) = held(c, &file)?.unwrap();
+            assert_eq!(path, "C:/a/Plan _v2_.pdf");
+            assert!(accept_held(c, &file, &m2, &path, sniffed.as_deref())?);
+            assert!(!accept_held(c, &file, &m2, &path, sniffed.as_deref())?);
             let row = get(c, &file, &m2)?.unwrap();
             assert_eq!(row.state, LOCAL);
             assert_eq!(row.local_path.as_deref(), Some("C:/a/Plan _v2_.pdf"));
+            assert_eq!(row.partial_bytes, 0);
+            assert!(
+                servable(c, &other, &file)?.is_none(),
+                "nobody there has shown that they hold it"
+            );
+            assert!(servable(c, &conv, &file)?.is_some());
+            // This employee's own message naming it (a forward): here at once,
+            // and theirs to give out there.
+            let m3 = message(c, &other, 2);
+            insert(
+                c,
+                &NewAttachment {
+                    own: true,
+                    ..new(&file, &m3, &other, &[])
+                },
+            )?;
+            let row = get(c, &file, &m3)?.unwrap();
+            assert_eq!(row.state, LOCAL);
+            assert_eq!(row.local_path.as_deref(), Some("C:/a/Plan _v2_.pdf"));
             assert!(servable(c, &other, &file)?.is_some());
+            // Their own message naming a file that is not here stays a request.
+            let absent = ContentHash::digest(b"not here");
+            insert(
+                c,
+                &NewAttachment {
+                    own: true,
+                    ..new(&absent, &m3, &other, &[])
+                },
+            )?;
+            assert_eq!(get(c, &absent, &m3)?.unwrap().state, REMOTE);
+            assert!(held(c, &absent)?.is_none());
+            messages::apply_delete(c, &m3, "A", 6)?;
+            assert!(servable(c, &other, &file)?.is_none());
 
             // Received Files: the row it was downloaded through, and only that one.
             assert!(received(c, 10)?.is_empty());

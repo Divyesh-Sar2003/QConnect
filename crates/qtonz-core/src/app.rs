@@ -75,7 +75,9 @@ pub struct AppCore {
     pub(crate) file_tls: TlsConfigs,
     file_server: tokio::sync::Mutex<Option<qtonz_files::FileServer>>,
     /// Downloads in progress, by attachment.
-    pub(crate) transfers: StdMutex<HashMap<qtonz_proto::ContentHash, crate::files::Transfer>>,
+    /// Downloads in progress, by (file, the message it was accepted through).
+    pub(crate) transfers:
+        StdMutex<HashMap<(qtonz_proto::ContentHash, qtonz_proto::EventId), crate::files::Transfer>>,
     pub(crate) download_slots: Arc<tokio::sync::Semaphore>,
     /// Tests slow a transfer down with this (milliseconds per chunk), to pause,
     /// cancel or interrupt it part-way.
@@ -6272,8 +6274,19 @@ mod tests {
         assert_eq!(got.sender_employee, "QPL001");
         assert_eq!(got.forwarded_from_employee.as_deref(), Some("QPL003"));
         assert_eq!(got.forwarded_from_name.as_deref(), Some("Carol"));
-        // Carol already has that very file.
-        assert_eq!(got.attachments[0].state, "local");
+        // Carol has that very file, but a file from somebody else is a request
+        // until she answers it: accepted, it is complete at once from her own
+        // bytes, without a transfer.
+        assert_eq!(got.attachments[0].state, "remote");
+        c.download_attachment(&got.message_id.to_string(), &file_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            attachment_of(&c, &ac, "sheet.bin").await.unwrap().state,
+            "local"
+        );
+        assert!(c.transfers().is_empty());
+        wait_answer(&a, &ac, "sheet.bin", "QPL003", "completed").await;
 
         // A group where only administrators post: Newbie's forward is refused
         // there and still goes to the direct conversation named with it.
@@ -6355,6 +6368,60 @@ mod tests {
             .forward_message(&note, std::slice::from_ref(&ab))
             .await
             .is_err());
+
+        // The name a forward carries is what its sender's computer said. For an
+        // employee this device's directory lists, the directory's name is shown
+        // whatever the forward says; the carried name is for somebody it does
+        // not list. (Stage 8, hardening.)
+        {
+            use qtonz_proto::cbor;
+            use qtonz_proto::events::{EventKind, ForwardedFrom, MessageCreated};
+            let claim = |text: &str, id: &str, name: &str| {
+                cbor::encode(&MessageCreated {
+                    text: text.into(),
+                    mentions: vec![],
+                    reply_to: None,
+                    attachments: vec![],
+                    forwarded_from: Some(ForwardedFrom {
+                        employee_id: qtonz_proto::EmployeeId::new(id),
+                        display_name: name.into(),
+                    }),
+                })
+                .unwrap()
+            };
+            let conv = AppCore::parse_conv(&cb).unwrap();
+            for (text, id, name) in [
+                ("I resign", "QPL001", "The Managing Director"),
+                ("See you", "QPL999", "A Former Colleague"),
+            ] {
+                c.author(conv, EventKind::MessageCreated, claim(text, id, name))
+                    .await
+                    .unwrap();
+            }
+            until("both claims reach Newbie", 15, || async {
+                forwards(b.clone(), cb.clone()).await.len() == 2
+            })
+            .await;
+            let shown = forwards(b.clone(), cb.clone()).await;
+            let admin = b
+                .users()
+                .await
+                .into_iter()
+                .find(|u| u.employee_id == "QPL001")
+                .unwrap()
+                .display_name;
+            let name_of = |text: &str| {
+                shown
+                    .iter()
+                    .find(|m| m.text.as_deref() == Some(text))
+                    .unwrap()
+                    .forwarded_from_name
+                    .clone()
+            };
+            assert_ne!(admin, "The Managing Director");
+            assert_eq!(name_of("I resign"), Some(admin));
+            assert_eq!(name_of("See you").as_deref(), Some("A Former Colleague"));
+        }
 
         for core in [a, b, c] {
             core.shutdown().await;
@@ -7536,6 +7603,292 @@ mod tests {
         a.shutdown().await;
         b.shutdown().await;
         c.shutdown().await;
+    }
+
+    /// Stage 8, finding 4. Knowing the SHA-256 of a file is not a way to get it.
+    /// Carol is in no conversation that carries Newbie's two files; her changed
+    /// program posts a message to Newbie that names their hashes. On Newbie's
+    /// device that is a request like any other (waiting, although the bytes are on
+    /// its disk), Newbie's file server gives Carol nothing, and it still gives her
+    /// nothing after Newbie accepted the "file" (which then completes from the
+    /// bytes already here, with nobody reachable).
+    #[tokio::test]
+    async fn a_file_is_not_given_to_someone_who_only_names_its_hash() {
+        use qtonz_proto::cbor;
+        use qtonz_proto::events::{AttachmentMeta, EventKind, MessageCreated};
+        let (da, db, dc, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
+        until("everyone is connected to everyone", 30, || async {
+            b.users().await.len() == 3
+                && b.connected_peers().await.len() == 2
+                && c.connected_peers().await.len() == 2
+        })
+        .await;
+
+        // Admin sends Newbie a file, which Newbie accepts; Newbie keeps another in
+        // Notes to Self. Carol sees neither conversation.
+        let ab = a.open_dm("QPL002").await.unwrap();
+        let secret = pattern(120_000, 3);
+        let secret_msg = send(&a, &ab, work.path(), "salaries.bin", &secret).await;
+        wait_state(&b, &ab, "salaries.bin", "remote", 15).await;
+        let secret_id = attachment_of(&b, &ab, "salaries.bin")
+            .await
+            .unwrap()
+            .attachment_id;
+        b.download_attachment(&secret_msg, &secret_id.to_hex())
+            .await
+            .unwrap();
+        wait_state(&b, &ab, "salaries.bin", "local", 20).await;
+        let notes = b.notes_open().await.unwrap();
+        let diary = pattern(40_000, 5);
+        send(&b, &notes, work.path(), "diary.bin", &diary).await;
+        let diary_id = attachment_of(&b, &notes, "diary.bin")
+            .await
+            .unwrap()
+            .attachment_id;
+        assert!(a.messages(&notes, None, 10).await.unwrap().is_empty());
+
+        // The bait: a message of Carol's to Newbie naming both hashes.
+        let cb = c.open_dm("QPL002").await.unwrap();
+        let named = |id, name: &str, size: usize| AttachmentMeta {
+            id,
+            name: name.into(),
+            size: size as u64,
+            mime: "application/octet-stream".into(),
+            width: None,
+            height: None,
+            thumb: vec![],
+        };
+        let body = MessageCreated {
+            text: String::new(),
+            mentions: vec![],
+            reply_to: None,
+            attachments: vec![
+                named(secret_id, "holiday.bin", secret.len()),
+                named(diary_id, "cat.bin", diary.len()),
+            ],
+            forwarded_from: None,
+        };
+        let bait = c
+            .author(
+                AppCore::parse_conv(&cb).unwrap(),
+                EventKind::MessageCreated,
+                cbor::encode(&body).unwrap(),
+            )
+            .await
+            .unwrap()
+            .to_string();
+        until("the bait reaches Newbie", 15, || async {
+            attachment_of(&b, &cb, "cat.bin").await.is_some()
+        })
+        .await;
+        // A request that waits for an answer, like any file from somebody else.
+        for name in ["holiday.bin", "cat.bin"] {
+            assert_eq!(
+                attachment_of(&b, &cb, name).await.unwrap().state,
+                "remote",
+                "{name}: having the bytes is not having accepted them here"
+            );
+        }
+        let waiting = |core: Arc<AppCore>, conv: String| async move {
+            core.conversations()
+                .await
+                .into_iter()
+                .find(|v| v.row.conversation_id.to_string() == conv)
+                .map(|v| v.row.pending_files)
+        };
+        assert_eq!(waiting(b.clone(), cb.clone()).await, Some(2));
+
+        // Carol asks Newbie's file server for them, as a member of that conversation.
+        let ask = |name: &'static str, id: qtonz_proto::ContentHash| {
+            let (c, cb, bait) = (c.clone(), cb.clone(), bait.clone());
+            async move {
+                c.download_attachment(&bait, &id.to_hex()).await.unwrap();
+                until("Carol's request has ended", 20, || async {
+                    c.transfers().is_empty()
+                        && attachment_of(&c, &cb, name)
+                            .await
+                            .is_some_and(|x| x.state != "downloading")
+                })
+                .await;
+                assert_eq!(
+                    attachment_of(&c, &cb, name).await.unwrap().state,
+                    "failed",
+                    "{name} was handed over"
+                );
+                assert!(c.blobs.find(&id).is_none(), "{name} is on Carol's disk");
+            }
+        };
+        ask("holiday.bin", secret_id).await;
+        ask("cat.bin", diary_id).await;
+
+        // Newbie is talked into accepting one. It is complete at once, from the
+        // bytes that are here, and is copied for the user like any received file...
+        b.download_attachment(&bait, &secret_id.to_hex())
+            .await
+            .unwrap();
+        let row = attachment_of(&b, &cb, "holiday.bin").await.unwrap();
+        assert_eq!(row.state, "local");
+        assert!(b.transfers().is_empty());
+        wait_file(
+            std::path::Path::new(row.received_path.as_deref().unwrap()),
+            &secret,
+        )
+        .await;
+        wait_answer(&c, &cb, "holiday.bin", "QPL002", "completed").await;
+        assert_eq!(waiting(b.clone(), cb.clone()).await, Some(1));
+        // ...and that still shares nothing: no member of this conversation ever
+        // gave Newbie those bytes here, so Newbie does not give them out here.
+        ask("holiday.bin", secret_id).await;
+        // The other conversations are as they were.
+        assert_eq!(
+            attachment_of(&b, &ab, "salaries.bin").await.unwrap().state,
+            "local"
+        );
+        assert_eq!(
+            attachment_of(&b, &cb, "cat.bin").await.unwrap().state,
+            "remote"
+        );
+
+        // With nobody reachable, accepting a file whose bytes are here still works.
+        c.shutdown().await;
+        a.shutdown().await;
+        until("Newbie is alone", 15, || async {
+            b.connected_peers().await.is_empty()
+        })
+        .await;
+        b.download_attachment(&bait, &diary_id.to_hex())
+            .await
+            .unwrap();
+        assert_eq!(
+            attachment_of(&b, &cb, "cat.bin").await.unwrap().state,
+            "local"
+        );
+        b.shutdown().await;
+    }
+
+    /// Stage 8, finding 6. The same file in two conversations is two requests:
+    /// declining, accepting and receiving it in one says nothing about the other,
+    /// on this device and to the sender.
+    #[tokio::test]
+    async fn a_file_answered_in_one_conversation_is_not_answered_in_the_other() {
+        use crate::api::messaging::CreateGroupRequest;
+        let (da, db, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let ab = a.open_dm("QPL002").await.unwrap();
+        let group = a
+            .create_group(CreateGroupRequest {
+                name: "Pair".into(),
+                description: String::new(),
+                members: vec!["QPL002".into()],
+                permissions: None,
+            })
+            .await
+            .unwrap();
+        until("B has the group", 15, || async {
+            b.conversations()
+                .await
+                .iter()
+                .any(|v| v.row.conversation_id.to_string() == group)
+        })
+        .await;
+        let bytes = pattern(90_000, 7);
+        let direct = send(&a, &ab, work.path(), "plan.bin", &bytes).await;
+        let in_group = send(&a, &group, work.path(), "plan.bin", &bytes).await;
+        wait_state(&b, &ab, "plan.bin", "remote", 15).await;
+        wait_state(&b, &group, "plan.bin", "remote", 15).await;
+        let id = attachment_of(&b, &ab, "plan.bin")
+            .await
+            .unwrap()
+            .attachment_id
+            .to_hex();
+        let state = |conv: String| {
+            let b = b.clone();
+            async move { attachment_of(&b, &conv, "plan.bin").await.unwrap().state }
+        };
+
+        // Declined in the direct conversation: the group's request still waits,
+        // and the sender is told about the one that was answered.
+        b.decline_attachment(&direct, &id).await.unwrap();
+        assert_eq!(state(ab.clone()).await, "declined");
+        assert_eq!(state(group.clone()).await, "remote");
+        wait_answer(&a, &ab, "plan.bin", "QPL002", "declined").await;
+        assert!(answers(&a, &group, "plan.bin").await.is_empty());
+
+        // Accepted and received in the group: the direct one stays declined.
+        b.download_attachment(&in_group, &id).await.unwrap();
+        wait_state(&b, &group, "plan.bin", "local", 20).await;
+        wait_answer(&a, &group, "plan.bin", "QPL002", "completed").await;
+        assert_eq!(state(ab.clone()).await, "declined");
+        assert_eq!(
+            answers(&a, &ab, "plan.bin").await,
+            vec![("QPL002".to_string(), "declined".to_string())]
+        );
+        assert_eq!(b.received_files().await.len(), 1);
+
+        // "Accept anyway" there: complete at once, and only now told as received.
+        b.download_attachment(&direct, &id).await.unwrap();
+        assert_eq!(state(ab.clone()).await, "local");
+        wait_answer(&a, &ab, "plan.bin", "QPL002", "completed").await;
+        until("both copies are listed", 10, || async {
+            b.received_files().await.len() == 2
+        })
+        .await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Stage 8, finding 1. The ids of Notes to Self and of a direct conversation
+    /// can be computed by anybody. If a conversation of another kind is stored
+    /// under one, opening the notes or the direct conversation is an error and
+    /// nothing is written into it.
+    #[tokio::test]
+    async fn a_conversation_squatting_on_a_computed_id_is_an_error() {
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let me = b.employee_id().unwrap();
+        let notes = qtonz_proto::ConversationId::for_notes(&me);
+        let dm = qtonz_proto::ConversationId::for_dm(&me, &a.employee_id().unwrap());
+        let them = a.employee_id().unwrap().to_string();
+        b.store
+            .run(move |c| {
+                for conv in [notes, dm] {
+                    qtonz_store::repo::groups::create_shell(c, &conv, 1)?;
+                    for who in [me.as_str(), them.as_str()] {
+                        c.execute(
+                            "INSERT INTO conversation_members (conversation_id, employee_id, role, joined_lamport, joined_ms) VALUES (?1, ?2, 'member', 0, 1)",
+                            (&conv, who),
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let events = b.dump_events(&notes.to_string()).await.unwrap().len();
+        let err = b.notes_open().await.unwrap_err().to_string();
+        assert!(err.contains("nothing was written"), "{err}");
+        assert!(b.notes_id().await.is_none());
+        let err = b.open_dm("QPL001").await.unwrap_err().to_string();
+        assert!(err.contains("nothing was written"), "{err}");
+        assert!(b.send_dm("QPL001", "hello").await.is_err());
+        assert_eq!(
+            b.dump_events(&notes.to_string()).await.unwrap().len(),
+            events
+        );
+        assert!(b.dump_events(&dm.to_string()).await.unwrap().is_empty());
+        a.shutdown().await;
+        b.shutdown().await;
     }
 
     /// Module E9: a start that cannot succeed says which step failed and why.

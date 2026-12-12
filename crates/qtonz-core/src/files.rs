@@ -3,7 +3,9 @@
 //!
 //! A message carries the file's SHA-256, name, size and, for images, a small preview.
 //! Nothing of the content is fetched until the recipient accepts the file
-//! (`docs/11` §6). Then the bytes come over the file port from the sender's device
+//! (`docs/11` §6), and a file is one request per message that names it: the state,
+//! the running transfer and the answer to the sender belong to (file, message)
+//! (`docs/11` §8). Then the bytes come over the file port from the sender's device
 //! or, if that fails, from any other connected member that has them. Whatever
 //! arrives is checked against the hash in the message before it counts as received;
 //! only then is the user's own copy placed in Received Files ([`crate::received`]),
@@ -104,6 +106,10 @@ impl FileAuthority for CoreAuthority {
                 if !conversations::is_member(c, &conv, &employee)? {
                     return Ok(Err("forbidden"));
                 }
+                // And the file must be here *through that conversation*: sent in
+                // it by this employee, or accepted and fetched in it. A message
+                // there that only names the hash of a file this device holds from
+                // elsewhere gives nobody the file (`attachments::servable`).
                 Ok(attachments::servable(c, &conv, &id)?.ok_or("not_found"))
             })
             .map_err(|e| e.to_string())??;
@@ -284,16 +290,24 @@ impl AppCore {
         })
     }
 
-    /// Record that this device holds the files it has just sent.
+    /// Record that this device holds the files it has just sent in `message`.
     pub(crate) async fn mark_sent_files_local(
         &self,
+        message: EventId,
         files: Vec<ImportedFile>,
     ) -> anyhow::Result<()> {
         let now = qtonz_store::now_ms();
         self.store
             .run(move |c| {
                 for f in &files {
-                    attachments::set_local(c, &f.meta.id, &f.stored, f.sniffed.as_deref(), now)?;
+                    attachments::set_local(
+                        c,
+                        &f.meta.id,
+                        &message,
+                        &f.stored,
+                        f.sniffed.as_deref(),
+                        now,
+                    )?;
                 }
                 Ok(())
             })
@@ -328,7 +342,7 @@ impl AppCore {
             .author(conv, EventKind::MessageCreated, cbor::encode(&body)?)
             .await?;
         // The sender has the file from the start.
-        self.mark_sent_files_local(vec![file]).await?;
+        self.mark_sent_files_local(message, vec![file]).await?;
         self.bus.emit(CoreEvent::MessagesChanged {
             conversation_id: conv.to_string(),
             new_messages: 0,
@@ -359,7 +373,10 @@ impl AppCore {
     /// stays on disk; accepting the file again continues from there.
     pub fn pause_transfer(&self, attachment_id: &str) -> anyhow::Result<()> {
         let id = hex_id(attachment_id)?;
-        match self.transfers.lock().unwrap().get_mut(&id) {
+        // At most one transfer of a file runs at a time, whichever message it was
+        // accepted through.
+        let mut map = self.transfers.lock().unwrap();
+        match map.iter_mut().find(|(k, _)| k.0 == id).map(|(_, t)| t) {
             Some(t) => {
                 t.intent = StopIntent::Pause;
                 t.cancel.cancel();
@@ -378,16 +395,29 @@ impl AppCore {
         message_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let id = hex_id(attachment_id)?;
-        if let Some(t) = self.transfers.lock().unwrap().get_mut(&id) {
-            // The task that runs it discards the partial file and tells the sender.
-            t.intent = StopIntent::Cancel;
-            t.cancel.cancel();
-            return Ok(());
+        let message = match message_id {
+            Some(m) => Some(EventId::parse(m).map_err(|_| anyhow!("invalid message id"))?),
+            None => None,
+        };
+        {
+            // The running transfer of this file, if it is the one meant: the
+            // request of that message, or whichever runs when none is named.
+            let mut map = self.transfers.lock().unwrap();
+            if let Some(t) = map
+                .iter_mut()
+                .find(|(k, _)| k.0 == id && message.is_none_or(|m| k.1 == m))
+                .map(|(_, t)| t)
+            {
+                // The task that runs it discards the partial file and tells the
+                // sender.
+                t.intent = StopIntent::Cancel;
+                t.cancel.cancel();
+                return Ok(());
+            }
         }
-        let Some(message_id) = message_id else {
+        let Some(message) = message else {
             return Ok(());
         };
-        let message = EventId::parse(message_id).map_err(|_| anyhow!("invalid message id"))?;
         let row = self
             .store
             .run(move |c| attachments::get(c, &id, &message))
@@ -402,9 +432,9 @@ impl AppCore {
         ) {
             return Ok(());
         }
-        self.blobs.discard_part(&id);
+        self.discard_part_of(id, message).await;
         self.store
-            .run(move |c| attachments::stop(c, &id, attachments::CANCELLED, None, 0))
+            .run(move |c| attachments::stop(c, &id, &message, attachments::CANCELLED, None, 0))
             .await?;
         self.respond(&row, FileResponseStatus::Cancelled).await;
         self.attachment_changed(row.conversation_id);
@@ -429,16 +459,65 @@ impl AppCore {
         if row.state == attachments::LOCAL {
             bail!("this file is already on this computer");
         }
-        if self.transfers.lock().unwrap().contains_key(&id) {
+        if self.transfers.lock().unwrap().contains_key(&(id, message)) {
             bail!("this file is being transferred; cancel the transfer instead");
         }
-        self.blobs.discard_part(&id);
+        self.discard_part_of(id, message).await;
         self.store
-            .run(move |c| attachments::stop(c, &id, attachments::DECLINED, None, 0))
+            .run(move |c| attachments::stop(c, &id, &message, attachments::DECLINED, None, 0))
             .await?;
         self.respond(&row, FileResponseStatus::Declined).await;
         self.attachment_changed(row.conversation_id);
         Ok(())
+    }
+
+    /// Discard what has arrived of a file for the request of `message`, unless
+    /// another request for the same file still needs it (one that is paused,
+    /// interrupted or under way): the partial file is kept per file.
+    async fn discard_part_of(&self, id: ContentHash, message: EventId) {
+        if self.transfers.lock().unwrap().keys().any(|k| k.0 == id) {
+            return;
+        }
+        let wanted = self
+            .store
+            .run(move |c| attachments::part_wanted_elsewhere(c, &id, &message))
+            .await
+            .unwrap_or(true);
+        if !wanted {
+            self.blobs.discard_part(&id);
+        }
+    }
+
+    /// The user accepted a file whose bytes are already on this device (received
+    /// in another conversation, or sent from here): the request is complete at
+    /// once, from those bytes, with nobody asked for anything. The user gets
+    /// their copy and the sender is told, as for any received file. What it does
+    /// not do is make this device give the file out in that conversation
+    /// (`attachments::accept_held`): nobody there has shown that they hold it.
+    /// Returns false when the bytes are not here after all.
+    async fn accept_held(&self, row: &attachments::AttachmentRow) -> anyhow::Result<bool> {
+        let (id, message, size) = (row.attachment_id, row.message_id, row.size);
+        let Some((path, sniffed)) = self.store.run(move |c| attachments::held(c, &id)).await?
+        else {
+            return Ok(false);
+        };
+        let stored = PathBuf::from(&path);
+        // Moved, deleted or changed behind our back: not here.
+        if !std::fs::metadata(&stored).is_ok_and(|m| m.is_file() && m.len() == size) {
+            return Ok(false);
+        }
+        let done = self
+            .store
+            .run(move |c| attachments::accept_held(c, &id, &message, &path, sniffed.as_deref()))
+            .await?;
+        if !done {
+            return Ok(true);
+        }
+        info!(file = %id.short(), "file accepted; it was already on this computer");
+        self.place_received(row, &stored).await;
+        self.respond(row, FileResponseStatus::Completed).await;
+        self.attachment_changed(row.conversation_id);
+        Ok(true)
     }
 
     /// Tell the sender (and the other members) what this employee answered about a
@@ -558,8 +637,20 @@ impl AppCore {
         if row.state == attachments::LOCAL {
             return Ok(());
         }
-        if self.transfers.lock().unwrap().contains_key(&id) {
-            return Ok(()); // already on its way
+        let key = (id, message);
+        {
+            let map = self.transfers.lock().unwrap();
+            if map.contains_key(&key) {
+                return Ok(()); // already on its way
+            }
+            // The partial file is kept per file: one transfer of it at a time.
+            if map.keys().any(|k| k.0 == id) {
+                bail!("this file is already being received through another message; accept it here when that has finished");
+            }
+        }
+        // The same bytes are on this computer already: nothing to fetch.
+        if self.accept_held(&row).await? {
+            return Ok(());
         }
         if self.holders(row.conversation_id, sender).await.is_empty() {
             bail!("nobody who has this file is reachable right now");
@@ -573,11 +664,11 @@ impl AppCore {
         let cancel = CancellationToken::new();
         {
             let mut map = self.transfers.lock().unwrap();
-            if map.contains_key(&id) {
+            if map.keys().any(|k| k.0 == id) {
                 return Ok(());
             }
             map.insert(
-                id,
+                key,
                 Transfer {
                     view: TransferView {
                         attachment_id: id.to_hex(),
@@ -598,7 +689,7 @@ impl AppCore {
             );
         }
         self.store
-            .run(move |c| attachments::stop(c, &id, attachments::DOWNLOADING, None, 0))
+            .run(move |c| attachments::stop(c, &id, &message, attachments::DOWNLOADING, None, 0))
             .await?;
         self.attachment_changed(row.conversation_id);
         self.emit_transfers();
@@ -614,23 +705,44 @@ impl AppCore {
                 .transfers
                 .lock()
                 .unwrap()
-                .remove(&id)
+                .remove(&key)
                 .map(|t| t.intent)
                 .unwrap_or_default();
             let now = qtonz_store::now_ms();
             match outcome {
-                Ok(path) => {
+                Ok((path, fetched)) => {
                     let sniff_path = path.clone();
                     let sniffed = tokio::task::spawn_blocking(move || sniff_mime(&sniff_path))
                         .await
                         .ok()
                         .flatten();
                     let stored = path.display().to_string();
-                    info!(file = %id.short(), "file received and verified");
+                    info!(file = %id.short(), fetched, "file received and verified");
                     let recorded = core
                         .store
                         .run(move |c| {
-                            attachments::set_local(c, &id, &stored, sniffed.as_deref(), now)
+                            if fetched {
+                                attachments::set_local(
+                                    c,
+                                    &id,
+                                    &message,
+                                    &stored,
+                                    sniffed.as_deref(),
+                                    now,
+                                )
+                            } else {
+                                // The bytes turned up on this computer by another
+                                // way while this request waited its turn: here,
+                                // but not fetched through this conversation.
+                                attachments::accept_held(
+                                    c,
+                                    &id,
+                                    &message,
+                                    &stored,
+                                    sniffed.as_deref(),
+                                )
+                                .map(|_| ())
+                            }
                         })
                         .await;
                     if let Err(e) = recorded {
@@ -651,7 +763,7 @@ impl AppCore {
                     let (state, error, tell) = match intent {
                         StopIntent::Pause => (attachments::PAUSED, None, None),
                         StopIntent::Cancel => {
-                            core.blobs.discard_part(&id);
+                            core.discard_part_of(id, message).await;
                             (
                                 attachments::CANCELLED,
                                 None,
@@ -665,10 +777,18 @@ impl AppCore {
                             None,
                         ),
                     };
-                    let partial = core.blobs.part_len(&id);
+                    // A cancelled request keeps nothing, even where the partial
+                    // file stays for another request of the same file.
+                    let partial = if state == attachments::CANCELLED {
+                        0
+                    } else {
+                        core.blobs.part_len(&id)
+                    };
                     let recorded = core
                         .store
-                        .run(move |c| attachments::stop(c, &id, state, error.as_deref(), partial))
+                        .run(move |c| {
+                            attachments::stop(c, &id, &message, state, error.as_deref(), partial)
+                        })
                         .await;
                     if let Err(e) = recorded {
                         warn!("could not record the stopped transfer: {e}");
@@ -684,7 +804,9 @@ impl AppCore {
                     let reason = e.to_string();
                     let recorded = core
                         .store
-                        .run(move |c| attachments::stop(c, &id, state, Some(&reason), partial))
+                        .run(move |c| {
+                            attachments::stop(c, &id, &message, state, Some(&reason), partial)
+                        })
                         .await;
                     if let Err(e) = recorded {
                         warn!("could not record the download result: {e}");
@@ -720,8 +842,9 @@ impl AppCore {
         row: &attachments::AttachmentRow,
         sender: DeviceId,
         cancel: CancellationToken,
-    ) -> Result<PathBuf, FilesError> {
+    ) -> Result<(PathBuf, bool), FilesError> {
         let id = row.attachment_id;
+        let key = (id, row.message_id);
         // At most MAX_DOWNLOADS at once; the rest wait here as "queued".
         let _slot = tokio::select! {
             _ = cancel.cancelled() => return Err(FilesError::Cancelled),
@@ -730,6 +853,11 @@ impl AppCore {
         let mut last =
             FilesError::Invalid("nobody who has this file is reachable right now".into());
         for (device, addr) in self.holders(row.conversation_id, sender).await {
+            // `fetch` answers at once with a file that is already in the store.
+            // That is not a file a member of this conversation gave us.
+            if let Some(have) = self.blobs.find(&id) {
+                return Ok((have, false));
+            }
             let req = FetchRequest {
                 addr,
                 expect_device: device,
@@ -752,7 +880,7 @@ impl AppCore {
                 }
                 let emit = {
                     let mut map = core.transfers.lock().unwrap();
-                    match map.get_mut(&id) {
+                    match map.get_mut(&key) {
                         Some(t) => {
                             t.view.done_bytes = done;
                             t.view.state = "active".into();
@@ -781,7 +909,7 @@ impl AppCore {
             })
             .await;
             match result {
-                Ok(path) => return Ok(path),
+                Ok(path) => return Ok((path, true)),
                 Err(e) if e.try_elsewhere() => {
                     debug!(file = %id.short(), holder = %device.short(), "holder could not provide the file: {e}");
                     last = e;

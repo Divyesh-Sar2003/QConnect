@@ -53,6 +53,9 @@ pub fn valid_creation(conv: &ConversationId, e: &Event) -> Result<BroadcastCreat
     if e.id.as_uuid() != conv.as_uuid() || e.conversation_id != *conv {
         return Err("a broadcast is created by the event that carries its id");
     }
+    if conv.is_derived() {
+        return Err("that id belongs to a direct conversation or to somebody's notes");
+    }
     if e.lamport != 1 {
         return Err("a broadcast starts its conversation");
     }
@@ -132,6 +135,7 @@ pub enum Creation {
 pub fn apply_creation(
     conn: &Connection,
     conv: &ConversationId,
+    me: Option<&str>,
     now_ms: i64,
 ) -> Result<Creation, SyncError> {
     let id = EventId(conv.0);
@@ -220,6 +224,7 @@ pub fn apply_creation(
                 width: a.width,
                 height: a.height,
                 thumb: &a.thumb,
+                own: me == Some(e.author_employee.as_str()),
             },
         )?;
     }

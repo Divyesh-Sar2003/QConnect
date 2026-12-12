@@ -138,7 +138,13 @@ export function NavRail() {
         >
           Q
         </span>
-        <span className="nav-label font-semibold text-[13px] tracking-tight text-[var(--text)]">{APP_TITLE}</span>
+        {/* Two lines in the Admin application: the whole name does not fit on one. */}
+        <span className="nav-label min-w-0 leading-tight">
+          <span className="block font-semibold text-[13px] tracking-tight text-[var(--text)] truncate">QTONZ CONNECT</span>
+          {IS_ADMIN_APP && (
+            <span className="block text-[10.5px] font-semibold uppercase tracking-[0.14em] text-brand-400">Admin</span>
+          )}
+        </span>
       </div>
       {/* Scrolls by itself when the window is too low for every entry. */}
       <div className="nav-scroll">

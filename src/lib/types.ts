@@ -926,7 +926,8 @@ export interface GroupInfo {
   department_name: string | null;
   /**
    * You may change the name, the description and the picture: a group
-   * administrator; for a channel its creator or an administrator of the organization.
+   * administrator; for a channel its creator or a holder of the permission to
+   * create channels.
    */
   can_edit: boolean;
 }

@@ -91,7 +91,7 @@ pub fn apply_pending(
     let is_group = kind.as_deref() == Some("group");
     let is_broadcast = kind.as_deref().is_some_and(broadcasts::is_kind);
     if is_broadcast {
-        match crate::broadcast::apply_creation(conn, conv, now_ms)? {
+        match crate::broadcast::apply_creation(conn, conv, me, now_ms)? {
             crate::broadcast::Creation::Applied => {
                 stats.applied += 1;
                 stats.new_messages += 1;
@@ -225,14 +225,53 @@ pub(crate) fn attachments_ok(list: &[AttachmentMeta]) -> bool {
         })
 }
 
+/// A character that is not drawn itself but changes how the text around it is
+/// shown: control characters, the bidirectional controls (marks, embeddings,
+/// overrides, isolates), zero-width and other invisible format characters, the
+/// line and paragraph separators, and the tag characters. A name carried in an
+/// event contains none of them: with a right-to-left override "Carol" can be made
+/// to read as somebody else, and a zero-width character makes two different names
+/// look the same.
+pub fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// `name` as an event may carry it: without hidden characters
+/// ([`is_hidden_char`]), trimmed, and no longer than a forward allows.
+pub fn visible_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !is_hidden_char(*c))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_FORWARDED_NAME_CHARS)
+        .collect()
+}
+
 /// What a forward may say about the author of the original: an employee id and a
-/// name of reasonable length. It is shown as soon as the message arrives.
+/// name of reasonable length with nothing hidden in it. It is shown as soon as the
+/// message arrives.
 pub(crate) fn forwarded_ok(f: &ForwardedFrom) -> bool {
     let id = f.employee_id.as_str();
     !id.trim().is_empty()
         && id.chars().count() <= 64
+        && !id.chars().any(is_hidden_char)
         && f.display_name.chars().count() <= MAX_FORWARDED_NAME_CHARS
-        && !f.display_name.chars().any(char::is_control)
+        && !f.display_name.chars().any(is_hidden_char)
 }
 
 fn mentions_json(mentions: &[qtonz_proto::EmployeeId]) -> String {
@@ -270,8 +309,10 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
             "only its owner writes in a notes conversation",
         ));
     }
-    // A channel's name, description and picture: its creator or an administrator
-    // of the organization, who need not be in the department (`crate::channel`).
+    // A channel's name, description and picture: its creator, or somebody who held
+    // a channel grant at that time; neither need be in the department
+    // (`crate::channel`). From anybody else it is rejected, before anything of it
+    // is decoded.
     if ctx.channel && e.kind == EventKind::GroupUpdated {
         if !ctx.channel_ready {
             return Ok(Step::Pending);
@@ -347,6 +388,9 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
                         width: a.width,
                         height: a.height,
                         thumb: &a.thumb,
+                        // Only what this employee sent themselves is here from
+                        // the start; anybody else's file waits for an answer.
+                        own: ctx.me.as_deref() == Some(author),
                     },
                 )?;
             }

@@ -96,7 +96,10 @@ export function AttachmentView({
   /** Display name of an employee; an employee id is never shown. */
   nameOf?: (employeeId: string) => string;
 }) {
-  const transfer = useChatStore((s) => s.transfers.find((t) => t.attachment_id === a.attachment_id));
+  // A transfer belongs to one request: the same file in another message is another.
+  const transfer = useChatStore((s) =>
+    s.transfers.find((t) => t.attachment_id === a.attachment_id && t.message_id === a.message_id),
+  );
   const setError = useChatStore((s) => s.setError);
   const [details, setDetails] = useState(false);
   const fail = (e: unknown) => setError(errorMessage(e));

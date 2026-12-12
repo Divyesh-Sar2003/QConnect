@@ -104,8 +104,8 @@ Administrator, Member.
   permission switches. A member sees the same panel read-only: no picture buttons,
   no pencil, no role or remove controls, the switches greyed, and a line saying who
   can change it.
-- **Channel.** The creator of the channel and administrators of the organization
-  see the picture buttons and the pencil. Nobody sees Add, remove, role, permission
+- **Channel.** The creator of the channel, and whoever holds the permission to
+  create channels (stage 8, §8), see the picture buttons and the pencil. Nobody sees Add, remove, role, permission
   or Leave controls: a note says that the members are the people of the department
   in the organization directory.
 
@@ -141,15 +141,16 @@ All in `qtonz-sync`, when an event is applied, the same on every device:
 | Conversation | Who may rename, describe, set the picture | Where |
 |---|---|---|
 | Group | its administrators (unchanged; the picture joins the rule for the name) | `group.rs`, replay |
-| Channel | the employee who created it, and an active administrator of the organization by this device's directory | `channel.rs` (`may_manage`, `apply_update`), called from `apply.rs` |
+| Channel | the employee who created it, always; anyone else only if they held a channel grant (the permission to create channels) in the signed directory at the time the change states. Being an administrator of the organization gives no say. (Rewritten in stage 8, §8.) | `channel.rs` (`may_manage_at`, `apply_update`, `recompute`), `engine.rs` (`validate`), called from `apply.rs` |
 
 A channel had no event for this before: its name and description were fixed at
 creation. It now takes `GroupUpdated` (kind 11) in its own conversation; no new
 event kind. Such an event may carry no permissions. The author does not have to be
 in the department (a creator may have made the channel for another department).
-From anybody else the event is not applied: it waits, as a message of someone the
-directory does not list does, because the directory that makes its author an
-administrator may only be late. Their own device refuses to write it at all.
+From anybody else the event is refused when it arrives: not stored, not
+acknowledged, so a device whose directory is only late is offered it again
+(stage 8; before that it was stored and waited for ever). Their own device
+refuses to write it at all.
 
 What a channel is called is its creating event plus every accepted change in
 canonical order `(lamport, time, id)`, recomputed on each change, so the order of
@@ -160,16 +161,16 @@ Renaming, a new picture and membership changes never touch the conversation id
 
 ### Stated, not hidden
 
-- An administrator of the organization who is not in the channel's department does
-  not hold that channel on their computer (channels are only given to the
-  department), so they have nothing to open and rename. The rule accepts their
-  change; the interface cannot offer it. An administrator inside the department can.
+- A holder of the permission to create channels who is not in the channel's
+  department does not hold that channel on their computer (channels are only
+  given to the department), so they have nothing to open and rename. The rule
+  accepts their change; the interface cannot offer it. One inside the department
+  can.
 - A creator who is not in the department can rename the channel but receives
   nothing from it, so their own copy does not show later changes made by others.
-- Whether someone is an administrator is read from each device's directory when
-  the event is applied. A device that joins the department after that person
-  stopped being an administrator leaves their old change waiting, and shows the
-  name without it.
+- Until stage 8, "an administrator of the organization" could also manage a
+  channel, read from each device's directory at the moment the event was applied:
+  two devices could disagree for good. §8 (findings 2 and 3) replaced that.
 - The protocol version stays 4. A computer still running an older build ignores
   the picture in a group and refuses a `GroupUpdated` in a channel, so it keeps the
   old channel name until it is updated. This belongs with the version 5 release
@@ -261,7 +262,9 @@ whose employee is a current member of the conversation named in the request, if 
 live message of that conversation names the file and this device holds it
 (`CoreAuthority::locate`, `attachments::servable`). The forward is such a message in
 the target conversation, and the forwarder's device marks it as held at once because
-it already has the bytes under the same hash. So a member of the target conversation
+the forwarder wrote that message and has the bytes under the same hash. (Only for
+one's own message: since stage 8 a message of somebody else that names a file
+already on this device is a request like any other; §8, finding 4.) So a member of the target conversation
 who was never in the original one downloads the file from the forwarder (tested with
 three devices).
 
@@ -643,11 +646,11 @@ per key.
   at that moment.** Otherwise Accept answers "nobody who has this file is
   reachable right now", the request stays as it was and the sender is not told
   anything. There is no "accept now, fetch when they return".
-- The state of a file is one per file on a device, not one per message: the same
-  file in two conversations is Completed in both once it is here, and only the
-  message it was accepted through carries the answer and the entry in Received
-  Files. A file that is already here when a second message brings it is not a
-  request at all.
+- (Until stage 8 the state of a file was one per file on a device. It is now one
+  per file *and message*: the same file in two conversations is two requests,
+  each answered, listed in Received Files and reported to its sender on its own.
+  A file that is already here when somebody else's message names it still waits
+  for Accept, and is then complete at once. §8, findings 4 and 6.)
 - With "Accept pictures without asking" on, a new message in a conversation also
   takes the earlier pictures of that conversation that nobody had answered
   (never ones that were declined, cancelled or failed).
@@ -800,6 +803,214 @@ start, so nothing waits on the sender's side.
 | The menu itself, the shared dialog | `src/components/ui/PopupMenu.tsx`, `src/components/chat/DeleteChatDialog.tsx` (also used by `ChatPane.tsx`) |
 | List reload, row actions | `src/stores/chat.ts` |
 | The four fields | `crates/qtonz-store/src/repo/conversations.rs`; `src/lib/types.ts` |
+
+## 8. Review and fixes (stage 8)
+
+A security review of stages 3 to 7 found the defects below. For each one a test
+was written first that failed because of the defect, then the defect was fixed.
+No new event kind, no new command, no migration; the protocol version stays 5.
+
+### Finding 1 (critical) — a group on the id of somebody's Notes to Self
+
+**The defect.** The id of an employee's Notes to Self (`ConversationId::for_notes`)
+and of a direct conversation (`for_dm`) is computed from employee ids, so anybody
+can compute it. Another employee could sign a `GroupCreated` whose id was the
+victim's notes id, naming the victim as a member. A device that had not opened its
+notes yet accepted it as a group; `ensure_notes` then found "a row with that id"
+and used it; the notes were written into a group that included the attacker. The
+same with a group on the id of a direct conversation between two other people.
+
+**The fix.**
+
+- A conversation that an event creates (group, broadcast, channel) has the id of
+  that event, drawn when it is created (UUID version 7). That equality was
+  already checked in all three; now also `conversation_id` in the group rule. New:
+  such an id is never one that is computed from names (UUID version 5,
+  `ConversationId::is_derived`). Refused in `group::valid_creation` (so also in
+  the replay), `broadcast::valid_creation`, `channel::valid_creation`,
+  `engine::bootstrap_groups`, and on receipt in `engine::validate` for any of the
+  three creating kinds. Checking the version covers the notes and direct ids of
+  every employee, known to this device or not.
+- `conversations::ensure_notes` and `ensure_dm` fail if a row of another kind is
+  stored under the id ("… is stored as "group", not "notes"; nothing was written
+  to it"). `SyncEngine::ensure_notes` / `ensure_dm` pass that on, and the core's
+  `notes_open`, `open_dm`, `send_dm` return it as their error.
+- A row of another kind that already sits on such an id (written by a build
+  before this one) is inert (`engine::squatted`): nothing is accepted into it,
+  authored in it, or offered from it to any device.
+- Other places that look a conversation up by a computed id: `notes_id` and
+  `SyncEngine::author` ask for the kind (`is_notes`); `validate` reaches
+  `ensure_notes` / `ensure_dm` only after the check above. No other was found.
+
+### Findings 2 and 3 (medium) — who may manage a channel, and what is kept of the rest
+
+**The defects.** A change to a channel's name or picture was judged by "is its
+author an administrator of the organization in this device's directory right
+now". A device that applied an administrator's rename before their demotion kept
+it; one that received it afterwards left it waiting for ever. And a change by
+anybody at all was stored and waited: its picture was decoded before authority
+was looked at, again on every pass and every directory change, inside the write
+transaction, and every accepted picture was decoded again for each new change.
+
+**The rule now** (`channel::may_manage_at`): a channel may be renamed, described
+and given a picture by
+
+1. the employee who created it, always;
+2. anyone else only if a channel grant of theirs (the permission to create
+   channels) covered the time the change states:
+   issued by then (with the ten minutes of clock tolerance that creating a
+   channel has) and not revoked by then.
+
+Both are signed records every device ends up holding, and neither depends on when
+the question is asked. "Administrator of the organization" is no longer part of
+it: the directory records that as a fact about now, not for a point in time.
+
+- **On receipt** (`engine::validate`): a channel `GroupUpdated` whose author fails
+  the rule is not stored and not acknowledged — what the engine already does with
+  a channel whose creator had no grant. A device whose directory is only late is
+  offered the change again and takes it then. Nothing of the event is decoded.
+- **When applied** (`channel::apply_update`): authority, then the form, then the
+  picture, once. An event that reached the log some other way and fails the rule
+  is rejected.
+- **When the directory changes** (`channel::recompute`, from
+  `directory_changed`): every accepted change is judged again. One that a device
+  accepted before it knew that the author's grant had been revoked *before* the
+  change was made is marked rejected and drops out. No picture is decoded here.
+- **Waiting events are bounded**: at most 2000 (`MAX_WAITING_PER_CHANNEL`) events
+  of authors the directory does not put in the department wait in one channel;
+  beyond that they are not accepted (and are offered again later).
+- The interface's "can edit" for a channel (`GroupInfo.can_edit`) is the same
+  rule asked for now, and the panel says: "Only the person who created this
+  channel, or someone who has permission to create channels, can change its name
+  and picture."
+
+### Finding 4 (medium) — naming a hash was enough to obtain a file
+
+**The defect.** A new attachment row became `local` whenever this device already
+held that SHA-256 from any conversation, and the file server gave a `local` file
+to every member of the row's conversation. A changed program that knew a hash
+could post a message naming it to the victim and fetch the bytes from the
+victim's device: a file from the victim's notes or from a group the attacker was
+removed from, without the victim accepting anything.
+
+**The fix** (`repo/attachments.rs`, `files.rs`). A row is `local` only if
+
+1. this device's own employee wrote the message (they attached or forwarded the
+   file themselves) — at once, as before; or
+2. the user accepted it there and it was fetched from a member of that
+   conversation and verified; or
+3. the user accepted it there and the bytes were already on this device: then it
+   is complete at once, from those bytes, with nobody contacted (also with
+   nobody reachable). The user's copy is placed in Received Files and the sender
+   is told "received", as for any file.
+
+The file server gives a file out only through a row of kind 1 or 2
+(`attachments::servable` asks for `verified_ms`, which only those set).
+
+**Done differently from the review's suggestion, and why.** The suggestion was
+that after Accept the row be servable like any other. Then a victim who is
+talked into accepting "holiday.jpg" — or who has "Accept pictures without
+asking" switched on — would hand the attacker the file after all. So a request
+completed from bytes that were already here (kind 3) is not given out in that
+conversation: nobody there has shown that they hold the file. What that costs:
+in a group, a member who accepted this way cannot be the one another member
+fetches the file from; the sender, or anyone who really fetched it there, can.
+Forwarding it makes a message of one's own (kind 1), which is a decision to
+share it.
+
+### Finding 5 (low) — the migration to Saved Messages brought hidden messages back
+
+Migration 0013 copied every starred message into `saved_messages`, including
+ones the user had deleted "for me". **This migration was edited in place** — the
+one exception to "never edit an existing migration", made because 0013 had only
+ever run on development data and is in no released installer: the copy now has
+`AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id =
+m.message_id)`. A development database that already ran the old 0013 keeps what
+it copied (remove such an entry in Saved Messages by hand).
+
+### Finding 6 (low) — the state of a file was kept per file
+
+Declining or cancelling a file in one conversation showed it as declined in
+every conversation that named the same file, while the sender of only the first
+was told. `attachments::stop`, `set_local` and `set_state` now change one row
+(file, message); the running transfers are kept by (file, message); the
+interface finds a card's transfer by both. The partial file on disk is still one
+per file: only one transfer of a file runs at a time (a second Accept of the
+same file while one runs answers "this file is already being received through
+another message…"), and cancelling or declining one request leaves the partial
+file alone while another request still needs it.
+
+### Hardening
+
+- **A decoder that panics.** `group::avatar_ok` now checks size and signature,
+  then the dimensions the header states, and only then decodes; all of it inside
+  `catch_unwind`, so a picture that makes the decoder panic is "not a picture"
+  and its event is rejected once, instead of aborting the receive transaction on
+  every retry. (The release profile unwinds; this would be void under
+  `panic = "abort"`.)
+- **The name in a forward.** `apply::forwarded_ok` refuses a name or id that
+  contains a hidden character (`apply::is_hidden_char`): control characters, the
+  bidirectional controls (U+061C, U+200E/F, U+202A–E, U+2066–9), zero-width and
+  invisible format characters (U+00AD, U+034F, U+180B–F, U+200B–D, U+2060–F,
+  U+FEFF, U+FFF9–B, U+1D173–A), the line and paragraph separators, and the tag
+  characters. Still at most 128 characters. A forwarding device strips them
+  (`apply::visible_name`) so its message is not refused. `AppCore::messages`
+  replaces the carried name by the directory's current name whenever the
+  employee is in this device's directory; the carried name is shown only for
+  somebody it does not list.
+- **Received Files on Windows.** Each new copy gets a `Zone.Identifier`
+  alternate data stream, `[ZoneTransfer]` / `ZoneId=3` — what a browser writes
+  for a download. Zone 3 ("Internet") is the cautious choice: Explorer asks
+  before running such a program, SmartScreen checks it, Office opens such a
+  document in Protected View; the user can lift it in the file's Properties
+  ("Unblock"). Nothing is written into the file itself. It is lost on file
+  systems without such streams (FAT, most network shares); if it cannot be
+  written the copy is made all the same. Nothing is done on other systems. The
+  application's own stored file is not marked.
+
+### Stated, not hidden
+
+- **A grant holder can backdate.** The rule trusts the time an event states, as
+  creating a channel already does: somebody whose grant was revoked can sign a
+  change with a time before the revocation, and every device accepts it (all of
+  them alike).
+- **A change refused for a late revocation stays in the log** of the devices
+  that had accepted it, marked rejected; devices that never took it are offered
+  it again by those on each synchronization and refuse it again. The views agree;
+  the logs differ by that event.
+- **A creator outside the department** still receives nothing of the channel, so
+  the Lamport values of their changes lag behind: a rename by them can sort
+  before a newer one by somebody inside and lose to it. Not changed here.
+- **An administrator of the organization who relied on the old rule** can no
+  longer rename a channel they did not create unless they are given the
+  permission to create channels.
+- **Old rows.** Attachment rows that an earlier development build marked `local`
+  through the old shortcut stay as they are, but are no longer served unless
+  they were fetched or sent (`verified_ms`). One exception the other way: a row
+  of one's own message from another of one's computers that the old shortcut
+  marked `local` is no longer served from this computer until the file is sent
+  or fetched there again.
+- **A group's pictures are still decoded on every replay** of its control
+  events, after the administrator check. Only the channel path was reworked.
+- **The check for a derived id is "UUID version 5".** An id of a kind a future
+  version might derive differently would need its own rule.
+- The mark on received files was verified by reading the stream back in a test;
+  Explorer's and SmartScreen's reaction to it was not tried.
+
+### Where it is
+
+| Part | File |
+|---|---|
+| Derived ids | `crates/qtonz-proto/src/ids.rs` (`is_derived`) |
+| Creation rules, squatted rows, receipt | `crates/qtonz-sync/src/group.rs`, `broadcast.rs`, `channel.rs` (`valid_creation`); `engine.rs` (`bootstrap_groups`, `validate`, `squatted`, `author`, `shared_conversations`) |
+| Kind checks | `crates/qtonz-store/src/repo/conversations.rs` (`ensure_notes`, `ensure_dm`, `kind_of`) |
+| Channel authority | `crates/qtonz-sync/src/channel.rs` (`may_manage_at`, `apply_update`, `recompute`); `engine.rs` (`validate`, `directory_changed`, `MAX_WAITING_PER_CHANNEL`) |
+| File rows, serving | `crates/qtonz-store/src/repo/attachments.rs` (`insert`, `held`, `accept_held`, `servable`, `stop`, `set_local`, `part_wanted_elsewhere`); `crates/qtonz-sync/src/apply.rs`, `broadcast.rs` (`own`) |
+| Accepting, transfers by request | `crates/qtonz-core/src/files.rs` (`accept_held`, `download_attachment`, `discard_part_of`), `app.rs` (`transfers`) |
+| Migration | `migrations/0013_message_actions.sql` |
+| Picture check, forward names | `crates/qtonz-sync/src/group.rs` (`avatar_ok`, `without_panic`), `apply.rs` (`is_hidden_char`, `visible_name`, `forwarded_ok`); `crates/qtonz-core/src/messaging.rs` (`messages`), `actions.rs` |
+| Mark on received files | `crates/qtonz-core/src/received.rs` (`mark_received_from_elsewhere`) |
+| Interface | `src/components/chat/AttachmentView.tsx` (transfer by file and message), `GroupPanel.tsx` (who may change a channel) |
 
 ## Progress
 
@@ -1015,3 +1226,43 @@ gained fields, and the generated files in `src/lib/bindings` were not
 regenerated (`src/lib/types.ts`, kept by hand, has them). The pass over the
 attachments table for the list was not measured on a large database. macOS and
 Linux were not tried.
+
+### Stage 8 — 12 December 2026
+
+**Automated.** `cargo fmt`, `cargo clippy -D warnings` (workspace, and the shell
+with `--features admin`) clean; 359 Rust tests pass, 1 ignored; 91 frontend tests
+pass; `tsc` clean; both frontends build. Each test below was written before its
+fix and seen to fail: the sync and store ones in this tree, the four core ones
+against a copy of the last commit with only the tests added.
+
+| Finding | Test | What it proves |
+|---|---|---|
+| 1 | `nothing_is_created_on_the_id_of_notes_or_of_a_direct_conversation` (sync, three devices) | a `GroupCreated`, `BroadcastCreated` and `ChannelCreated` signed by B on the id of A's notes, of the direct conversation of A and C, and of A and B, handed over by B and by C: nothing is made of the first two, the third is at most a direct conversation of two with no message; the rules that need only the event refuse too; A's notes are then of kind `notes` with one member and sent to nobody, and the conversation with C has A and C; on a device that already holds a group row on its notes id nothing is taken into it, `ensure_notes` fails, nothing can be authored in it and it is not offered |
+| 1 | `a_row_of_another_kind_is_never_taken_for_notes_or_a_direct_conversation` (store) | `ensure_notes` / `ensure_dm` fail on a group or channel row and add no member; the real ones are made once; neither is taken for the other |
+| 1 | `a_conversation_squatting_on_a_computed_id_is_an_error` (core) | `notes_open`, `open_dm` and `send_dm` return the error and write no event |
+| 1 | `computed_ids_are_told_from_ids_drawn_at_creation` (proto) | version 5 ids and no others |
+| 2, 3 | `channel_changes_are_judged_the_same_on_every_device` (sync, four devices) | a grant holder's rename applied by one device before the revocation and received by another after it is the same on both; a rename made after the revocation is shown by a device that has not heard of it, refused by one that has, and drops out of the first when the directory reaches it, with no directory edited to reconcile; a forged change by the revoked holder and one by an administrator of the organization are refused by every device, unacknowledged, with the log unchanged and no picture decoded; a device whose directory is late refuses and then takes the change when the directory arrives; later renames and directory changes decode nothing; a manager's malformed picture is stored, rejected once and not looked at again |
+| 2 | `channel_is_managed_by_its_creator_and_administrators_only` (sync, rewritten) | the creator from outside the department; an ordinary member refused; a device made to believe its user holds a grant: the others refuse its rename on receipt and stay in agreement without anything being done to them; an administrator of the organization refused; grant holders rename and remove the picture; two concurrent changes end the same everywhere |
+| 3 | `the_events_waiting_in_a_channel_are_bounded` (sync) | of 2040 messages by somebody outside the department exactly 2000 are kept; members' messages still arrive; when the author joins, what waited is shown and the rest is taken when offered again |
+| 4 | `a_file_is_not_given_to_someone_who_only_names_its_hash` (core, three devices) | a message of Carol's naming the hashes of a file Newbie received from Admin and of one in Newbie's notes: both wait on Newbie's device (2 waiting in the list); Carol's requests to Newbie's file server end `failed` with nothing on her disk; Newbie accepts one: complete at once, copied to Received Files, Carol told `completed`, and Carol's next request still fails; the other conversations unchanged; with nobody connected, accepting the other still completes |
+| 4, 6 | `states_serving_rules_and_shared_files` (store, extended) | somebody else's message naming a held file is `remote` and not servable; declined there leaves the first row; accepted from held bytes is `local` and not servable; one's own message naming it is `local` and servable, naming an absent file stays `remote` |
+| 4 | `a_forward_names_the_first_author_and_carries_the_file` (core, changed) | a forward of a file its recipient already has waits, and is complete at once on Accept; forwarding and fetching from the forwarder as before |
+| 5 | `the_migration_turns_stars_into_saved_messages` (store, extended) | a starred message hidden on this device is not saved by the migration |
+| 6 | `a_file_answered_in_one_conversation_is_not_answered_in_the_other` (core) | the same file sent directly and in a group: declined in one, the other still waits and its sender-side answer list is empty; received in the group, the direct one stays declined; "accept anyway" there completes at once; two entries in Received Files |
+| Hardening | `a_picture_is_set_by_administrators_and_must_be_a_small_jpeg` (sync, extended) | too many bytes, wrong signature and too many pixels are refused with nothing decoded; a check that panics answers "no" |
+| Hardening | `a_forward_origin_with_invisible_or_direction_characters_is_refused` (sync) | eight names with an override, isolates, zero-width characters, a line separator, a soft hyphen, a tag character: not written by the sender, and when signed all the same, never shown; names in Latin with accents, Devanagari, Arabic and Chinese accepted |
+| Hardening | in `a_forward_names_the_first_author_and_carries_the_file` (core) | a forward claiming to be from the administrator under another name is shown with the directory's name; one from an unknown employee with the carried name |
+| Hardening | `a_copy_is_marked_as_received_from_elsewhere` (core) | on Windows the copy has the stream with `ZoneId=3`, the stored file has none, the copy's content is unchanged; a mark that cannot be written fails nothing |
+
+**Not checked.** Nothing was looked at on screen: the application was not
+started. The channel panel's new sentence and the card's transfer lookup are
+covered by the type check and the builds only. The directory-name test of a
+forward and the panic guard were written with their change, not seen failing
+first (the first shows a new preference, the second cannot be provoked without a
+decoder bug). A real hostile JPEG that panics the decoder was not found or
+tried. Explorer's and SmartScreen's behaviour towards a marked file, a FAT
+volume and a network share were not tried. A real second Accept of a file while
+its transfer runs through another message is covered by the code path only, not
+by a test. The waiting-event bound was not measured on a large database (one
+`COUNT` per event of an author outside the department). macOS and Linux were
+not tried.

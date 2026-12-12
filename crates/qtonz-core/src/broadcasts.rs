@@ -243,7 +243,7 @@ impl AppCore {
             })
             .await?;
         // The sender has the files from the start.
-        self.mark_sent_files_local(files).await?;
+        self.mark_sent_files_local(authored.event.id, files).await?;
         let conv = authored.event.conversation_id;
         self.bus.emit(CoreEvent::MessagesChanged {
             conversation_id: conv.to_string(),

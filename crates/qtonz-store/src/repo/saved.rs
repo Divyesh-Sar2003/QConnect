@@ -244,6 +244,7 @@ mod tests {
                     width: None,
                     height: None,
                     thumb: &[],
+                    own: false,
                 },
             )?;
             assert!(save(c, &m, Some("A"), 500)?);
@@ -265,7 +266,7 @@ mod tests {
             assert_eq!(r.attachments[0].attachment_id, file.to_hex());
             assert_eq!((r.attachments[0].name.as_str(), r.attachments[0].size), ("plan.pdf", 9));
             assert!(!r.attachments[0].available, "the file is not on this device");
-            attachments::set_local(c, &file, "C:/a/plan.pdf", None, 5)?;
+            attachments::set_local(c, &file, &m, "C:/a/plan.pdf", None, 5)?;
             assert!(list(c, 10)?[0].attachments[0].available);
 
             // An edit of the original is an edit of the copy.
@@ -330,6 +331,7 @@ mod tests {
             ("keep me", 1, false),
             ("not starred", 0, false),
             ("starred, then deleted", 1, true),
+            ("starred, then deleted for me", 1, false),
         ]
         .into_iter()
         .enumerate()
@@ -360,6 +362,12 @@ mod tests {
             params![file, ids[0], conv],
         )
         .unwrap();
+        // Deleted "for me" before the migration: it must not come back as saved.
+        conn.execute(
+            "INSERT INTO hidden_messages (message_id, conversation_id, hidden_ms) VALUES (?1, ?2, 7)",
+            params![ids[3], conv],
+        )
+        .unwrap();
 
         assert_eq!(
             crate::migrate::run(&conn).unwrap(),
@@ -374,5 +382,9 @@ mod tests {
         assert!(rows[0].saved_ms > 1_600_000_000_000);
         assert!(messages::get(&conn, &ids[0]).unwrap().unwrap().is_saved);
         assert!(!messages::get(&conn, &ids[1]).unwrap().unwrap().is_saved);
+        assert!(
+            !messages::get(&conn, &ids[3]).unwrap().unwrap().is_saved,
+            "a message hidden on this device is not resurrected"
+        );
     }
 }

@@ -246,6 +246,14 @@ impl ConversationId {
             owner.0.as_bytes(),
         ))
     }
+
+    /// Whether this id is computed from names rather than drawn when a conversation
+    /// is created: a UUID of version 5, as [`Self::for_dm`] and [`Self::for_notes`]
+    /// make them. Anybody can compute such an id, so a conversation that is brought
+    /// into being by an event (a group, a broadcast, a channel) never has one.
+    pub fn is_derived(&self) -> bool {
+        self.0.get_version_num() == 5
+    }
 }
 
 /// SQLite bindings: 32-byte ids and UUIDs are stored as BLOBs, employee ids as TEXT.
@@ -371,5 +379,16 @@ mod tests {
             ConversationId::for_notes(&a),
             ConversationId::for_dm(&a, &b)
         );
+    }
+
+    #[test]
+    fn computed_ids_are_told_from_ids_drawn_at_creation() {
+        let a = EmployeeId::new("QT-0001");
+        let b = EmployeeId::new("QT-0002");
+        assert!(ConversationId::for_notes(&a).is_derived());
+        assert!(ConversationId::for_dm(&a, &b).is_derived());
+        assert!(!ConversationId::new().is_derived());
+        // What a group, a broadcast or a channel is created with.
+        assert!(!ConversationId(EventId::new().0).is_derived());
     }
 }

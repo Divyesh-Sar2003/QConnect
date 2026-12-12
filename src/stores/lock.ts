@@ -7,6 +7,7 @@ import { create } from "zustand";
 import { api, errorMessage } from "../lib/ipc";
 import type { SettingsLockStatus } from "../lib/types";
 import { formatLeft, isOpen, secondsLeft } from "../lib/lockTime";
+import { IS_ADMIN_APP } from "../lib/flavor";
 
 export { formatLeft, isOpen, secondsLeft };
 
@@ -79,7 +80,10 @@ export const useLockStore = create<LockState>((set, get) => ({
       const net = useNetworkStore.getState();
       if (now) {
         void net.load();
-        void net.loadConnections();
+        // The connection log is an Admin screen: the employee application has
+        // neither the screen nor the command, and asking for it there put an
+        // error in the status bar.
+        if (IS_ADMIN_APP) void net.loadConnections();
       } else {
         net.clearGuarded();
         void net.load();

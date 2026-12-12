@@ -10,9 +10,7 @@ use crate::app::AppCore;
 use crate::bus::CoreEvent;
 use anyhow::{anyhow, bail};
 use qtonz_proto::cbor;
-use qtonz_proto::events::{
-    AttachmentMeta, EventKind, ForwardedFrom, MessageCreated, MAX_FORWARDED_NAME_CHARS,
-};
+use qtonz_proto::events::{AttachmentMeta, EventKind, ForwardedFrom, MessageCreated};
 use qtonz_proto::{ConversationId, EmployeeId};
 use qtonz_store::repo::{
     attachments, broadcasts, conversations, deletions, directory, groups, messages, saved,
@@ -98,13 +96,13 @@ impl AppCore {
         if source.deleted_ms.is_some() {
             bail!("a deleted message cannot be forwarded");
         }
-        let name: String = known
-            .or(source.forwarded_from_name.clone())
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(MAX_FORWARDED_NAME_CHARS)
-            .collect();
+        // Nothing hidden travels in the name (direction overrides, zero-width
+        // characters): a receiver would refuse the whole message.
+        let name = qtonz_sync::apply::visible_name(
+            &known
+                .or(source.forwarded_from_name.clone())
+                .unwrap_or_default(),
+        );
         let mut carried: Vec<AttachmentMeta> = Vec::new();
         let mut skipped_files: Vec<String> = Vec::new();
         for f in files {

@@ -849,7 +849,30 @@ impl AppCore {
         let limit = limit.clamp(1, 500);
         Ok(self
             .store
-            .run(move |c| messages::list(c, &conv, before_lamport, limit))
+            .run(move |c| {
+                let mut rows = messages::list(c, &conv, before_lamport, limit)?;
+                // "Forwarded from …": the name a forward carries is what the
+                // forwarder's computer said. Where this device's directory knows
+                // that employee, its current name is shown instead; the carried
+                // name is only for somebody the directory does not list.
+                if rows.iter().any(|m| m.forwarded_from_employee.is_some()) {
+                    let users = directory::list_users(c)?;
+                    for m in &mut rows {
+                        let Some(origin) = m.forwarded_from_employee.as_deref() else {
+                            continue;
+                        };
+                        m.forwarded_from_name = match users.iter().find(|u| u.employee_id == origin)
+                        {
+                            Some(u) => Some(u.display_name.clone()),
+                            None => m
+                                .forwarded_from_name
+                                .as_deref()
+                                .map(qtonz_sync::apply::visible_name),
+                        };
+                    }
+                }
+                Ok(rows)
+            })
             .await?)
     }
 

@@ -22,14 +22,19 @@
 //!   message (owner decision D3, no moderation).
 //! * The name, the description and the picture of a channel are changed by a
 //!   `GroupUpdated` event (kind 11) in the channel's conversation. It counts only if
-//!   its author created the channel or is an active administrator of the
-//!   organization by this device's directory ([`may_manage`]); the author does not
-//!   have to be in the department. From anybody else it is kept and waits, like a
-//!   message of someone the directory does not list: the directory that makes its
-//!   author an administrator may not have arrived yet. Such an event may carry no
-//!   permissions (a channel has none). What the channel is called is the result of
-//!   its creating event and every accepted change in canonical order, so two devices
-//!   that accepted the same changes show the same name and picture.
+//!   its author created the channel, or held a channel grant in the signed directory
+//!   at the time the event states ([`may_manage_at`]): the same records, read the
+//!   same way, as for creating a channel. Whether someone is an administrator of
+//!   the organization plays no part: that is a fact about now on one device, not a
+//!   record for a point in time. The author does not have to be in the department.
+//!   From anybody else the event is refused on receipt (not stored, not
+//!   acknowledged, so a device whose directory is only late is offered it again),
+//!   and an event that is in the log all the same is rejected when it is applied.
+//!   Authority is decided before the picture is looked at. Such an event may carry
+//!   no permissions (a channel has none). What the channel is called is the result
+//!   of its creating event and every accepted change in canonical order, judged
+//!   again whenever the directory changes ([`recompute`]), so the order in which a
+//!   change and a later revocation reach a device makes no difference.
 //!
 //! Consequences, stated rather than hidden: a newcomer to the department receives the
 //! channel's whole history, except messages of people who have since left the
@@ -54,6 +59,9 @@ pub fn valid_creation(conv: &ConversationId, e: &Event) -> Result<ChannelCreated
     }
     if e.id.as_uuid() != conv.as_uuid() || e.conversation_id != *conv {
         return Err("a channel is created by the event that carries its id");
+    }
+    if conv.is_derived() {
+        return Err("that id belongs to a direct conversation or to somebody's notes");
     }
     if e.lamport != 1 {
         return Err("a channel starts its conversation");
@@ -141,31 +149,58 @@ pub fn apply_creation(
     Ok(Creation::Applied)
 }
 
-/// May `employee` rename this channel, change its description and set its picture?
-/// The channel's creator, and an active administrator of the organization. False
-/// for a conversation that is not a channel.
+/// Who created the channel: from the channel once it exists here, otherwise from
+/// its creating event if that is already in the log (a batch brings the creation
+/// and the changes after it together, and applies them at its end).
+fn creator(conn: &Connection, conv: &ConversationId) -> Result<Option<String>, SyncError> {
+    if let Some(c) = channels::created_by(conn, conv)? {
+        return Ok(Some(c));
+    }
+    Ok(ev::get(conn, &EventId(conv.0))?
+        .filter(|e| e.kind == EventKind::ChannelCreated && e.conversation_id == *conv)
+        .map(|e| e.author_employee.as_str().to_string()))
+}
+
+/// Might `employee` rename this channel, change its description and set its
+/// picture at `at_ms` (the time a change states)? The channel's creator always;
+/// anyone else if a channel grant of theirs covered that moment
+/// ([`channels::may_create`]: issued by then, not yet revoked then). Both are read
+/// from signed records that every device ends up holding, and neither depends on
+/// when the question is asked, so every device gives the same answer for the same
+/// event. False for a conversation that is not a channel.
+pub fn may_manage_at(
+    conn: &Connection,
+    conv: &ConversationId,
+    employee: &str,
+    at_ms: u64,
+) -> Result<bool, SyncError> {
+    let Some(creator) = creator(conn, conv)? else {
+        return Ok(false);
+    };
+    Ok(creator == employee || channels::may_create(conn, employee, at_ms)?)
+}
+
+/// [`may_manage_at`] for a change made now: what the interface offers.
 pub fn may_manage(
     conn: &Connection,
     conv: &ConversationId,
     employee: &str,
 ) -> Result<bool, SyncError> {
-    let Some(creator) = channels::created_by(conn, conv)? else {
-        return Ok(false);
-    };
-    Ok(creator == employee || channels::is_org_admin(conn, employee)?)
+    may_manage_at(conn, conv, employee, qtonz_store::now_ms() as u64)
 }
 
 /// What became of a `GroupUpdated` event in a channel.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Update {
     Applied,
-    /// Its author may not manage the channel by this device's directory.
+    /// The channel's creating event is not here yet.
     Waiting,
     Rejected(&'static str),
 }
 
-/// Is the body of a channel update well formed?
-fn valid_update(e: &Event) -> Result<GroupUpdated, &'static str> {
+/// Is the body of a channel update well formed? Everything but the picture's
+/// content, which is decoded once, by [`apply_update`], and never again.
+fn parse_update(e: &Event) -> Result<GroupUpdated, &'static str> {
     let Ok(b) = cbor::decode::<GroupUpdated>(&e.body) else {
         return Err("undecodable body");
     };
@@ -186,40 +221,78 @@ fn valid_update(e: &Event) -> Result<GroupUpdated, &'static str> {
             return Err("channel description too long");
         }
     }
-    if !crate::group::avatar_change_ok(&b) {
-        return Err("the picture is not a small JPEG");
-    }
     Ok(b)
 }
 
+const NOT_A_MANAGER: &str =
+    "its author neither created the channel nor held a channel grant at that time";
+
 /// Apply a change of name, description or picture to a channel that exists here.
-/// The stored result is recomputed from the creating event and every accepted
-/// change in canonical order, so the order of arrival does not matter.
+/// Authority first (two small queries), then the form, then the picture: nothing
+/// of an event is decoded for somebody who had no say.
 pub fn apply_update(
     conn: &Connection,
     conv: &ConversationId,
     e: &Event,
 ) -> Result<Update, SyncError> {
-    if let Err(why) = valid_update(e) {
-        return Ok(Update::Rejected(why));
+    if !may_manage_at(conn, conv, e.author_employee.as_str(), e.created_ms)? {
+        return Ok(Update::Rejected(NOT_A_MANAGER));
     }
-    if !may_manage(conn, conv, e.author_employee.as_str())? {
-        return Ok(Update::Waiting);
+    let b = match parse_update(e) {
+        Ok(b) => b,
+        Err(why) => return Ok(Update::Rejected(why)),
+    };
+    if !crate::group::avatar_change_ok(&b) {
+        return Ok(Update::Rejected("the picture is not a small JPEG"));
     }
+    Ok(match recompute(conn, conv, Some(e))? {
+        Some(_) => Update::Applied,
+        None => Update::Waiting,
+    })
+}
+
+/// Work out what the channel is called from its creating event and every accepted
+/// change in canonical order `(lamport, time, id)`, and store it. `new` is a change
+/// that has just passed [`apply_update`]'s checks and is counted although it is not
+/// marked applied yet.
+///
+/// Every accepted change is judged again by [`may_manage_at`]: a device may have
+/// accepted one while its directory did not yet show that the author's grant had
+/// been revoked before the change was made. Such a change is marked rejected and
+/// drops out, so that device ends where every other one is. No picture is decoded
+/// here: the ones that count were checked when they were applied.
+///
+/// `None`: the creating event is not here. Otherwise whether a change dropped out.
+pub fn recompute(
+    conn: &Connection,
+    conv: &ConversationId,
+    new: Option<&Event>,
+) -> Result<Option<bool>, SyncError> {
     let Some(created) = ev::get(conn, &EventId(conv.0))? else {
-        return Ok(Update::Waiting);
+        return Ok(None);
     };
     let Ok(first) = cbor::decode::<ChannelCreated>(&created.body) else {
-        return Ok(Update::Rejected("the channel has no valid creating event"));
+        return Ok(None);
     };
     let mut name = first.name;
     let mut description = first.description.trim().to_string();
     let mut avatar: Option<Vec<u8>> = None;
+    let mut dropped = false;
     for (x, applied) in ev::control(conn, conv)? {
-        if x.kind != EventKind::GroupUpdated || !(applied == ev::APPLIED || x.id == e.id) {
+        if x.kind != EventKind::GroupUpdated {
             continue;
         }
-        let Ok(b) = valid_update(&x) else {
+        let is_new = new.is_some_and(|e| e.id == x.id);
+        if applied != ev::APPLIED && !is_new {
+            continue;
+        }
+        if !is_new && !may_manage_at(conn, conv, x.author_employee.as_str(), x.created_ms)? {
+            tracing::warn!(event = %x.id, author = %x.author_employee, "channel change no longer counts: {NOT_A_MANAGER}");
+            ev::set_applied(conn, &x.id, ev::REJECTED)?;
+            dropped = true;
+            continue;
+        }
+        let Ok(b) = parse_update(&x) else {
             continue;
         };
         if let Some(n) = b.name {
@@ -233,7 +306,7 @@ pub fn apply_update(
         }
     }
     channels::set_meta(conn, conv, &name, &description, avatar.as_deref())?;
-    Ok(Update::Applied)
+    Ok(Some(dropped))
 }
 
 /// Bring one channel's member list in line with the directory and stop sending to

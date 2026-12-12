@@ -16,8 +16,8 @@ const PICTURE_TYPES = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
  *
  * A group: its administrators rename it, set its picture, manage members, roles
  * and permissions; a member sees all of it and can change nothing. A channel: its
- * creator and the administrators of the organization rename it and set its
- * picture; its members come from the directory, so there is nothing to add,
+ * creator, and whoever holds the permission to create channels, rename it and set
+ * its picture; its members come from the directory, so there is nothing to add,
  * remove, promote or leave.
  */
 export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => void }) {
@@ -191,7 +191,7 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
               {inside && !canEdit && (
                 <p className="text-[11.5px] text-faint">
                   {isChannel
-                    ? "Only the person who created this channel, or an administrator of the organization, can change its name and picture."
+                    ? "Only the person who created this channel, or someone who has permission to create channels, can change its name and picture."
                     : "Only administrators of this group can change its name and picture."}
                 </p>
               )}
@@ -263,14 +263,23 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
                     {m.display_name}
                     {self && <span className="text-faint font-normal"> (you)</span>}
                   </span>
-                  <span className="block text-[11.5px] text-muted">
+                  <span className="block text-[11.5px] text-muted truncate">
                     {(employees ?? []).find((e) => e.employee_id === m.employee_id)?.designation ?? ""}
                   </span>
                 </span>
-                {creator && <Badge tone="success">Creator</Badge>}
-                {!isChannel &&
-                  (m.role === "admin" ? <Badge tone="brand">Administrator</Badge> : <Badge>Member</Badge>)}
-                {isChannel && !creator && <Badge>Member</Badge>}
+                {/* The badges keep their width; the name and designation give way. */}
+                <span className="shrink-0 flex items-center gap-1">
+                  {creator && <Badge tone="success">Creator</Badge>}
+                  {!isChannel &&
+                    (m.role === "admin" ? (
+                      <span title="Administrator of this group">
+                        <Badge tone="brand">Admin</Badge>
+                      </span>
+                    ) : (
+                      <Badge>Member</Badge>
+                    ))}
+                  {isChannel && !creator && <Badge>Member</Badge>}
+                </span>
                 {admin && !self && (
                   <span className="hidden group-hover/row:flex items-center">
                     <button

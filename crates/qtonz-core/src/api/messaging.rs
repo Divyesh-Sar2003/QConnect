@@ -237,8 +237,8 @@ pub struct GroupInfo {
     /// For a channel: the department its members are taken from.
     pub department_name: Option<String>,
     /// This employee may change the name, the description and the picture: an
-    /// administrator of the group; for a channel its creator or an administrator of
-    /// the organization.
+    /// administrator of the group; for a channel its creator or a holder of a
+    /// channel grant (`qtonz_sync::channel::may_manage`).
     pub can_edit: bool,
 }
 

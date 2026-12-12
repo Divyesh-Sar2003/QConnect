@@ -12,6 +12,9 @@
 //! an edit of the user's copy change those bytes. The price is the file's size on
 //! disk a second time.
 //!
+//! On Windows each copy is marked as having come from another computer
+//! ([`mark_received_from_elsewhere`]), as a browser marks a download.
+//!
 //! Nothing here can fail a transfer: the caller records the reason and the file
 //! stays available from the application's store.
 
@@ -96,7 +99,10 @@ pub fn place(
         {
             Ok(out) => {
                 return match copy_into(src, out) {
-                    Ok(()) => Ok(dest),
+                    Ok(()) => {
+                        mark_received_from_elsewhere(&dest);
+                        Ok(dest)
+                    }
                     Err(e) => {
                         // No half file is left under the user's name for it.
                         let _ = std::fs::remove_file(&dest);
@@ -123,6 +129,30 @@ pub fn place(
         "there are already {MAX_SAME_NAME} files called {safe} in {}",
         dir.display()
     ))
+}
+
+/// Tell Windows that the copy at `path` came from another computer: the
+/// `Zone.Identifier` alternate data stream with zone 3 ("Internet", the cautious
+/// one), which a browser writes for a download. Explorer then asks before running
+/// such a program, SmartScreen checks it, and Office opens such a document in
+/// Protected View. Nothing is written into the file itself, so its content and
+/// SHA-256 are unchanged; the mark is lost on a file system without such streams
+/// (FAT, most network shares) and can be removed by the user in the file's
+/// Properties. Nothing to do on other systems. Failure is not an error: the copy
+/// is there either way.
+fn mark_received_from_elsewhere(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_os_string();
+        stream.push(":Zone.Identifier");
+        if let Err(e) = std::fs::write(&stream, b"[ZoneTransfer]\r\nZoneId=3\r\n") {
+            tracing::debug!("no Zone.Identifier on {}: {e}", path.display());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
 }
 
 fn copy_into(src: &Path, mut out: std::fs::File) -> std::io::Result<()> {
@@ -176,6 +206,35 @@ mod tests {
         std::fs::write(&p, bytes).unwrap();
         let (id, _) = BlobStore::hash_file(&p).unwrap();
         (p, id)
+    }
+
+    /// On Windows a copy says where it came from: the `Zone.Identifier` stream
+    /// that Explorer and SmartScreen read ("this file came from another
+    /// computer"). The stored file the copy was made from has none, and the
+    /// copy's content is the file's and nothing else.
+    #[test]
+    fn a_copy_is_marked_as_received_from_elsewhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Received Files");
+        let (src, id) = stored(tmp.path(), "a.bin", b"setup");
+        let copy = place(&root, "Asha Rao", "setup.exe", &src, &id).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"setup");
+        assert!(is_unchanged_copy(&copy, &id));
+        let stream = |p: &Path| std::fs::read_to_string(format!("{}:Zone.Identifier", p.display()));
+        if cfg!(windows) {
+            assert_eq!(stream(&copy).unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\n");
+            assert!(stream(&src).is_err(), "the stored file is left as it was");
+            // Finding the same copy again leaves it, and its mark, as they are.
+            assert_eq!(
+                place(&root, "Asha Rao", "setup.exe", &src, &id).unwrap(),
+                copy
+            );
+            assert_eq!(stream(&copy).unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\n");
+        } else {
+            assert_eq!(std::fs::read_dir(root.join("Asha Rao")).unwrap().count(), 1);
+        }
+        // A mark that cannot be written does not fail anything.
+        mark_received_from_elsewhere(&tmp.path().join("no such folder").join("x.bin"));
     }
 
     #[test]

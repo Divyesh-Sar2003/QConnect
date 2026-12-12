@@ -1,7 +1,7 @@
 {
   "name": "qtonz-connect",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "QTONZ CONNECT — decentralized P2P LAN messenger (Qtonz Infosoft Pvt Ltd)",
   "type": "module",
   "scripts": {

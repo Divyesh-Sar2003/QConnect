@@ -216,8 +216,8 @@ export const api = {
     create: (req: T.CreateGroupRequest) => call<string>("groups_create", { req }),
     info: (conversationId: string) => call<T.GroupInfo>("groups_info", { conversationId }),
     /**
-     * Group administrators; for a channel its creator or an administrator of the
-     * organization (no permissions there). Pass only what changes.
+     * Group administrators; for a channel its creator or a holder of the permission to
+     * create channels (no permissions there). Pass only what changes.
      */
     update: (
       conversationId: string,
