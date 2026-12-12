@@ -30,6 +30,8 @@ pub struct GroupMeta {
     pub description: String,
     pub created_by: String,
     pub created_ms: u64,
+    /// The picture (a small JPEG), if one is set.
+    pub avatar: Option<Vec<u8>>,
 }
 
 /// Create the conversation row of a group before any of its events are applied.
@@ -104,8 +106,15 @@ pub fn replace_state(
     now_ms: i64,
 ) -> Result<(), StoreError> {
     conn.execute(
-        "UPDATE conversations SET title = ?2, description = ?3, created_by = ?4, updated_ms = ?5 WHERE conversation_id = ?1",
-        params![conv, meta.name, meta.description, meta.created_by, now_ms],
+        "UPDATE conversations SET title = ?2, description = ?3, created_by = ?4, updated_ms = ?5, avatar = ?6 WHERE conversation_id = ?1",
+        params![
+            conv,
+            meta.name,
+            meta.description,
+            meta.created_by,
+            now_ms,
+            meta.avatar
+        ],
     )?;
     conn.execute(
         "INSERT INTO groups (conversation_id, permissions, version, updated_ms) VALUES (?1, ?2, ?3, ?4)
@@ -217,18 +226,29 @@ pub fn current_members(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Name, description and creator as stored by the last replay.
+/// Name, description, creator and picture as stored by the last replay.
 pub fn meta(conn: &Connection, conv: &ConversationId) -> Result<Option<GroupMeta>, StoreError> {
+    meta_of_kind(conn, conv, "group")
+}
+
+/// The same for a conversation of `kind` (`group` or `channel`): both keep their
+/// name, description, creator and picture in the conversation row.
+pub fn meta_of_kind(
+    conn: &Connection,
+    conv: &ConversationId,
+    kind: &str,
+) -> Result<Option<GroupMeta>, StoreError> {
     Ok(conn
         .query_row(
-            "SELECT title, description, created_by, created_ms FROM conversations WHERE conversation_id = ?1 AND kind = 'group'",
-            params![conv],
+            "SELECT title, description, created_by, created_ms, avatar FROM conversations WHERE conversation_id = ?1 AND kind = ?2",
+            params![conv, kind],
             |r| {
                 Ok(GroupMeta {
                     name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
                     description: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     created_by: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     created_ms: r.get::<_, i64>(3)? as u64,
+                    avatar: r.get(4)?,
                 })
             },
         )
@@ -265,6 +285,7 @@ mod tests {
                 description: "d".into(),
                 created_by: "A".into(),
                 created_ms: 1,
+                avatar: Some(vec![0xFF, 0xD8, 0xFF, 1]),
             };
             // A: admin from 1. B: member 1..5, admin 5..9, gone. C: member 3..4, back at 7.
             let ivs = vec![
@@ -278,6 +299,13 @@ mod tests {
             assert_eq!(intervals(c, &conv)?, ivs);
             assert_eq!(permissions_json(c, &conv)?, "{\"x\":1}");
             assert_eq!(meta(c, &conv)?.unwrap().name, "Design");
+            assert_eq!(meta(c, &conv)?.unwrap().avatar, meta_in.avatar);
+            assert_eq!(meta_of_kind(c, &conv, "channel")?, None);
+            let listed = super::super::conversations::list(c)?;
+            assert_eq!(
+                listed[0].avatar.as_deref(),
+                Some("data:image/jpeg;base64,/9j/AQ==")
+            );
 
             assert_eq!(role_at(c, &conv, "B", 4)?.as_deref(), Some("member"));
             assert_eq!(role_at(c, &conv, "B", 5)?.as_deref(), Some("admin"));

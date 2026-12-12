@@ -839,6 +839,8 @@ export interface ConversationView {
   unread_count: number;
   is_muted: boolean;
   is_pinned: boolean;
+  /** The picture of a group or channel as a `data:` URL, if one is set. */
+  avatar: string | null;
   peer_employee: string | null;
   display_title: string;
   peer_connected: boolean;
@@ -875,8 +877,21 @@ export interface GroupInfo {
   created_ms: number;
   permissions: GroupPermissionsView;
   members: GroupMemberView[];
-  /** null: you are no longer in the group. */
+  /** null: you are no longer in the group. In a channel everybody is a member. */
   my_role: GroupRole | null;
+  /** A channel has no permissions, roles or member management. */
+  kind: "group" | "channel";
+  /** Display name of `created_by`. */
+  created_by_name: string;
+  /** The picture as a `data:` URL, if one is set. */
+  avatar: string | null;
+  /** For a channel: the department its members are taken from. */
+  department_name: string | null;
+  /**
+   * You may change the name, the description and the picture: a group
+   * administrator; for a channel its creator or an administrator of the organization.
+   */
+  can_edit: boolean;
 }
 
 export interface CreateGroupRequest {
@@ -898,6 +913,8 @@ export interface GroupNotice {
     | "renamed"
     | "description"
     | "permissions"
+    | "picture"
+    | "picture_removed"
     | "added"
     | "removed"
     | "left"

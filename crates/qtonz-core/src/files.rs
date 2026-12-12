@@ -145,6 +145,75 @@ fn make_thumb(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
     }
 }
 
+/// Edge of the picture of a group or channel, in pixels.
+pub(crate) const AVATAR_EDGE: u32 = 128;
+
+/// The picture of a group or channel from a file the user chose: the middle square
+/// of the image, [`AVATAR_EDGE`] pixels wide, as a JPEG of at most
+/// [`qtonz_sync::group::MAX_AVATAR_BYTES`]. Transparent parts become white. An error
+/// says why the file cannot be used; nothing is taken from a file that is not an
+/// image.
+pub(crate) fn make_avatar(path: &Path) -> anyhow::Result<Vec<u8>> {
+    use image::ImageDecoder;
+    const NOT_A_PICTURE: &str =
+        "that file is not a picture this application can read (JPEG, PNG, GIF, WebP or BMP)";
+    let open = || -> anyhow::Result<image::ImageReader<std::io::BufReader<std::fs::File>>> {
+        let mut reader = image::ImageReader::open(path)
+            .map_err(|e| anyhow!("cannot read the picture: {e}"))?
+            .with_guessed_format()
+            .map_err(|e| anyhow!("cannot read the picture: {e}"))?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(512 * 1024 * 1024);
+        reader.limits(limits);
+        Ok(reader)
+    };
+    let (w, h) = open()?
+        .into_dimensions()
+        .map_err(|_| anyhow!(NOT_A_PICTURE))?;
+    if w == 0 || h == 0 {
+        bail!(NOT_A_PICTURE);
+    }
+    if u64::from(w) * u64::from(h) > THUMB_MAX_PIXELS {
+        bail!("that picture is too large ({w} × {h} pixels)");
+    }
+    let mut decoder = open()?.into_decoder().map_err(|_| anyhow!(NOT_A_PICTURE))?;
+    // A photograph says which way up it is; without this it would lie on its side.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|_| anyhow!(NOT_A_PICTURE))?;
+    img.apply_orientation(orientation);
+    let (w, h) = (img.width(), img.height());
+    let edge = w.min(h);
+    let small = img
+        .crop_imm((w - edge) / 2, (h - edge) / 2, edge, edge)
+        .resize_exact(
+            AVATAR_EDGE,
+            AVATAR_EDGE,
+            image::imageops::FilterType::Lanczos3,
+        )
+        .to_rgba8();
+    let mut flat = image::RgbImage::new(AVATAR_EDGE, AVATAR_EDGE);
+    for (x, y, p) in small.enumerate_pixels() {
+        let a = u32::from(p[3]);
+        let on_white = |c: u8| ((u32::from(c) * a + 255 * (255 - a)) / 255) as u8;
+        flat.put_pixel(
+            x,
+            y,
+            image::Rgb([on_white(p[0]), on_white(p[1]), on_white(p[2])]),
+        );
+    }
+    for quality in [85u8, 75, 65, 55, 45, 35, 25, 15] {
+        let mut out = Vec::new();
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        if flat.write_with_encoder(enc).is_ok() && out.len() <= qtonz_sync::group::MAX_AVATAR_BYTES
+        {
+            return Ok(out);
+        }
+    }
+    bail!("that picture could not be made small enough")
+}
+
 impl AppCore {
     /* ------------------------------------------------------------- sending */
 

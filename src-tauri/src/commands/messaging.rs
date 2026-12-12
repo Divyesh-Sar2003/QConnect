@@ -222,7 +222,24 @@ pub async fn groups_info(
     state.0.group_info(&conversation_id).await.map_err(err)
 }
 
-/// Change name, description and/or permissions (administrators only).
+/// Set the picture of a group or channel from an image file (`path`), or remove it
+/// (`path` absent). Group administrators; for a channel its creator or an
+/// administrator of the organization.
+#[tauri::command]
+pub async fn groups_set_picture(
+    state: State<'_, CoreState>,
+    conversation_id: String,
+    path: Option<String>,
+) -> Result<(), String> {
+    state
+        .0
+        .group_set_picture(&conversation_id, path)
+        .await
+        .map_err(err)
+}
+
+/// Change name, description and/or permissions (group administrators; for a
+/// channel its creator or an administrator of the organization).
 #[tauri::command]
 pub async fn groups_update(
     state: State<'_, CoreState>,

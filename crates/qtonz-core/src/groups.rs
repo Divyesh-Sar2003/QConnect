@@ -14,8 +14,8 @@ use qtonz_proto::cbor;
 use qtonz_proto::events::{
     AdminChange, EventKind, GroupCreated, GroupPermissions, GroupUpdated, MemberChange,
 };
-use qtonz_proto::EmployeeId;
-use qtonz_store::repo::{directory, events as events_repo, groups};
+use qtonz_proto::{ConversationId, EmployeeId, EventId};
+use qtonz_store::repo::{channels, directory, events as events_repo, groups};
 use qtonz_sync::group::{
     PermissionHistory, MAX_GROUP_DESCRIPTION_CHARS, MAX_GROUP_MEMBERS, MAX_GROUP_NAME_CHARS,
 };
@@ -116,31 +116,85 @@ impl AppCore {
         Ok(conv.to_string())
     }
 
+    /// A group or a department channel as its details panel shows it.
     pub async fn group_info(&self, conversation_id: &str) -> anyhow::Result<GroupInfo> {
         let conv = Self::parse_conv(conversation_id)?;
         let me = self.employee_id().map(|e| e.to_string());
-        let (meta, members, perms, users) = self
+        let me_q = me.clone().unwrap_or_default();
+        let (kind, meta, members, perms, users, created_ms, department, manages) = self
             .store
             .run(move |c| {
+                let kind = groups::kind(c, &conv)?.unwrap_or_default();
+                let channel = kind == channels::KIND;
+                // A channel exists once its creating event has been applied here.
+                let meta = if channel && !channels::exists(c, &conv)? {
+                    None
+                } else {
+                    groups::meta_of_kind(c, &conv, &kind)?
+                };
+                // When it was created, by the event that created it: the row itself
+                // only knows when this device first heard of the conversation.
+                let created_ms = if channel {
+                    channels::created_ms(c, &conv)?
+                } else {
+                    events_repo::get(c, &EventId(conv.0))?.map(|e| e.created_ms)
+                };
+                let department = match channels::department_of(c, &conv)? {
+                    Some(d) => Some(
+                        directory::list_departments(c)?
+                            .into_iter()
+                            .find(|x| x.department_id == d)
+                            .map(|x| x.name)
+                            .unwrap_or(d),
+                    ),
+                    None => None,
+                };
                 Ok((
-                    groups::meta(c, &conv)?,
+                    kind,
+                    meta,
                     groups::current_members(c, &conv)?,
                     groups::permissions_json(c, &conv)?,
                     directory::list_users(c)?,
+                    created_ms,
+                    department,
+                    qtonz_sync::channel::may_manage(c, &conv, &me_q).unwrap_or(false),
                 ))
             })
             .await?;
+        let channel = kind == channels::KIND;
+        if kind != "group" && !channel {
+            bail!("this conversation is not a group");
+        }
         let meta = meta.ok_or_else(|| anyhow!("this conversation is not a group"))?;
         let my_role = members
             .iter()
             .find(|m| Some(m.employee_id.as_str()) == me.as_deref())
             .map(|m| m.role.clone());
+        let name_of = |id: &str| {
+            users
+                .iter()
+                .find(|u| u.employee_id == id)
+                .map(|u| u.display_name.clone())
+                .unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string())
+        };
         Ok(GroupInfo {
             conversation_id: conversation_id.to_string(),
             name: meta.name,
             description: meta.description,
+            created_by_name: name_of(&meta.created_by),
             created_by: meta.created_by,
-            created_ms: meta.created_ms,
+            created_ms: created_ms.unwrap_or(meta.created_ms),
+            kind,
+            avatar: meta
+                .avatar
+                .as_deref()
+                .map(qtonz_store::repo::conversations::avatar_data_url),
+            department_name: department,
+            can_edit: if channel {
+                manages
+            } else {
+                my_role.as_deref() == Some(qtonz_sync::group::ROLE_ADMIN)
+            },
             permissions: to_view(&PermissionHistory::parse(&perms).current()),
             members: members
                 .into_iter()
@@ -158,7 +212,42 @@ impl AppCore {
         })
     }
 
-    /// Change name, description and/or permissions (administrators only).
+    /// The stored name, description and picture of a group or a channel, whether
+    /// it is a channel, and a group's permission history.
+    async fn managed(
+        &self,
+        conv: ConversationId,
+    ) -> anyhow::Result<(groups::GroupMeta, bool, String)> {
+        let (kind, meta, perms) = self
+            .store
+            .run(move |c| {
+                let kind = groups::kind(c, &conv)?.unwrap_or_default();
+                let meta =
+                    if kind == "group" || (kind == channels::KIND && channels::exists(c, &conv)?) {
+                        groups::meta_of_kind(c, &conv, &kind)?
+                    } else {
+                        None
+                    };
+                Ok((kind, meta, groups::permissions_json(c, &conv)?))
+            })
+            .await?;
+        let meta = meta.ok_or_else(|| anyhow!("this conversation is not a group"))?;
+        Ok((meta, kind == channels::KIND, perms))
+    }
+
+    /// Who is refused, in words, when a change to a group or channel is not allowed.
+    fn refusal(channel: bool, e: anyhow::Error) -> anyhow::Error {
+        if channel {
+            anyhow!("only the person who created the channel, or an administrator of the organization, can change it ({e})")
+        } else {
+            anyhow!("only a group administrator can change the group ({e})")
+        }
+    }
+
+    /// Change name, description and/or permissions. In a group: administrators
+    /// only. In a department channel: its creator or an administrator of the
+    /// organization, and there are no permissions to change. The conversation stays
+    /// the same one: its id, members and messages are not touched.
     pub async fn group_update(
         &self,
         conversation_id: &str,
@@ -169,11 +258,10 @@ impl AppCore {
         let conv = Self::parse_conv(conversation_id)?;
         // Only what actually differs becomes an event: saving a form unchanged, or
         // twice, must not add "renamed" lines to everybody's conversation.
-        let (meta, perms) = self
-            .store
-            .run(move |c| Ok((groups::meta(c, &conv)?, groups::permissions_json(c, &conv)?)))
-            .await?;
-        let meta = meta.ok_or_else(|| anyhow!("this conversation is not a group"))?;
+        let (meta, channel, perms) = self.managed(conv).await?;
+        if channel && permissions.is_some() {
+            bail!("a department channel has no permissions to change");
+        }
         let current = PermissionHistory::parse(&perms).current();
         let body = GroupUpdated {
             name: name
@@ -191,13 +279,46 @@ impl AppCore {
                 .as_ref()
                 .map(from_view)
                 .filter(|p| *p != current),
+            avatar: None,
         };
         if body.name.is_none() && body.description.is_none() && body.permissions.is_none() {
             return Ok(());
         }
         self.author(conv, EventKind::GroupUpdated, cbor::encode(&body)?)
             .await
-            .map_err(|e| anyhow!("only a group administrator can change the group ({e})"))?;
+            .map_err(|e| Self::refusal(channel, e))?;
+        Ok(())
+    }
+
+    /// Set the picture of a group or channel from an image file on this computer
+    /// (`Some(path)`), or remove it (`None`). The same people as for the name. The
+    /// picture is made small here ([`crate::files::make_avatar`]) and travels inside
+    /// the signed event, so members who are away receive it with everything else.
+    pub async fn group_set_picture(
+        &self,
+        conversation_id: &str,
+        path: Option<String>,
+    ) -> anyhow::Result<()> {
+        let conv = Self::parse_conv(conversation_id)?;
+        let (meta, channel, _) = self.managed(conv).await?;
+        let picture = match path {
+            Some(p) => {
+                let p = std::path::PathBuf::from(p.trim());
+                tokio::task::spawn_blocking(move || crate::files::make_avatar(&p)).await??
+            }
+            None => Vec::new(),
+        };
+        // Nothing to remove, or the very same picture again: no event.
+        if meta.avatar.as_deref().unwrap_or_default() == picture.as_slice() {
+            return Ok(());
+        }
+        let body = GroupUpdated {
+            avatar: Some(picture.into()),
+            ..Default::default()
+        };
+        self.author(conv, EventKind::GroupUpdated, cbor::encode(&body)?)
+            .await
+            .map_err(|e| Self::refusal(channel, e))?;
         Ok(())
     }
 
@@ -319,6 +440,14 @@ impl AppCore {
                         }
                         if b.permissions.is_some() {
                             push(":permissions", "permissions", None, None);
+                        }
+                        if let Some(a) = &b.avatar {
+                            let kind = if a.is_empty() {
+                                "picture_removed"
+                            } else {
+                                "picture"
+                            };
+                            push(":picture", kind, None, None);
                         }
                     }
                 }

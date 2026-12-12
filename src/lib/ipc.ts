@@ -191,7 +191,10 @@ export const api = {
     /** Resolves to the new group's conversation id. */
     create: (req: T.CreateGroupRequest) => call<string>("groups_create", { req }),
     info: (conversationId: string) => call<T.GroupInfo>("groups_info", { conversationId }),
-    /** Administrators only. Pass only what changes. */
+    /**
+     * Group administrators; for a channel its creator or an administrator of the
+     * organization (no permissions there). Pass only what changes.
+     */
     update: (
       conversationId: string,
       change: { name?: string; description?: string; permissions?: T.GroupPermissionsView },
@@ -202,6 +205,12 @@ export const api = {
         description: change.description ?? null,
         permissions: change.permissions ?? null,
       }),
+    /**
+     * Set the picture of a group or channel from an image file on this computer, or
+     * remove it with `null`. The same people as for the name.
+     */
+    setPicture: (conversationId: string, path: string | null) =>
+      call<void>("groups_set_picture", { conversationId, path }),
     addMember: (conversationId: string, employeeId: string) =>
       call<void>("groups_add_member", { conversationId, employeeId }),
     /** Remove someone, or leave by passing your own employee id. */

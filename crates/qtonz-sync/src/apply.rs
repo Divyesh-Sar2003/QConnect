@@ -154,6 +154,9 @@ pub fn apply_pending(
                     if e.kind == EventKind::MessageCreated {
                         stats.new_messages += 1;
                     }
+                    if is_channel && e.kind == EventKind::GroupUpdated {
+                        stats.group_changed = true;
+                    }
                     progress = true;
                 }
                 Step::Rejected(why) => {
@@ -233,6 +236,20 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
         return Ok(Step::Rejected(
             "author is neither the sender nor a recipient of this broadcast",
         ));
+    }
+    // A channel's name, description and picture: its creator or an administrator
+    // of the organization, who need not be in the department (`crate::channel`).
+    if ctx.channel && e.kind == EventKind::GroupUpdated {
+        if !ctx.channel_ready {
+            return Ok(Step::Pending);
+        }
+        return Ok(
+            match crate::channel::apply_update(conn, &e.conversation_id, e)? {
+                crate::channel::Update::Applied => Step::Applied,
+                crate::channel::Update::Waiting => Step::Pending,
+                crate::channel::Update::Rejected(why) => Step::Rejected(why),
+            },
+        );
     }
     if ctx.channel && e.kind != EventKind::ChannelCreated {
         // Not rejected but left waiting: the channel itself, or the directory that

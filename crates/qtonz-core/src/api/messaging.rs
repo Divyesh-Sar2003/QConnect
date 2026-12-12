@@ -172,7 +172,21 @@ pub struct GroupInfo {
     pub permissions: GroupPermissionsView,
     pub members: Vec<GroupMemberView>,
     /// `admin` | `member`, or `None` if this employee is no longer in the group.
+    /// In a channel everybody of the department is a `member`.
     pub my_role: Option<String>,
+    /// `group` | `channel`. A channel has no permissions, roles or member
+    /// management: `permissions` holds the defaults and means nothing there.
+    pub kind: String,
+    /// Display name of `created_by` from the directory.
+    pub created_by_name: String,
+    /// The picture as a `data:` URL (a small JPEG), if one is set.
+    pub avatar: Option<String>,
+    /// For a channel: the department its members are taken from.
+    pub department_name: Option<String>,
+    /// This employee may change the name, the description and the picture: an
+    /// administrator of the group; for a channel its creator or an administrator of
+    /// the organization.
+    pub can_edit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -195,8 +209,9 @@ pub struct GroupNotice {
     pub lamport: u64,
     #[ts(type = "number")]
     pub created_ms: u64,
-    /// `created` | `renamed` | `description` | `permissions` | `added` | `removed` |
-    /// `left` | `admin_granted` | `admin_revoked`
+    /// `created` | `renamed` | `description` | `permissions` | `picture` |
+    /// `picture_removed` | `added` | `removed` | `left` | `admin_granted` |
+    /// `admin_revoked`
     pub kind: String,
     pub actor: String,
     /// The employee the change is about, if any.

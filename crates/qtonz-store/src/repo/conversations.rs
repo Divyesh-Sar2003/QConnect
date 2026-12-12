@@ -142,11 +142,22 @@ pub struct ConversationRow {
     pub unread_count: u32,
     pub is_muted: bool,
     pub is_pinned: bool,
+    /// The picture of a group or channel as a `data:` URL (a small JPEG), if set.
+    pub avatar: Option<String>,
+}
+
+/// A stored picture as the `data:` URL the interface shows.
+pub fn avatar_data_url(jpeg: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(jpeg)
+    )
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<ConversationRow>, StoreError> {
     let mut st = conn.prepare(
-        "SELECT c.conversation_id, c.kind, c.title, c.last_message_ms, m.text, m.sender_employee, c.unread_count, c.is_muted, c.is_pinned
+        "SELECT c.conversation_id, c.kind, c.title, c.last_message_ms, m.text, m.sender_employee, c.unread_count, c.is_muted, c.is_pinned, c.avatar
          FROM conversations c LEFT JOIN messages m ON m.message_id = c.last_message_id
          WHERE c.is_archived = 0 ORDER BY c.is_pinned DESC, c.last_message_ms DESC NULLS LAST",
     )?;
@@ -163,6 +174,10 @@ pub fn list(conn: &Connection) -> Result<Vec<ConversationRow>, StoreError> {
                 unread_count: r.get::<_, i64>(6)? as u32,
                 is_muted: r.get::<_, i64>(7)? != 0,
                 is_pinned: r.get::<_, i64>(8)? != 0,
+                avatar: r
+                    .get::<_, Option<Vec<u8>>>(9)?
+                    .filter(|b| !b.is_empty())
+                    .map(|b| avatar_data_url(&b)),
             })
         })?
         .collect::<Result<_, _>>()?;

@@ -3887,6 +3887,7 @@ dependencies = [
 name = "qtonz-sync"
 version = "0.3.0"
 dependencies = [
+ "image",
  "qtonz-files",
  "qtonz-identity",
  "qtonz-proto",

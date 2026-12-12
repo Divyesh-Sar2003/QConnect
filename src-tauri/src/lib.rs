@@ -75,6 +75,7 @@ macro_rules! command_list {
             commands::messaging::groups_create,
             commands::messaging::groups_info,
             commands::messaging::groups_update,
+            commands::messaging::groups_set_picture,
             commands::messaging::groups_add_member,
             commands::messaging::groups_remove_member,
             commands::messaging::groups_set_admin,

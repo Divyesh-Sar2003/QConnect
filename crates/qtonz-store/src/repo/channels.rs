@@ -67,6 +67,57 @@ pub fn create(
     Ok(())
 }
 
+/// Who created the channel, by its creating event.
+pub fn created_by(conn: &Connection, conv: &ConversationId) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT created_by FROM channels WHERE conversation_id = ?1",
+            params![conv],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// When the channel was created, by the clock of the device that created it.
+pub fn created_ms(conn: &Connection, conv: &ConversationId) -> Result<Option<u64>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT created_ms FROM channels WHERE conversation_id = ?1",
+            params![conv],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|v| v as u64))
+}
+
+/// Is `employee` an active administrator of the organization in this device's
+/// directory?
+pub fn is_org_admin(conn: &Connection, employee: &str) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM users WHERE employee_id = ?1 AND is_admin = 1 AND status = 'active'",
+            params![employee],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Store the name, description and picture of a channel as its events define them.
+pub fn set_meta(
+    conn: &Connection,
+    conv: &ConversationId,
+    name: &str,
+    description: &str,
+    avatar: Option<&[u8]>,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE conversations SET title = ?2, description = ?3, avatar = ?4 WHERE conversation_id = ?1",
+        params![conv, name, description, avatar],
+    )?;
+    Ok(())
+}
+
 /// Every channel stored here with its department.
 pub fn all(conn: &Connection) -> Result<Vec<(ConversationId, String)>, StoreError> {
     let mut st = conn.prepare("SELECT conversation_id, department_id FROM channels")?;

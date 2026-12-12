@@ -52,13 +52,29 @@ export function Avatar({
   name,
   size = 40,
   presence,
+  image,
 }: {
   id: string;
   name: string;
   size?: number;
   presence?: PresenceShown;
+  /** A picture to show instead of the initials (a group's or a channel's). */
+  image?: string | null;
 }) {
   const hue = hueOf(id);
+  if (image) {
+    return (
+      <span className="relative shrink-0 inline-block" style={{ width: size, height: size }}>
+        <img
+          src={image}
+          alt=""
+          draggable={false}
+          className="h-full w-full rounded-full object-cover select-none bg-[var(--surface-2)]"
+        />
+        {presence && <PresenceDot presence={presence} corner />}
+      </span>
+    );
+  }
   return (
     <span className="relative shrink-0 inline-block" style={{ width: size, height: size }}>
       <span

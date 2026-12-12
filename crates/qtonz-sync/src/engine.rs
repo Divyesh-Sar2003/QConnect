@@ -140,7 +140,13 @@ impl SyncEngine {
                 if !conversations::exists(tx, &conv)? {
                     return Err(SyncError::UnknownConversation);
                 }
-                if !conversations::is_member(tx, &conv, me.as_str())? {
+                // Whoever may manage a channel (its creator, an administrator of the
+                // organization) changes its name and picture without being in its
+                // department.
+                if !conversations::is_member(tx, &conv, me.as_str())?
+                    && !(kind == EventKind::GroupUpdated
+                        && crate::channel::may_manage(tx, &conv, me.as_str())?)
+                {
                     return Err(SyncError::NotMember);
                 }
                 let now = now_ms();
@@ -2871,6 +2877,334 @@ mod tests {
         let mut wrong = made.event.clone();
         wrong.kind = EventKind::GroupCreated;
         assert!(crate::channel::valid_creation(&conv, &wrong).is_err());
+    }
+
+    /// A small real JPEG.
+    fn jpeg(shade: u8) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([shade, 40, 200]));
+        let mut out = Vec::new();
+        img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut out, 80,
+        ))
+        .unwrap();
+        out
+    }
+
+    fn update(n: &Node, conv: ConversationId, change: GroupUpdated) -> Result<Authored, SyncError> {
+        n.engine.author(
+            conv,
+            EventKind::GroupUpdated,
+            cbor::encode(&change).unwrap(),
+        )
+    }
+
+    fn rename(n: &Node, conv: ConversationId, name: &str) -> Result<Authored, SyncError> {
+        update(
+            n,
+            conv,
+            GroupUpdated {
+                name: Some(name.into()),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Name, description and picture of a channel as stored on `n`.
+    fn channel_meta(n: &Node, conv: &ConversationId) -> (String, String, Option<Vec<u8>>) {
+        let m = n
+            .store
+            .with_conn(|c| groups::meta_of_kind(c, conv, channels::KIND))
+            .unwrap()
+            .unwrap();
+        (m.name, m.description, m.avatar)
+    }
+
+    fn make_admin(nodes: &[&Node], emp: &str) {
+        for n in nodes {
+            n.store
+                .with_conn(|c| {
+                    c.execute(
+                        "UPDATE users SET is_admin = 1 WHERE employee_id = ?1",
+                        params![emp],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    /// A group picture arrives inside an event. Whatever a sender's program lets
+    /// through, the receiver stores a picture only if it is a small JPEG that
+    /// decodes; an event with anything else is kept in the log and never applied.
+    #[test]
+    fn a_group_picture_that_is_not_one_is_refused_on_receipt() {
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let conv = group(a, &[b], false);
+        let picture = jpeg(77);
+        let good = update(
+            a,
+            conv,
+            GroupUpdated {
+                avatar: Some(picture.clone().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        flush(a, b, true);
+        let avatar = |n: &Node| {
+            n.store
+                .with_conn(|c| groups::meta(c, &conv))
+                .unwrap()
+                .unwrap()
+                .avatar
+        };
+        assert_eq!(avatar(b), Some(picture.clone()));
+        // The administrator's own device refuses to write such an event.
+        let mut big = picture.clone();
+        big.resize(crate::group::MAX_AVATAR_BYTES + 1, 0);
+        for bad in [b"plain text".to_vec(), big.clone()] {
+            assert!(update(
+                a,
+                conv,
+                GroupUpdated {
+                    avatar: Some(bad.into()),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        }
+        // Signed by the administrator's key all the same (a changed program).
+        let mut seq = good.event.seq;
+        for bad in [b"plain text".to_vec(), big] {
+            seq += 1;
+            let mut forged = good.event.clone();
+            forged.id = EventId::new();
+            forged.seq = seq;
+            forged.lamport = good.event.lamport + seq;
+            forged.body = cbor::encode(&GroupUpdated {
+                name: Some("Renamed with it".into()),
+                avatar: Some(bad.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            forged.signature = a.engine.key.sign(&forged.signing_bytes().unwrap()).to_vec();
+            let out = b
+                .engine
+                .receive_batch(a.dev(), std::slice::from_ref(&forged))
+                .unwrap();
+            assert_eq!(out.inserted, 1, "{:?}", out.rejected);
+            let state: i64 = b
+                .store
+                .with_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT applied FROM events WHERE id = ?1",
+                        params![forged.id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(state, ev::REJECTED);
+            assert_eq!(avatar(b), Some(picture.clone()));
+            let meta = b
+                .store
+                .with_conn(|c| groups::meta(c, &conv))
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta.name, "Design");
+        }
+    }
+
+    #[test]
+    fn channel_is_managed_by_its_creator_and_administrators_only() {
+        // A creates the channel for DEV without being in DEV. B, C and D are in DEV;
+        // D is an administrator of the organization.
+        let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
+        let (a, b, c, d) = (&n[0], &n[1], &n[2], &n[3]);
+        let all = [a, b, c, d];
+        let dev = [b, c, d];
+        move_to(&all, "QT-A", "QA");
+        for emp in ["QT-B", "QT-C", "QT-D"] {
+            move_to(&all, emp, "DEV");
+        }
+        make_admin(&all, "QT-D");
+        grants(&all, &[("QT-A", now_ms() as u64 - 1_000, None)]);
+        let conv = a
+            .engine
+            .create_channel("DEV", "Releases", "Build talk")
+            .unwrap()
+            .event
+            .conversation_id;
+        for x in dev {
+            flush(a, x, true);
+        }
+        say(b, conv, "before the rename").unwrap();
+        for x in [c, d] {
+            flush(b, x, true);
+        }
+
+        // The creator renames it and gives it a picture, from outside the department.
+        let picture = jpeg(30);
+        rename(a, conv, "  Release notes  ").unwrap();
+        update(
+            a,
+            conv,
+            GroupUpdated {
+                description: Some("What shipped".into()),
+                avatar: Some(picture.clone().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for x in dev {
+            flush(a, x, true);
+            assert_eq!(
+                channel_meta(x, &conv),
+                (
+                    "Release notes".to_string(),
+                    "What shipped".to_string(),
+                    Some(picture.clone())
+                )
+            );
+            // Still the same conversation, with what was said before.
+            assert_eq!(texts(x, &conv), vec!["before the rename"]);
+            assert_eq!(channel_members(x, &conv), vec!["QT-B", "QT-C", "QT-D"]);
+        }
+        // The creator still cannot write messages there.
+        assert!(say(a, conv, "hello").is_err());
+
+        // An ordinary member cannot, and nothing is left behind by the attempt.
+        let held = log(b, &conv);
+        assert!(rename(b, conv, "Mine").is_err());
+        assert!(update(
+            b,
+            conv,
+            GroupUpdated {
+                avatar: Some(jpeg(1).into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert_eq!(log(b, &conv), held);
+        assert_eq!(channel_meta(b, &conv).0, "Release notes");
+
+        // What a channel does not take, even from its creator.
+        for bad in [
+            GroupUpdated::default(),
+            GroupUpdated {
+                name: Some("   ".into()),
+                ..Default::default()
+            },
+            GroupUpdated {
+                name: Some("x".repeat(crate::channel::MAX_CHANNEL_NAME_CHARS + 1)),
+                ..Default::default()
+            },
+            GroupUpdated {
+                permissions: Some(GroupPermissions::default()),
+                ..Default::default()
+            },
+            GroupUpdated {
+                avatar: Some(b"not a picture".to_vec().into()),
+                ..Default::default()
+            },
+            GroupUpdated {
+                avatar: Some(vec![0xFF; crate::group::MAX_AVATAR_BYTES + 1].into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(update(a, conv, bad).is_err());
+        }
+        // A picture that is not one, sent by a program that skips the check: the
+        // receiver stores the event and refuses to apply it.
+        let good = update(
+            a,
+            conv,
+            GroupUpdated {
+                avatar: Some(jpeg(31).into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut forged = good.event.clone();
+        forged.id = EventId::new();
+        forged.seq += 1;
+        forged.lamport += 1;
+        forged.body = cbor::encode(&GroupUpdated {
+            avatar: Some(b"<html>not a picture</html>".to_vec().into()),
+            ..Default::default()
+        })
+        .unwrap();
+        forged.signature = a.engine.key.sign(&forged.signing_bytes().unwrap()).to_vec();
+        for x in dev {
+            flush(a, x, true);
+            let out = x
+                .engine
+                .receive_batch(a.dev(), std::slice::from_ref(&forged))
+                .unwrap();
+            assert_eq!(out.inserted, 1, "{:?}", out.rejected);
+            assert_eq!(channel_meta(x, &conv).2, Some(jpeg(31)));
+        }
+
+        // B's computer is made to believe B is an administrator (a changed program
+        // would simply skip the check). Its rename leaves B, and C does not apply it.
+        make_admin(&[b], "QT-B");
+        rename(b, conv, "Hijacked").unwrap();
+        flush(b, c, true);
+        flush(b, d, true);
+        assert_eq!(channel_meta(c, &conv).0, "Release notes");
+        assert_eq!(channel_meta(d, &conv).0, "Release notes");
+        // Had the directory really said so and only been late, it applies on arrival.
+        make_admin(&[c], "QT-B");
+        let outcome = follow(&[c]);
+        assert!(outcome[0].changed.contains(&conv));
+        assert_eq!(channel_meta(c, &conv).0, "Hijacked");
+        assert_eq!(channel_meta(d, &conv).0, "Release notes");
+
+        // An administrator in the department renames it, and removes the picture.
+        // D never applied B's rename; C did. After D's change they agree again,
+        // because D's change is the later one on both.
+        rename(d, conv, "Shipping").unwrap();
+        update(
+            d,
+            conv,
+            GroupUpdated {
+                avatar: Some(Vec::new().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for x in [b, c] {
+            flush(d, x, true);
+            assert_eq!(
+                channel_meta(x, &conv),
+                ("Shipping".to_string(), "What shipped".to_string(), None)
+            );
+        }
+        say(c, conv, "after the rename").unwrap();
+        flush(c, b, true);
+        flush(c, d, true);
+        for x in dev {
+            assert_eq!(
+                texts(x, &conv),
+                vec!["before the rename", "after the rename"]
+            );
+        }
+
+        // Two changes made without knowing of each other: whichever sorts later
+        // wins on every device, in whatever order they arrive.
+        let one = rename(b, conv, "From B").unwrap();
+        let two = rename(d, conv, "From D").unwrap();
+        assert_eq!(one.event.lamport, two.event.lamport);
+        flush(b, d, true);
+        flush(d, b, true);
+        flush(d, c, true);
+        flush(b, c, true);
+        make_admin(&[d], "QT-B");
+        follow(&[d]);
+        let winner = channel_meta(b, &conv).0;
+        assert!(winner == "From B" || winner == "From D");
+        assert_eq!(channel_meta(c, &conv).0, winner);
+        assert_eq!(channel_meta(d, &conv).0, winner);
     }
 
     /* -------------------------------------------------------- notifications */

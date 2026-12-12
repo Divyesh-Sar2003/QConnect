@@ -32,7 +32,7 @@ interface ChatState {
   starred: MessageRow[];
   presence: OwnPresence | null;
   error: string | null;
-  /** Group details and change notices for the groups that have been opened. */
+  /** Details and change notices of the groups and channels that have been opened. */
   groups: Record<string, GroupInfo>;
   notices: Record<string, GroupNotice[]>;
   /** Downloads in progress on this device. */
@@ -82,7 +82,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         notices: { ...s.notices, [conversationId]: notices },
       }));
     } catch {
-      // Not a group, or its creating event has not arrived yet.
+      // Not a group or channel, or its creating event has not arrived yet.
     }
   },
 
@@ -135,7 +135,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const limit = Math.min(500, Math.max(PAGE, have + 20));
       const rows = await api.messages.list(conversationId, null, limit);
       const known = get().conversations.find((c) => c.conversation_id === conversationId);
-      if (!known || known.kind === "group") void get().refreshGroup(conversationId);
+      if (!known || known.kind === "group" || known.kind === "channel") void get().refreshGroup(conversationId);
       set((s) => ({
         messages: { ...s.messages, [conversationId]: rows },
         hasMore: { ...s.hasMore, [conversationId]: rows.length >= limit },

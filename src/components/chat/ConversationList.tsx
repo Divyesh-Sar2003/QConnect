@@ -438,7 +438,12 @@ function ConversationItem({
         active ? "bg-brand-500/12" : "hover:bg-[var(--surface-2)]",
       )}
     >
-      <Avatar id={c.peer_employee ?? c.conversation_id} name={c.display_title} presence={c.kind === "dm" ? presence : undefined} />
+      <Avatar
+        id={c.peer_employee ?? c.conversation_id}
+        name={c.display_title}
+        image={c.avatar}
+        presence={c.kind === "dm" ? presence : undefined}
+      />
       <span className="flex-1 min-w-0">
         <span className="flex items-center gap-1.5">
           <span className={clsx("flex-1 truncate text-[13.5px]", c.unread_count > 0 ? "font-semibold" : "font-medium")}>

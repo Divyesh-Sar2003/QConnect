@@ -22,21 +22,25 @@ const NO_NOTICES: GroupNotice[] = [];
 
 type Item = { kind: "message"; m: MessageRow } | { kind: "notice"; n: GroupNotice };
 
-/** "Asha added Bob", "You renamed the group to …". */
-function noticeText(n: GroupNotice, nameOf: (id: string) => string): string {
+/** "Asha added Bob", "You renamed the group to …". `what`: "group" or "channel". */
+function noticeText(n: GroupNotice, nameOf: (id: string) => string, what: string): string {
   const actor = nameOf(n.actor);
   const target = n.target ? nameOf(n.target) : "";
   // "You" as an object reads wrong: "Asha added you".
   const object = target === "You" ? "you" : target;
   switch (n.kind) {
     case "created":
-      return `${actor} created the group “${n.text ?? ""}”`;
+      return `${actor} created the ${what} “${n.text ?? ""}”`;
     case "renamed":
-      return `${actor} renamed the group to “${n.text ?? ""}”`;
+      return `${actor} renamed the ${what} to “${n.text ?? ""}”`;
     case "description":
       return `${actor} changed the description`;
     case "permissions":
       return `${actor} changed the group permissions`;
+    case "picture":
+      return `${actor} changed the ${what} picture`;
+    case "picture_removed":
+      return `${actor} removed the ${what} picture`;
     case "added":
       return `${actor} added ${object}`;
     case "removed":
@@ -107,7 +111,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
   // are held back so they do not pile up at the top.
   const items = useMemo<Item[]>(() => {
     const out: Item[] = messages.map((m) => ({ kind: "message", m }));
-    if (isGroup) {
+    if (isMulti) {
       const floor = hasMore && messages.length ? messages[0].lamport : 0;
       for (const n of notices) if (n.lamport >= floor) out.push({ kind: "notice", n });
       const key = (i: Item) => (i.kind === "message" ? [i.m.lamport, i.m.created_ms] : [i.n.lamport, i.n.created_ms]);
@@ -118,7 +122,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
       });
     }
     return out;
-  }, [messages, notices, isGroup, hasMore]);
+  }, [messages, notices, isMulti, hasMore]);
 
   // Keep the view pinned to the newest message, or exactly where it was after
   // older messages were added above.
@@ -286,14 +290,15 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
         <header className="h-[64px] shrink-0 px-5 flex items-center gap-3 border-b border-base">
           <button
             type="button"
-            disabled={!isGroup}
+            disabled={!isMulti}
             onClick={() => setPanel((p) => !p)}
-            title={isGroup ? "Group details" : undefined}
+            title={isGroup ? "Group details" : isChannel ? "Channel details" : undefined}
             className="flex-1 min-w-0 flex items-center gap-3 text-left rounded-xl disabled:cursor-default"
           >
             <Avatar
               id={conversation.peer_employee ?? id}
               name={conversation.display_title}
+              image={conversation.avatar}
               presence={isMulti ? undefined : presence}
             />
             <span className="flex-1 min-w-0">
@@ -307,8 +312,12 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
               </span>
             </span>
           </button>
-          {isGroup && (
-            <HeaderButton title="Members and group details" onClick={() => setPanel((p) => !p)} active={panel}>
+          {isMulti && (
+            <HeaderButton
+              title={isChannel ? "Members and channel details" : "Members and group details"}
+              onClick={() => setPanel((p) => !p)}
+              active={panel}
+            >
               <Users size={18} />
             </HeaderButton>
           )}
@@ -355,7 +364,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
                     className="px-3 py-0.5 rounded-full text-[11.5px] text-muted bg-[var(--surface-2)] border border-[var(--border)] text-center"
                     title={new Date(item.n.created_ms).toLocaleString()}
                   >
-                    {noticeText(item.n, nameOf)}
+                    {noticeText(item.n, nameOf, isChannel ? "channel" : "group")}
                   </span>
                 </div>
               );
@@ -515,7 +524,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
           </div>
         )}
       </section>
-      {isGroup && panel && group && <GroupPanel info={group} onClose={() => setPanel(false)} />}
+      {isMulti && panel && group && <GroupPanel info={group} onClose={() => setPanel(false)} />}
     </div>
   );
 }

@@ -190,7 +190,18 @@ pub struct GroupUpdated {
     pub image: Option<Option<ContentHash>>,
     #[serde(default)]
     pub permissions: Option<GroupPermissions>,
+    /// The picture of the group or channel: a small JPEG carried in the event itself
+    /// (at most [`MAX_AVATAR_BYTES`]), so it needs no file transfer. Absent: the
+    /// picture is not changed. Present and empty: the picture is removed.
+    #[serde(default)]
+    pub avatar: Option<serde_bytes::ByteBuf>,
 }
+
+/// The bytes of a picture as an event carries them.
+pub type AvatarBytes = serde_bytes::ByteBuf;
+
+/// Largest picture a `GroupUpdated` event may carry.
+pub const MAX_AVATAR_BYTES: usize = 24 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberChange {

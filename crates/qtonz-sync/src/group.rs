@@ -13,7 +13,10 @@
 //! * The group exists from the `GroupCreated` event whose id equals the conversation
 //!   id. Its author must be among its admins. Any other `GroupCreated` is rejected.
 //! * Only someone who is a member at that point may author a control event.
-//! * `GroupUpdated`, `AdminGranted`, `AdminRevoked`: administrators only.
+//! * `GroupUpdated` (name, description, permissions, picture), `AdminGranted`,
+//!   `AdminRevoked`: administrators only.
+//! * A picture is a JPEG of at most [`MAX_AVATAR_BYTES`] that decodes
+//!   ([`avatar_ok`]); an event carrying anything else is rejected as a whole.
 //! * `MemberAdded`: administrators, or any member while `allow_member_invite` is set.
 //! * `MemberRemoved`: administrators, or a member removing themselves.
 //! * A change that would leave a non-empty group without an administrator is rejected.
@@ -35,6 +38,33 @@ pub const ROLE_MEMBER: &str = "member";
 pub const MAX_GROUP_NAME_CHARS: usize = 80;
 pub const MAX_GROUP_DESCRIPTION_CHARS: usize = 500;
 pub const MAX_GROUP_MEMBERS: usize = 500;
+pub use qtonz_proto::events::MAX_AVATAR_BYTES;
+/// A picture is made 128 pixels square; nothing larger than this is taken.
+pub const MAX_AVATAR_EDGE: u32 = 512;
+
+/// May these bytes be stored as the picture of a group or channel? They must be a
+/// JPEG no larger than [`MAX_AVATAR_BYTES`] and [`MAX_AVATAR_EDGE`] that decodes
+/// completely. Checked by every device before it stores a picture, whoever sent it.
+pub fn avatar_ok(bytes: &[u8]) -> bool {
+    if bytes.len() > MAX_AVATAR_BYTES || !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return false;
+    }
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_AVATAR_EDGE);
+    limits.max_image_height = Some(MAX_AVATAR_EDGE);
+    limits.max_alloc = Some(8 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().is_ok()
+}
+
+/// The picture a `GroupUpdated` event asks for is acceptable (or it asks for none).
+pub(crate) fn avatar_change_ok(b: &GroupUpdated) -> bool {
+    b.avatar
+        .as_ref()
+        .is_none_or(|a| a.is_empty() || avatar_ok(a))
+}
 
 /// Permissions together with the Lamport value from which they apply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -176,6 +206,7 @@ pub fn replay(conv: &ConversationId, events: &[Event]) -> Replay {
         description: creation.description.clone(),
         created_by: first.author_employee.to_string(),
         created_ms: first.created_ms,
+        avatar: None,
     };
     out.permissions
         .history
@@ -233,8 +264,15 @@ fn step(st: &mut State, out: &mut Replay, e: &Event) -> bool {
                     return false;
                 }
             }
+            if !avatar_change_ok(&b) {
+                return false;
+            }
             if let Some(n) = b.name {
                 out.meta.name = n.trim().to_string();
+            }
+            if let Some(a) = b.avatar {
+                // Empty: the picture is removed.
+                out.meta.avatar = Some(a.into_vec()).filter(|a| !a.is_empty());
             }
             if let Some(d) = b.description {
                 out.meta.description = d;
@@ -592,6 +630,112 @@ mod tests {
         assert!(!r.permissions.at(2).allow_member_invite);
         assert!(r.permissions.at(3).allow_member_invite);
         assert!(r.permissions.current().allow_member_invite);
+    }
+
+    /// A small real JPEG, as the core makes them.
+    pub(crate) fn jpeg(shade: u8) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([shade, 40, 200]));
+        let mut out = Vec::new();
+        img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut out, 80,
+        ))
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_picture_is_set_by_administrators_and_must_be_a_small_jpeg() {
+        let picture = |bytes: Vec<u8>| {
+            cbor::encode(&GroupUpdated {
+                avatar: Some(serde_bytes_buf(bytes)),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        fn serde_bytes_buf(b: Vec<u8>) -> qtonz_proto::events::AvatarBytes {
+            qtonz_proto::events::AvatarBytes::from(b)
+        }
+        let mut l = Log::new("A", &["A", "B"], GroupPermissions::default());
+        assert_eq!(l.run().meta.avatar, None);
+        let first = jpeg(10);
+        assert!(avatar_ok(&first));
+        let set = l.push("A", EventKind::GroupUpdated, picture(first.clone()));
+        let by_member = l.push("B", EventKind::GroupUpdated, picture(jpeg(99)));
+        let r = l.run();
+        assert!(ok(&r, set) && !ok(&r, by_member));
+        assert_eq!(r.meta.avatar.as_deref(), Some(first.as_slice()));
+        assert_eq!(r.meta.name, "Design", "the name is untouched");
+
+        // Not an image, a truncated image, another format, too many bytes, too
+        // many pixels: each is refused and the picture stays.
+        let mut cut = first.clone();
+        cut.truncate(first.len() / 2);
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A].to_vec();
+        let mut heavy = first.clone();
+        heavy.resize(MAX_AVATAR_BYTES + 1, 0);
+        let wide = {
+            let img = image::RgbImage::from_pixel(MAX_AVATAR_EDGE + 8, 8, image::Rgb([1, 2, 3]));
+            let mut out = Vec::new();
+            img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut out, 50,
+            ))
+            .unwrap();
+            out
+        };
+        for bad in [b"hello".to_vec(), cut, png, heavy, wide] {
+            assert!(!avatar_ok(&bad));
+            let id = l.push("A", EventKind::GroupUpdated, picture(bad));
+            let r = l.run();
+            assert!(!ok(&r, id));
+            assert_eq!(r.meta.avatar.as_deref(), Some(first.as_slice()));
+        }
+        // A bad picture takes the rest of its event with it.
+        let mixed = l.push(
+            "A",
+            EventKind::GroupUpdated,
+            cbor::encode(&GroupUpdated {
+                name: Some("Renamed".into()),
+                avatar: Some(serde_bytes_buf(b"nope".to_vec())),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert!(!ok(&l.run(), mixed));
+        assert_eq!(l.run().meta.name, "Design");
+
+        // Changed, then removed; a rename in between leaves the picture alone.
+        let second = jpeg(200);
+        l.push("A", EventKind::GroupUpdated, picture(second.clone()));
+        l.push(
+            "A",
+            EventKind::GroupUpdated,
+            cbor::encode(&GroupUpdated {
+                name: Some("Studio".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let r = l.run();
+        assert_eq!(r.meta.avatar.as_deref(), Some(second.as_slice()));
+        assert_eq!(r.meta.name, "Studio");
+        let removed = l.push("A", EventKind::GroupUpdated, picture(vec![]));
+        let r = l.run();
+        assert!(ok(&r, removed));
+        assert_eq!(r.meta.avatar, None);
+
+        // An event written before pictures existed still decodes.
+        #[derive(Serialize)]
+        struct Old {
+            name: Option<String>,
+        }
+        let old: GroupUpdated = cbor::decode(
+            &cbor::encode(&Old {
+                name: Some("x".into()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(old.avatar, None);
     }
 
     #[test]

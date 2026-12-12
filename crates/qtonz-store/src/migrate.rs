@@ -49,6 +49,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0011_name_changes",
         include_str!("../migrations/0011_name_changes.sql"),
     ),
+    (
+        "0012_conversation_avatar",
+        include_str!("../migrations/0012_conversation_avatar.sql"),
+    ),
 ];
 
 pub const LATEST_VERSION: u32 = MIGRATIONS.len() as u32;

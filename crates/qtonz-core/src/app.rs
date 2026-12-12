@@ -5460,6 +5460,384 @@ mod tests {
         b.shutdown().await;
     }
 
+    /* ------------------------------- group and channel management (round H) */
+
+    /// A picture file as a user would choose one: not square, partly transparent.
+    fn picture_file(dir: &std::path::Path, name: &str, shade: u8) -> String {
+        let img = image::RgbaImage::from_fn(300, 180, |x, y| {
+            image::Rgba([
+                shade,
+                (x % 256) as u8,
+                (y % 256) as u8,
+                if x < 20 { 0 } else { 255 },
+            ])
+        });
+        let path = dir.join(name);
+        img.save(&path).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The stored picture of a group or channel on this device.
+    async fn stored_picture(core: &Arc<AppCore>, conv: &str) -> Option<Vec<u8>> {
+        let id = AppCore::parse_conv(conv).unwrap();
+        core.store
+            .run(move |c| {
+                use qtonz_store::repo::groups;
+                let kind = groups::kind(c, &id)?.unwrap_or_default();
+                Ok(groups::meta_of_kind(c, &id, &kind)?.and_then(|m| m.avatar))
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Round H stage 3 on two real devices: a group administrator sets, changes and
+    /// removes the group's picture; the other member's device stores the same bytes;
+    /// a member's attempt changes nothing anywhere; a file that is not a picture is
+    /// refused; renaming and the picture leave the conversation and its messages as
+    /// they were; everything survives a restart.
+    #[tokio::test]
+    async fn a_group_picture_is_set_by_administrators_and_reaches_the_members() {
+        use crate::api::messaging::CreateGroupRequest;
+        let (da, db, files) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let gid = a
+            .create_group(CreateGroupRequest {
+                name: "Design".into(),
+                description: "Screens".into(),
+                members: vec!["QPL002".into()],
+                permissions: None,
+            })
+            .await
+            .unwrap();
+        until("B has the group", 10, || async {
+            b.group_info(&gid).await.is_ok()
+        })
+        .await;
+        a.send_message(&gid, "before the picture", None)
+            .await
+            .unwrap();
+        wait_texts(&b, &gid, &["before the picture"], 10).await;
+
+        let info = b.group_info(&gid).await.unwrap();
+        assert_eq!(info.kind, "group");
+        assert_eq!(info.created_by_name, "Admin");
+        assert!(info.created_ms > 0);
+        assert!(info.avatar.is_none() && !info.can_edit);
+        assert!(a.group_info(&gid).await.unwrap().can_edit);
+
+        // The administrator sets a picture from a file.
+        let first = picture_file(files.path(), "first.png", 40);
+        a.group_set_picture(&gid, Some(first.clone()))
+            .await
+            .unwrap();
+        let on_a = stored_picture(&a, &gid).await.expect("stored on A");
+        assert!(on_a.len() <= qtonz_sync::group::MAX_AVATAR_BYTES);
+        let decoded = image::load_from_memory(&on_a).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (128, 128));
+        assert_eq!(
+            image::guess_format(&on_a).unwrap(),
+            image::ImageFormat::Jpeg
+        );
+        until("B stores the same picture", 10, || async {
+            stored_picture(&b, &gid).await.as_ref() == Some(&on_a)
+        })
+        .await;
+        let shown = a.group_info(&gid).await.unwrap().avatar.unwrap();
+        assert!(shown.starts_with("data:image/jpeg;base64,"));
+        assert_eq!(
+            b.group_info(&gid).await.unwrap().avatar.as_ref(),
+            Some(&shown)
+        );
+        for core in [&a, &b] {
+            let list = core.conversations().await;
+            let row = list
+                .iter()
+                .find(|v| v.row.conversation_id.to_string() == gid)
+                .unwrap();
+            assert_eq!(row.row.avatar.as_ref(), Some(&shown));
+        }
+        // The same file again is not a second change.
+        let events = a.dump_events(&gid).await.unwrap().len();
+        a.group_set_picture(&gid, Some(first)).await.unwrap();
+        assert_eq!(a.dump_events(&gid).await.unwrap().len(), events);
+
+        // A member cannot set, change or remove it, and cannot rename. Nothing is
+        // stored or sent by the attempt.
+        let other = picture_file(files.path(), "other.png", 200);
+        let refused = b
+            .group_set_picture(&gid, Some(other.clone()))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("administrator"), "{refused}");
+        assert!(b.group_set_picture(&gid, None).await.is_err());
+        assert!(b
+            .group_update(&gid, Some("Mine".into()), None, None)
+            .await
+            .is_err());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(stored_picture(&a, &gid).await.as_ref(), Some(&on_a));
+        assert_eq!(stored_picture(&b, &gid).await.as_ref(), Some(&on_a));
+        assert_eq!(
+            a.dump_events(&gid).await.unwrap(),
+            b.dump_events(&gid).await.unwrap()
+        );
+        assert_eq!(a.dump_events(&gid).await.unwrap().len(), events);
+
+        // What is not a picture is refused, whatever it is called.
+        let fake = files.path().join("notes.jpg");
+        std::fs::write(&fake, b"these are words, not pixels").unwrap();
+        let refused = a
+            .group_set_picture(&gid, Some(fake.to_string_lossy().into_owned()))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("not a picture"), "{refused}");
+        assert!(a
+            .group_set_picture(
+                &gid,
+                Some(
+                    files
+                        .path()
+                        .join("missing.png")
+                        .to_string_lossy()
+                        .into_owned()
+                )
+            )
+            .await
+            .is_err());
+        assert_eq!(stored_picture(&a, &gid).await.as_ref(), Some(&on_a));
+
+        // Rename and change the picture: still the one conversation, with the
+        // message from before, on both devices.
+        a.group_update(&gid, Some("Design Team".into()), None, None)
+            .await
+            .unwrap();
+        a.group_set_picture(&gid, Some(other)).await.unwrap();
+        let second = stored_picture(&a, &gid).await.unwrap();
+        assert_ne!(second, on_a);
+        until("B has the new name and picture", 10, || async {
+            b.group_info(&gid).await.unwrap().name == "Design Team"
+                && stored_picture(&b, &gid).await.as_ref() == Some(&second)
+        })
+        .await;
+        b.send_message(&gid, "after the rename", None)
+            .await
+            .unwrap();
+        for core in [&a, &b] {
+            wait_texts(core, &gid, &["before the picture", "after the rename"], 10).await;
+            let list = core.conversations().await;
+            let groups: Vec<_> = list.iter().filter(|v| v.row.kind == "group").collect();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].row.conversation_id.to_string(), gid);
+            assert_eq!(groups[0].display_title, "Design Team");
+            assert_eq!(groups[0].row.members.len(), 2);
+        }
+        let kinds: Vec<String> = b
+            .group_notices(&gid)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.kind)
+            .collect();
+        assert_eq!(kinds, vec!["created", "picture", "renamed", "picture"]);
+
+        // A restart keeps the picture, the name and the messages.
+        b.shutdown().await;
+        let b = AppCore::start(AppPaths::from_data_dir(db.path()))
+            .await
+            .unwrap();
+        assert_eq!(stored_picture(&b, &gid).await.as_ref(), Some(&second));
+        let info = b.group_info(&gid).await.unwrap();
+        assert_eq!(info.name, "Design Team");
+        assert!(info.avatar.is_some());
+        assert_eq!(
+            texts(&b, &gid).await,
+            vec!["before the picture", "after the rename"]
+        );
+
+        // Removed while B was restarting or after: B ends up without one.
+        a.group_set_picture(&gid, None).await.unwrap();
+        assert!(a.group_info(&gid).await.unwrap().avatar.is_none());
+        a.group_set_picture(&gid, None).await.unwrap(); // nothing left to remove
+        until("B has no picture any more", 40, || async {
+            stored_picture(&b, &gid).await.is_none()
+        })
+        .await;
+        assert_eq!(
+            a.dump_events(&gid).await.unwrap(),
+            b.dump_events(&gid).await.unwrap()
+        );
+
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Round H stage 3: a department channel is renamed, described and given a
+    /// picture by the person who created it; another member of the department is
+    /// refused and changes nothing; the channel stays the same conversation with
+    /// the same members and messages.
+    #[tokio::test]
+    async fn a_channel_is_renamed_by_its_creator_and_not_by_another_member() {
+        use crate::api::messaging::CreateChannelRequest;
+        let (da, db, dc, files) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        // Admin is in IT; Newbie (the creator) and Carol are in DEV.
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let c = join_org(&a, dc.path(), "third-pc", "QPL003", "Carol").await;
+        until("everyone is connected to everyone", 20, || async {
+            b.users().await.len() == 3
+                && c.users().await.len() == 3
+                && b.connected_peers().await.len() == 2
+                && c.connected_peers().await.len() == 2
+        })
+        .await;
+        a.admin_set_channel_creator("QPL002", true).await.unwrap();
+        until("Newbie may create channels", 10, || async {
+            b.channel_can_create().await
+        })
+        .await;
+        until("Carol's device knows about the grant", 10, || async {
+            c.directory_view().await.channel_grants.len() == 1
+        })
+        .await;
+        let id = b
+            .channel_create(CreateChannelRequest {
+                department_id: "DEV".into(),
+                name: "Releases".into(),
+                description: "Build talk".into(),
+            })
+            .await
+            .unwrap();
+        until("Carol has the channel", 10, || async {
+            c.group_info(&id).await.is_ok()
+        })
+        .await;
+        b.send_message(&id, "before the rename", None)
+            .await
+            .unwrap();
+        wait_texts(&c, &id, &["before the rename"], 10).await;
+
+        // What the panel is told: where the members come from, who made it, and
+        // who may change it.
+        let hers = c.group_info(&id).await.unwrap();
+        assert_eq!(hers.kind, "channel");
+        assert_eq!(hers.name, "Releases");
+        assert_eq!(hers.created_by, "QPL002");
+        assert_eq!(hers.created_by_name, "Newbie");
+        assert_eq!(hers.department_name.as_deref(), Some("DEV"));
+        assert_eq!(hers.my_role.as_deref(), Some("member"));
+        assert_eq!(hers.members.len(), 2);
+        assert!(hers.members.iter().all(|m| m.role == "member"));
+        assert!(!hers.can_edit && hers.avatar.is_none());
+        assert!(b.group_info(&id).await.unwrap().can_edit);
+
+        // Another member of the department is refused, and nothing is changed.
+        let events = c.dump_events(&id).await.unwrap();
+        let refused = c
+            .group_update(&id, Some("Carol's".into()), None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("created the channel"),
+            "{refused}"
+        );
+        assert!(c
+            .group_update(&id, None, Some("mine now".into()), None)
+            .await
+            .is_err());
+        let picture = picture_file(files.path(), "logo.png", 90);
+        assert!(c
+            .group_set_picture(&id, Some(picture.clone()))
+            .await
+            .is_err());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(c.dump_events(&id).await.unwrap(), events);
+        assert_eq!(b.dump_events(&id).await.unwrap(), events);
+        for core in [&b, &c] {
+            let info = core.group_info(&id).await.unwrap();
+            assert_eq!(
+                (info.name.as_str(), info.description.as_str()),
+                ("Releases", "Build talk")
+            );
+            assert!(info.avatar.is_none());
+        }
+
+        // The creator renames it, describes it and gives it a picture.
+        b.group_update(
+            &id,
+            Some("Release notes".into()),
+            Some("What shipped".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        b.group_set_picture(&id, Some(picture)).await.unwrap();
+        let stored = stored_picture(&b, &id).await.expect("stored on B");
+        until(
+            "Carol sees the new name, description and picture",
+            10,
+            || async {
+                let info = c.group_info(&id).await.unwrap();
+                info.name == "Release notes"
+                    && info.description == "What shipped"
+                    && stored_picture(&c, &id).await.as_ref() == Some(&stored)
+            },
+        )
+        .await;
+        // A channel has no permissions, whoever asks.
+        assert!(b
+            .group_update(
+                &id,
+                None,
+                None,
+                Some(crate::api::messaging::GroupPermissionsView::default())
+            )
+            .await
+            .is_err());
+        // Saving the same again is not a change.
+        let count = b.dump_events(&id).await.unwrap().len();
+        b.group_update(
+            &id,
+            Some("Release notes".into()),
+            Some("What shipped".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(b.dump_events(&id).await.unwrap().len(), count);
+
+        // The same conversation, members and messages as before, on both devices.
+        c.send_message(&id, "after the rename", None).await.unwrap();
+        for core in [&b, &c] {
+            wait_texts(core, &id, &["before the rename", "after the rename"], 10).await;
+            let list = core.conversations().await;
+            let channels: Vec<_> = list.iter().filter(|v| v.row.kind == "channel").collect();
+            assert_eq!(channels.len(), 1);
+            assert_eq!(channels[0].row.conversation_id.to_string(), id);
+            assert_eq!(channels[0].display_title, "Release notes");
+            assert_eq!(channels[0].row.members.len(), 2);
+            assert!(channels[0].row.avatar.is_some());
+            assert!(channels[0].i_am_member);
+        }
+        // Membership is still the directory's business, not the panel's.
+        assert!(b.group_add_member(&id, "QPL001").await.is_err());
+        assert!(b.group_remove_member(&id, "QPL003").await.is_err());
+        // The administrator is not in DEV, so that computer does not hold the
+        // channel at all.
+        assert!(a.group_info(&id).await.is_err());
+
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
+    }
+
     /// Module E9: a start that cannot succeed says which step failed and why.
     #[tokio::test]
     async fn startup_failure_names_the_step() {

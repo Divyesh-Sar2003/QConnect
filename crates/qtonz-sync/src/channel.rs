@@ -20,6 +20,16 @@
 //!   them in the department may simply not have arrived yet.
 //! * There are no channel administrators: only the author can edit or delete a
 //!   message (owner decision D3, no moderation).
+//! * The name, the description and the picture of a channel are changed by a
+//!   `GroupUpdated` event (kind 11) in the channel's conversation. It counts only if
+//!   its author created the channel or is an active administrator of the
+//!   organization by this device's directory ([`may_manage`]); the author does not
+//!   have to be in the department. From anybody else it is kept and waits, like a
+//!   message of someone the directory does not list: the directory that makes its
+//!   author an administrator may not have arrived yet. Such an event may carry no
+//!   permissions (a channel has none). What the channel is called is the result of
+//!   its creating event and every accepted change in canonical order, so two devices
+//!   that accepted the same changes show the same name and picture.
 //!
 //! Consequences, stated rather than hidden: a newcomer to the department receives the
 //! channel's whole history, except messages of people who have since left the
@@ -28,7 +38,7 @@
 
 use crate::error::SyncError;
 use qtonz_proto::cbor;
-use qtonz_proto::events::{ChannelCreated, Event, EventKind};
+use qtonz_proto::events::{ChannelCreated, Event, EventKind, GroupUpdated};
 use qtonz_proto::{ConversationId, EventId};
 use qtonz_store::repo::{channels, events as ev};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -129,6 +139,101 @@ pub fn apply_creation(
     channels::refresh_members(conn, conv, now_ms)?;
     ev::set_applied(conn, &id, ev::APPLIED)?;
     Ok(Creation::Applied)
+}
+
+/// May `employee` rename this channel, change its description and set its picture?
+/// The channel's creator, and an active administrator of the organization. False
+/// for a conversation that is not a channel.
+pub fn may_manage(
+    conn: &Connection,
+    conv: &ConversationId,
+    employee: &str,
+) -> Result<bool, SyncError> {
+    let Some(creator) = channels::created_by(conn, conv)? else {
+        return Ok(false);
+    };
+    Ok(creator == employee || channels::is_org_admin(conn, employee)?)
+}
+
+/// What became of a `GroupUpdated` event in a channel.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Update {
+    Applied,
+    /// Its author may not manage the channel by this device's directory.
+    Waiting,
+    Rejected(&'static str),
+}
+
+/// Is the body of a channel update well formed?
+fn valid_update(e: &Event) -> Result<GroupUpdated, &'static str> {
+    let Ok(b) = cbor::decode::<GroupUpdated>(&e.body) else {
+        return Err("undecodable body");
+    };
+    if b.permissions.is_some() || b.image.is_some() {
+        return Err("a channel has no permissions to change");
+    }
+    if b.name.is_none() && b.description.is_none() && b.avatar.is_none() {
+        return Err("changes nothing");
+    }
+    if let Some(n) = &b.name {
+        let n = n.trim();
+        if n.is_empty() || n.chars().count() > MAX_CHANNEL_NAME_CHARS {
+            return Err("invalid channel name");
+        }
+    }
+    if let Some(d) = &b.description {
+        if d.chars().count() > MAX_CHANNEL_DESCRIPTION_CHARS {
+            return Err("channel description too long");
+        }
+    }
+    if !crate::group::avatar_change_ok(&b) {
+        return Err("the picture is not a small JPEG");
+    }
+    Ok(b)
+}
+
+/// Apply a change of name, description or picture to a channel that exists here.
+/// The stored result is recomputed from the creating event and every accepted
+/// change in canonical order, so the order of arrival does not matter.
+pub fn apply_update(
+    conn: &Connection,
+    conv: &ConversationId,
+    e: &Event,
+) -> Result<Update, SyncError> {
+    if let Err(why) = valid_update(e) {
+        return Ok(Update::Rejected(why));
+    }
+    if !may_manage(conn, conv, e.author_employee.as_str())? {
+        return Ok(Update::Waiting);
+    }
+    let Some(created) = ev::get(conn, &EventId(conv.0))? else {
+        return Ok(Update::Waiting);
+    };
+    let Ok(first) = cbor::decode::<ChannelCreated>(&created.body) else {
+        return Ok(Update::Rejected("the channel has no valid creating event"));
+    };
+    let mut name = first.name;
+    let mut description = first.description.trim().to_string();
+    let mut avatar: Option<Vec<u8>> = None;
+    for (x, applied) in ev::control(conn, conv)? {
+        if x.kind != EventKind::GroupUpdated || !(applied == ev::APPLIED || x.id == e.id) {
+            continue;
+        }
+        let Ok(b) = valid_update(&x) else {
+            continue;
+        };
+        if let Some(n) = b.name {
+            name = n.trim().to_string();
+        }
+        if let Some(d) = b.description {
+            description = d.trim().to_string();
+        }
+        if let Some(a) = b.avatar {
+            avatar = Some(a.into_vec()).filter(|a| !a.is_empty());
+        }
+    }
+    channels::set_meta(conn, conv, &name, &description, avatar.as_deref())?;
+    Ok(Update::Applied)
 }
 
 /// Bring one channel's member list in line with the directory and stop sending to

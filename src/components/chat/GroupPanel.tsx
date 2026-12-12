@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { Check, LogOut, Pencil, ShieldCheck, ShieldOff, UserMinus, UserPlus, X } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { Check, ImagePlus, LogOut, Pencil, ShieldCheck, ShieldOff, Trash2, UserMinus, UserPlus, X } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
 import type { GroupInfo, GroupPermissionsView } from "../../lib/types";
 import { employeePresence, useChatStore } from "../../stores/chat";
@@ -7,7 +8,18 @@ import { useIdentityStore } from "../../stores/identity";
 import { Badge, Button, Input, Toggle } from "../ui";
 import { Avatar } from "./Avatar";
 
-/** Group details and member management, shown beside the conversation. */
+/** Formats a picture file may have; the core refuses anything it cannot decode. */
+const PICTURE_TYPES = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+
+/**
+ * Details of a group or a department channel, shown beside the conversation.
+ *
+ * A group: its administrators rename it, set its picture, manage members, roles
+ * and permissions; a member sees all of it and can change nothing. A channel: its
+ * creator and the administrators of the organization rename it and set its
+ * picture; its members come from the directory, so there is nothing to add,
+ * remove, promote or leave.
+ */
 export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => void }) {
   const id = info.conversation_id;
   const me = useIdentityStore((s) => s.status?.employee_id ?? "");
@@ -21,10 +33,14 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
   const [adding, setAdding] = useState(false);
   const [filter, setFilter] = useState("");
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [pictureBusy, setPictureBusy] = useState(false);
 
-  const admin = info.my_role === "admin";
+  const isChannel = info.kind === "channel";
+  const what = isChannel ? "channel" : "group";
+  const admin = !isChannel && info.my_role === "admin";
   const inside = info.my_role !== null;
-  const canInvite = admin || (inside && info.permissions.allow_member_invite);
+  const canEdit = info.can_edit;
+  const canInvite = !isChannel && (admin || (inside && info.permissions.allow_member_invite));
   const admins = info.members.filter((m) => m.role === "admin").length;
   const soleAdmin = admin && admins === 1 && info.members.length > 1;
 
@@ -43,10 +59,40 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
   const setPermission = (change: Partial<GroupPermissionsView>) =>
     run(api.groups.update(id, { permissions: { ...info.permissions, ...change } }));
 
+  // The core makes the picture small and sends it inside the signed change.
+  const setPicture = async (path: string | null) => {
+    setPictureBusy(true);
+    try {
+      await api.groups.setPicture(id, path);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setPictureBusy(false);
+    }
+  };
+  const choosePicture = async () => {
+    try {
+      const picked = await open({
+        multiple: false,
+        title: `Picture for this ${what}`,
+        filters: [{ name: "Pictures", extensions: PICTURE_TYPES }],
+      });
+      if (typeof picked === "string") await setPicture(picked);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+
+  const created = new Date(info.created_ms).toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+
   return (
     <aside className="w-[320px] shrink-0 border-l border-base flex flex-col min-h-0">
       <div className="h-[64px] shrink-0 px-4 flex items-center gap-2 border-b border-base">
-        <h2 className="flex-1 text-[15px] font-semibold">Group details</h2>
+        <h2 className="flex-1 text-[15px] font-semibold">{isChannel ? "Channel details" : "Group details"}</h2>
         <button
           type="button"
           title="Close"
@@ -59,16 +105,28 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
 
       <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-5">
         <section className="flex flex-col items-center text-center gap-2">
-          <Avatar id={id} name={info.name} size={64} />
+          <Avatar id={id} name={info.name} size={72} image={info.avatar} />
+          {canEdit && (
+            <div className="flex items-center gap-1">
+              <Button size="sm" variant="ghost" disabled={pictureBusy} onClick={() => void choosePicture()}>
+                <ImagePlus size={14} /> {info.avatar ? "Change picture" : "Add a picture"}
+              </Button>
+              {info.avatar && (
+                <Button size="sm" variant="ghost" disabled={pictureBusy} onClick={() => void setPicture(null)}>
+                  <Trash2 size={14} /> Remove
+                </Button>
+              )}
+            </div>
+          )}
           {editing ? (
             <div className="w-full flex flex-col gap-2">
-              <Input value={name} maxLength={80} onChange={(e) => setName(e.target.value)} placeholder="Group name" />
+              <Input value={name} maxLength={80} onChange={(e) => setName(e.target.value)} placeholder={isChannel ? "Channel name" : "Group name"} />
               <textarea
                 value={description}
                 maxLength={500}
                 rows={3}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="What this group is for"
+                placeholder={`What this ${what} is for`}
                 className="w-full rounded-xl px-3 py-2 text-sm bg-[var(--surface-solid)] border border-[var(--border-strong)] resize-none"
               />
               <div className="flex justify-end gap-2">
@@ -103,7 +161,7 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
             <>
               <div className="flex items-center gap-1.5">
                 <span className="text-[16px] font-semibold break-words">{info.name}</span>
-                {admin && (
+                {canEdit && (
                   <button
                     type="button"
                     title="Rename or change the description"
@@ -119,7 +177,24 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
                 )}
               </div>
               {info.description && <p className="text-[13px] text-muted selectable break-words">{info.description}</p>}
-              {!inside && <Badge tone="warning">You are no longer a member</Badge>}
+              {isChannel && (
+                <p className="text-[12px] text-muted">Department channel · {info.department_name ?? "Department"}</p>
+              )}
+              <p className="text-[12px] text-faint" data-testid="group-created">
+                Created by {info.created_by === me ? "you" : info.created_by_name} on {created}
+              </p>
+              {!inside && (
+                <Badge tone="warning">
+                  {isChannel ? "You are not in this channel's department" : "You are no longer a member"}
+                </Badge>
+              )}
+              {inside && !canEdit && (
+                <p className="text-[11.5px] text-faint">
+                  {isChannel
+                    ? "Only the person who created this channel, or an administrator of the organization, can change its name and picture."
+                    : "Only administrators of this group can change its name and picture."}
+                </p>
+              )}
             </>
           )}
         </section>
@@ -138,7 +213,7 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
 
           {adding && (
             <div className="mb-2 rounded-xl glass-2 p-2">
-              <Input autoFocus placeholder="Name or employee ID" value={filter} onChange={(e) => setFilter(e.target.value)} />
+              <Input autoFocus placeholder="Name or designation" value={filter} onChange={(e) => setFilter(e.target.value)} />
               <div className="max-h-[180px] overflow-y-auto mt-1.5">
                 {candidates.length === 0 && (
                   <div className="py-3 text-center text-[12.5px] text-muted">Nobody else to add.</div>
@@ -164,8 +239,17 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
             </div>
           )}
 
+          {isChannel && (
+            <p className="mb-2 rounded-xl glass-2 px-3 py-2 text-[12px] text-muted">
+              The members of this channel are the people of the {info.department_name ?? "department"} department in
+              the organization directory. Nobody is added or removed here: when an administrator moves someone into
+              or out of the department, the channel follows.
+            </p>
+          )}
+
           {info.members.map((m) => {
             const self = m.employee_id === me;
+            const creator = m.employee_id === info.created_by;
             return (
               <div key={m.employee_id} className="group/row flex items-center gap-2.5 px-1.5 py-1.5 rounded-lg hover:bg-[var(--surface-2)]">
                 <Avatar
@@ -183,7 +267,10 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
                     {(employees ?? []).find((e) => e.employee_id === m.employee_id)?.designation ?? ""}
                   </span>
                 </span>
-                {m.role === "admin" && <Badge tone="brand">Admin</Badge>}
+                {creator && <Badge tone="success">Creator</Badge>}
+                {!isChannel &&
+                  (m.role === "admin" ? <Badge tone="brand">Administrator</Badge> : <Badge>Member</Badge>)}
+                {isChannel && !creator && <Badge>Member</Badge>}
                 {admin && !self && (
                   <span className="hidden group-hover/row:flex items-center">
                     <button
@@ -209,6 +296,7 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
           })}
         </section>
 
+        {!isChannel && (
         <section>
           <h3 className="text-[12.5px] font-semibold text-muted uppercase tracking-wide mb-1">Permissions</h3>
           <Toggle
@@ -233,8 +321,9 @@ export function GroupPanel({ info, onClose }: { info: GroupInfo; onClose: () => 
           />
           {!admin && inside && <p className="text-[11.5px] text-faint mt-1">Only administrators can change these.</p>}
         </section>
+        )}
 
-        {inside && (
+        {inside && !isChannel && (
           <section>
             {confirmLeave ? (
               <div className="rounded-xl border border-danger/30 bg-danger/5 p-3">
