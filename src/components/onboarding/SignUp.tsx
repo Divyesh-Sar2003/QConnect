@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, Loader2 } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
 import { useIdentityStore } from "../../stores/identity";
 import { Button, Field, Input } from "../ui";
-import logo from "../../assets/qtonz-logo.png";
+import logo from "../../assets/qc-logo.png";
 
 const NAME_MAX = 60;
 
@@ -83,8 +83,8 @@ export function SignUp() {
   return (
     <div className="brand-screen h-full w-full overflow-y-auto grid place-items-center p-6" data-testid="signup-screen">
       <div className="w-full max-w-[460px] flex flex-col items-center">
-        <img src={logo} alt="Qtonz" draggable={false} className="h-[96px] w-auto select-none" />
-        <h1 className="mt-3 text-[20px] font-semibold tracking-[0.18em]">CONNECT</h1>
+        <img src={logo} alt="QTONZ CONNECT" draggable={false} className="h-[88px] w-[88px] select-none" />
+        <h1 className="mt-3 text-[20px] font-semibold tracking-[0.18em]">QTONZ CONNECT</h1>
 
         {waiting ? (
           <div className="mt-6 w-full glass rounded-[var(--radius-tile)] p-6 text-center" data-testid="signup-waiting">

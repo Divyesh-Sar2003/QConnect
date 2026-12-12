@@ -1,3 +1,4 @@
+import logo from "../../assets/qc-logo.png";
 import { Link, useLocation } from "react-router";
 import {
   Bell,
@@ -128,16 +129,7 @@ export function NavRail() {
   return (
     <nav className="nav-rail glass rounded-[var(--radius-tile)]" aria-label="Main">
       <div className="nav-brand" title={APP_TITLE}>
-        <span
-          className="nav-logo"
-          style={{
-            background: "linear-gradient(135deg, var(--color-brand-400), var(--color-brand-700))",
-            boxShadow: "0 8px 20px rgba(51,102,255,0.35)",
-          }}
-          aria-hidden
-        >
-          Q
-        </span>
+        <img src={logo} alt="" aria-hidden draggable={false} className="nav-logo" />
         {/* Two lines in the Admin application: the whole name does not fit on one. */}
         <span className="nav-label min-w-0 leading-tight">
           <span className="block font-semibold text-[13px] tracking-tight text-[var(--text)] truncate">QTONZ CONNECT</span>

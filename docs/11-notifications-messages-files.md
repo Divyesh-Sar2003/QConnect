@@ -1294,3 +1294,11 @@ screen (needs a second department and a grant). Touchpad two-finger swipe. A
 connection dropping in the middle of a transfer. Explorer's reaction to the zone
 mark on received files. An update from 0.3.0 with real data (covered by the
 migration tests only).
+
+### Logo and loading screen — 12 December 2026
+
+The owner's new logo, with round corners, replaces the application icon and the
+logo inside the application. The loading screen shows the logo, the name and a
+loading bar only; a failed start still shows its reason. Seen on screen: the
+loading screen from 0.8 s to 5.7 s after start with no step list, the logo in the
+rail and on the sign-up screen, and the new icon inside both built programs.
