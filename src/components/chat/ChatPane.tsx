@@ -15,6 +15,7 @@ import { GroupPanel } from "./GroupPanel";
 import { MessageBubble, type BubbleActions } from "./MessageBubble";
 import { MessageMenu } from "./MessageMenu";
 import { ForwardDialog } from "./ForwardDialog";
+import { DeleteChatDialog } from "./DeleteChatDialog";
 import { forwardedLabel, messageCopyText, messageMenu, textToCopy } from "../../lib/messageMenu";
 import type { MessageMenuItem } from "../../lib/messageMenu";
 import { pendingSummary } from "../../lib/fileTransfer";
@@ -770,59 +771,16 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
         </div>
 
         {confirmDeleteChat && (
-          <div
-            className="absolute inset-0 z-40 grid place-items-center bg-black/30"
-            onClick={() => setConfirmDeleteChat(false)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                setConfirmDeleteChat(false);
-              }
+          <DeleteChatDialog
+            title={conversation.display_title}
+            kind={conversation.kind}
+            onCancel={() => setConfirmDeleteChat(false)}
+            onConfirm={() => {
+              setConfirmDeleteChat(false);
+              closeChat();
+              void api.conversations.delete(id).catch((e) => setError(errorMessage(e)));
             }}
-          >
-            <div
-              role="dialog"
-              aria-label="Delete chat"
-              data-testid="delete-chat-dialog"
-              className="w-[460px] rounded-2xl bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] p-5"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <h3 className="text-[15px] font-semibold">Delete this chat from this computer?</h3>
-              <div className="mt-3 flex flex-col gap-2 text-[13px] text-muted">
-                <p>
-                  <span className="text-[var(--text)] font-medium">
-                    This only removes the chat with {conversation.display_title} from this computer.
-                  </span>{" "}
-                  {isMulti ? "The other members keep" : `${conversation.display_title} keeps`} their copy with every
-                  message, and nothing is sent to them.
-                </p>
-                {isMulti && (
-                  <p>
-                    You stay a member of this {isChannel ? "channel" : "group"}: deleting the chat is not leaving it.
-                  </p>
-                )}
-                <p>
-                  The messages in it now cannot be brought back on this computer. When a new message arrives, the chat
-                  returns to your list showing only the new messages. Messages you moved to Saved Messages stay there.
-                </p>
-              </div>
-              <div className="mt-5 flex justify-end gap-2">
-                <Button variant="ghost" autoFocus onClick={() => setConfirmDeleteChat(false)}>
-                  Cancel
-                </Button>
-                <Button
-                  variant="danger"
-                  onClick={() => {
-                    setConfirmDeleteChat(false);
-                    closeChat();
-                    void api.conversations.delete(id).catch((e) => setError(errorMessage(e)));
-                  }}
-                >
-                  <Trash2 size={15} /> Delete chat
-                </Button>
-              </div>
-            </div>
-          </div>
+          />
         )}
 
         {confirmDelete && (

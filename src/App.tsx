@@ -12,6 +12,8 @@ import { MessagesView } from "./views/MessagesView";
 import { NetworkDevicesPage } from "./views/NetworkDevicesPage";
 import { NetworkSettingsPage } from "./views/NetworkSettingsPage";
 import { ProfilePage } from "./views/ProfilePage";
+import { SettingsPage } from "./views/SettingsPage";
+import { LEGACY_REDIRECTS } from "./lib/navigation";
 import { ActiveEmployeesView } from "./views/ActiveEmployeesView";
 import { AdminPage } from "./views/AdminPage";
 import { useIdentityStore } from "./stores/identity";
@@ -114,7 +116,10 @@ function MainApp() {
               <Route path="/notifications" element={<NotificationsView />} />
               <Route path="/files" element={<FilesView />} />
               <Route path="/employees" element={<ActiveEmployeesView />} />
-              <Route path="/departments" element={<Navigate to="/employees" replace />} />
+              {/* Paths of screens that no longer exist lead to what took their place. */}
+              {Object.entries(LEGACY_REDIRECTS).map(([from, to]) => (
+                <Route key={from} path={from} element={<Navigate to={to} replace />} />
+              ))}
               {/* Network configuration and administration: the Admin application only. */}
               {IS_ADMIN_APP && (
               <>
@@ -138,6 +143,7 @@ function MainApp() {
               </>
               )}
               <Route path="/profile" element={<ProfilePage />} />
+              <Route path="/settings" element={<SettingsPage />} />
               <Route path="*" element={<Navigate to="/messages/all" replace />} />
             </Routes>
             </ErrorBoundary>

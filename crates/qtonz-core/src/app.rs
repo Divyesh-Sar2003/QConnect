@@ -3523,6 +3523,125 @@ mod tests {
             .unwrap()
     }
 
+    /// Stage 7: what the chat list says about a conversation's latest message and
+    /// its files. A file-only message is named by its file; a request that waits
+    /// for an answer is counted until it is answered, on the recipient only; a
+    /// forward is marked as one; a message deleted for everyone leaves neither a
+    /// file name, a forward mark nor a waiting request.
+    #[tokio::test]
+    async fn the_chat_list_names_files_forwards_and_waiting_requests() {
+        let (da, db, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let dm = a.open_dm("QPL002").await.unwrap();
+        async fn row(
+            core: &Arc<AppCore>,
+            conv: &str,
+        ) -> qtonz_store::repo::conversations::ConversationRow {
+            core.conversations()
+                .await
+                .into_iter()
+                .find(|c| c.row.conversation_id.to_string() == conv)
+                .unwrap()
+                .row
+        }
+
+        // A text: no file, no forward, nothing waiting.
+        a.send_message(&dm, "hello", None).await.unwrap();
+        wait_texts(&b, &dm, &["hello"], 15).await;
+        let r = row(&b, &dm).await;
+        assert_eq!((r.last_file_count, r.last_file_name.clone()), (0, None));
+        assert!(!r.last_forwarded);
+        assert_eq!(r.pending_files, 0);
+
+        // A message that is only a file: named, and waiting on the recipient only.
+        let first = send(&a, &dm, work.path(), "plan.txt", &pattern(2_000, 1)).await;
+        wait_state(&b, &dm, "plan.txt", "remote", 15).await;
+        let r = row(&b, &dm).await;
+        assert_eq!(r.last_text.as_deref(), Some(""));
+        assert_eq!(
+            (r.last_file_count, r.last_file_name.as_deref()),
+            (1, Some("plan.txt"))
+        );
+        assert_eq!(r.pending_files, 1);
+        let ra = row(&a, &dm).await;
+        assert_eq!(ra.last_file_name.as_deref(), Some("plan.txt"));
+        assert_eq!(ra.pending_files, 0, "the sender has its own file");
+
+        // A second request is counted with the first; the name is the latest one's.
+        send(&a, &dm, work.path(), "notes.txt", &pattern(1_000, 2)).await;
+        wait_state(&b, &dm, "notes.txt", "remote", 15).await;
+        let r = row(&b, &dm).await;
+        assert_eq!(r.last_file_name.as_deref(), Some("notes.txt"));
+        assert_eq!(r.pending_files, 2);
+
+        // Declined: answered, so no longer waiting.
+        let plan = attachment_of(&b, &dm, "plan.txt").await.unwrap();
+        b.decline_attachment(&first, &plan.attachment_id.to_hex())
+            .await
+            .unwrap();
+        assert_eq!(row(&b, &dm).await.pending_files, 1);
+
+        // A text after it: the latest message has no file, the request still waits.
+        a.send_message(&dm, "see above", None).await.unwrap();
+        wait_texts(&b, &dm, &["hello", "", "", "see above"], 15).await;
+        let r = row(&b, &dm).await;
+        assert_eq!((r.last_file_count, r.last_file_name.clone()), (0, None));
+        assert_eq!(r.pending_files, 1);
+
+        // A forward is marked on both sides, and names no file it does not carry.
+        let hello = a.messages(&dm, None, 10).await.unwrap()[0]
+            .message_id
+            .to_string();
+        let out = b
+            .forward_message(&hello, std::slice::from_ref(&dm))
+            .await
+            .unwrap();
+        assert_eq!(out.sent.len(), 1);
+        wait_texts(&a, &dm, &["hello", "", "", "see above", "hello"], 15).await;
+        for core in [&a, &b] {
+            let r = row(core, &dm).await;
+            assert!(r.last_forwarded);
+            assert_eq!(r.last_text.as_deref(), Some("hello"));
+            assert_eq!(r.last_file_count, 0);
+        }
+
+        // Deleted for everyone: the tombstone is not a forward.
+        b.delete_message(&dm, &out.sent[0].message_id)
+            .await
+            .unwrap();
+        until("the deletion reaches A", 15, || async {
+            row(&a, &dm).await.last_text.is_none()
+        })
+        .await;
+        assert!(!row(&a, &dm).await.last_forwarded);
+        assert!(!row(&b, &dm).await.last_forwarded);
+
+        // Deleting the chat here hides its messages: nothing waits in it any more,
+        // and the list has no such row until a message arrives.
+        b.delete_chat(&dm).await.unwrap();
+        assert!(b
+            .conversations()
+            .await
+            .iter()
+            .all(|c| c.row.conversation_id.to_string() != dm));
+        a.send_message(&dm, "back", None).await.unwrap();
+        until("the chat returns on B", 15, || async {
+            b.conversations()
+                .await
+                .iter()
+                .any(|c| c.row.conversation_id.to_string() == dm)
+        })
+        .await;
+        let r = row(&b, &dm).await;
+        assert_eq!(r.last_text.as_deref(), Some("back"));
+        assert_eq!(r.pending_files, 0);
+        assert_eq!(r.unread_count, 1);
+    }
+
     /// Stage 6 on one host, two devices. Nothing of a file is fetched before the
     /// recipient accepts it; declining and accepting are told to the sender by
     /// signed events; a verified file is copied into Received Files by conversation

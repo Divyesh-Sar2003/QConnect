@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { Check, Moon, MonitorCog, Pencil, Save, Sun, X } from "lucide-react";
+import { Link } from "react-router";
+import { Check, Pencil, Save, X } from "lucide-react";
 import { clsx } from "clsx";
 import { PageHeader } from "../components/layout/PageHeader";
-import { Badge, Button, Input, Section, Toggle } from "../components/ui";
+import { Badge, Button, Input, Section } from "../components/ui";
 import { Avatar } from "../components/chat/Avatar";
 import { useNetworkStore } from "../stores/network";
 import { isOpen, useLockStore } from "../stores/lock";
@@ -12,13 +13,7 @@ import { useIdentityStore } from "../stores/identity";
 import { api, errorMessage } from "../lib/ipc";
 import { NAME_MAX, cleanDisplayName, displayNameProblem } from "../lib/displayName";
 import { formatUptime } from "../lib/format";
-import type { DeviceIdentityInfo, InstallationInfo, Theme } from "../lib/types";
-
-const themes: { value: Theme; label: string; icon: React.ReactNode }[] = [
-  { value: "system", label: "System", icon: <MonitorCog size={16} /> },
-  { value: "light", label: "Light", icon: <Sun size={16} /> },
-  { value: "dark", label: "Dark", icon: <Moon size={16} /> },
-];
+import type { DeviceIdentityInfo, InstallationInfo } from "../lib/types";
 
 /** Shown only in builds that can update themselves from an internal server. */
 function UpdateSection() {
@@ -386,8 +381,7 @@ function InstallationDetails({ i }: { i: InstallationInfo | null }) {
 }
 
 export function ProfilePage() {
-  const { config, saveConfig, saving } = useNetworkStore();
-  const { theme, setTheme } = useUiStore();
+  const config = useNetworkStore((s) => s.config);
   const refreshTick = useUiStore((s) => s.refreshTick);
   const identityState = useIdentityStore((s) => s.status?.state);
   const peerCount = useIdentityStore((s) => s.peers.length);
@@ -404,12 +398,6 @@ export function ProfilePage() {
     };
   }, [refreshTick, identityState, peerCount, config?.device_name]);
 
-  // A theme is applied at once and remembered with the other preferences.
-  const chooseTheme = (t: Theme) => {
-    setTheme(t);
-    if (config && config.ui.theme !== t) void saveConfig({ ...config, ui: { ...config.ui, theme: t } });
-  };
-
   return (
     <div className="flex-1 flex flex-col min-w-0">
       <PageHeader title="Profile" subtitle="You, this computer and this installation." />
@@ -418,57 +406,13 @@ export function ProfilePage() {
         <DeviceIdentity d={device} />
         <InstallationDetails i={install} />
 
-        <Section title="Preferences" description="These apply to this computer only.">
-          <div className="flex flex-col gap-4">
-            <div>
-              <div className="text-[12.5px] font-medium mb-1.5">Appearance</div>
-              <div className="flex gap-2">
-                {themes.map((t) => (
-                  <button
-                    key={t.value}
-                    onClick={() => chooseTheme(t.value)}
-                    aria-pressed={theme === t.value}
-                    className={clsx(
-                      "flex items-center gap-2 h-9 px-3 rounded-xl text-sm border transition-colors",
-                      theme === t.value
-                        ? "border-brand-500 bg-brand-500/10 text-brand-500"
-                        : "border-[var(--border-strong)] hover:bg-[var(--surface-2)]",
-                    )}
-                  >
-                    {t.icon} {t.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <Toggle
-              label="Show notifications for new messages"
-              description="A card at the bottom-right corner of the screen when a message arrives while this window is not in front; a click on it opens the conversation. Muted conversations and the Do not disturb presence never notify. Which kinds are shown, and the sounds, are under Notifications."
-              checked={config?.ui.notifications_enabled ?? true}
-              disabled={!config || saving}
-              onChange={(v) => {
-                if (config) void saveConfig({ ...config, ui: { ...config.ui, notifications_enabled: v } });
-              }}
-            />
-            <Toggle
-              label="Start when I sign in to this computer"
-              description="Messages reach this computer only while QTONZ CONNECT is running: there is no server holding them. Applies to the installed application."
-              checked={config?.ui.launch_at_login ?? true}
-              disabled={!config || saving}
-              onChange={(v) => {
-                if (config) void saveConfig({ ...config, ui: { ...config.ui, launch_at_login: v } });
-              }}
-            />
-            <Toggle
-              label="Stay in the tray when started at sign-in"
-              description="The window opens only when you open it. Starting the application yourself always shows the window."
-              checked={config?.ui.start_minimized ?? true}
-              disabled={!config || saving || !(config?.ui.launch_at_login ?? true)}
-              onChange={(v) => {
-                if (config) void saveConfig({ ...config, ui: { ...config.ui, start_minimized: v } });
-              }}
-            />
-          </div>
-        </Section>
+        <p className="text-[12.5px] text-muted px-1">
+          Appearance, starting with the computer, notifications and files are under{" "}
+          <Link to="/settings" className="text-brand-500 font-medium hover:underline">
+            Settings
+          </Link>
+          .
+        </p>
 
         <UpdateSection />
       </div>

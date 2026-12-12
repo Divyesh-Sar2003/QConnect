@@ -8,9 +8,12 @@ import { ConversationList } from "../components/chat/ConversationList";
 import { useChatStore } from "../stores/chat";
 import { useIdentityStore } from "../stores/identity";
 import { plural } from "../lib/format";
+import { chatRoute } from "../lib/navigation";
 
 export function MessagesView() {
-  const { filter = "all" } = useParams();
+  // Which place of the rail this path is, and what of the list it shows. A name an
+  // earlier version used (`starred`, …) and an unknown one lead to a current one.
+  const route = chatRoute(useParams().filter);
   const status = useIdentityStore((s) => s.status);
   const peers = useIdentityStore((s) => s.peers);
   const conversations = useChatStore((s) => s.conversations);
@@ -34,14 +37,13 @@ export function MessagesView() {
   // after an organization was created here, its key file is acknowledged first.
   if (orgKeyNotice || (status && status.state !== "enrolled")) return <Onboarding />;
 
-  // Saved Messages took the place of Starred: an old link still leads there.
-  if (filter === "starred") return <Navigate to="/messages/saved" replace />;
+  if (route.redirect != null) return <Navigate to={route.redirect} replace />;
 
   const active = conversations.find((c) => c.conversation_id === activeId) ?? null;
 
   return (
     <div className="flex-1 flex min-w-0 relative">
-      <ConversationList filter={filter} />
+      <ConversationList section={route.section} filter={route.filter} />
       {active ? (
         <ChatPane conversation={active} />
       ) : (

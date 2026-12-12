@@ -189,6 +189,18 @@ pub struct ConversationRow {
     /// Marked as unread on this device ("Mark as unread"): shown as unread until it
     /// is read again, whatever the read marker says. Never sent to anyone.
     pub marked_unread: bool,
+    /// The latest message is a forward (it names a first author).
+    #[serde(default)]
+    pub last_forwarded: bool,
+    /// How many files the latest message carries, and the name of the first.
+    #[serde(default)]
+    pub last_file_count: u32,
+    #[serde(default)]
+    pub last_file_name: Option<String>,
+    /// Files in this conversation that wait for Accept or Decline on this device
+    /// (state `remote`, on a message that is neither deleted nor hidden here).
+    #[serde(default)]
+    pub pending_files: u32,
 }
 
 /// A stored picture as the `data:` URL the interface shows.
@@ -202,7 +214,8 @@ pub fn avatar_data_url(jpeg: &[u8]) -> String {
 
 pub fn list(conn: &Connection) -> Result<Vec<ConversationRow>, StoreError> {
     let mut st = conn.prepare(
-        "SELECT c.conversation_id, c.kind, c.title, c.last_message_ms, m.text, m.sender_employee, c.unread_count, c.is_muted, c.is_pinned, c.avatar, c.marked_unread_from
+        "SELECT c.conversation_id, c.kind, c.title, c.last_message_ms, m.text, m.sender_employee, c.unread_count, c.is_muted, c.is_pinned, c.avatar, c.marked_unread_from,
+                m.deleted_ms IS NULL AND (m.forwarded_from_employee IS NOT NULL OR m.forwarded_from_name IS NOT NULL)
          FROM conversations c LEFT JOIN messages m ON m.message_id = c.last_message_id
          WHERE c.is_archived = 0 OR c.kind = 'notes'
          ORDER BY (c.kind = 'notes') DESC, c.is_pinned DESC, c.last_message_ms DESC NULLS LAST",
@@ -225,12 +238,56 @@ pub fn list(conn: &Connection) -> Result<Vec<ConversationRow>, StoreError> {
                     .filter(|b| !b.is_empty())
                     .map(|b| avatar_data_url(&b)),
                 marked_unread: r.get::<_, Option<i64>>(10)?.is_some(),
+                last_forwarded: r.get::<_, Option<bool>>(11)?.unwrap_or(false),
+                last_file_count: 0,
+                last_file_name: None,
+                pending_files: 0,
             })
         })?
         .collect::<Result<_, _>>()?;
+    // What the list says about files, in one pass over the attachments: those of
+    // each conversation's latest message, and those still waiting for an answer.
+    let mut files: std::collections::HashMap<ConversationId, (u32, Option<String>, u32)> =
+        std::collections::HashMap::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT a.conversation_id, a.name, a.message_id = c.last_message_id, a.state = 'remote'
+             FROM attachments a
+             JOIN messages m ON m.message_id = a.message_id
+             JOIN conversations c ON c.conversation_id = a.conversation_id
+             WHERE m.deleted_ms IS NULL
+               AND (a.state = 'remote' OR a.message_id = c.last_message_id)
+               AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = a.message_id)
+             ORDER BY a.rowid",
+        )?;
+        let found = st.query_map([], |r| {
+            Ok((
+                r.get::<_, ConversationId>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                r.get::<_, bool>(3)?,
+            ))
+        })?;
+        for f in found {
+            let (conv, name, of_last, waiting) = f?;
+            let entry = files.entry(conv).or_default();
+            if of_last {
+                entry.0 += 1;
+                entry.1.get_or_insert(name);
+            }
+            if waiting {
+                entry.2 += 1;
+            }
+        }
+    }
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         row.members = members(conn, &row.conversation_id)?;
+        if let Some((count, name, waiting)) = files.remove(&row.conversation_id) {
+            row.last_file_count = count;
+            row.last_file_name = name;
+            row.pending_files = waiting;
+        }
         out.push(row);
     }
     Ok(out)

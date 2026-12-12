@@ -681,6 +681,126 @@ per key.
 | Stage, buttons, progress, wording, and their test | `src/lib/fileTransfer.ts`, `fileTransfer.test.ts` |
 | Interface | `AttachmentView.tsx`, `MessageBubble.tsx`, `ChatPane.tsx` (Accept all), `Composer.tsx` (Preparing), `views/FilesView.tsx`, `NavRail.tsx`, `App.tsx` (`/files`), `BroadcastsView.tsx` |
 
+## 7. Navigation and the chat list (stage 7)
+
+### What the reader sees
+
+**The rail** lists places, each with an icon and its name beside it:
+
+Chats · Groups · Channels · Broadcasts · Employees · Saved Messages · Received
+Files · Notifications — in the Admin application then Network Devices, Network
+Settings, Administration (each under the condition it had) — and at the bottom
+Profile and Settings.
+
+- The current place has the brand colour and a bar on its left edge
+  (`aria-current="page"`). Counts: unread messages on Chats, unread broadcasts,
+  unread notifications, files waiting for an answer on Received Files, requests
+  waiting for approval on Administration.
+- "Unread" and "Direct Messages" are no longer entries: they are the filter chips
+  **All / Unread / Direct** above the list of Chats. Groups and Channels are
+  separate entries (Groups used to show both).
+- In a window narrower than 1180 pixels or lower than 720 the rail collapses to
+  icons; the name of each is its tooltip. The middle part scrolls when the window
+  is too low for every entry; the brand and Profile / Settings never scroll away.
+
+**Settings** is a new screen with this user's own preferences on this computer:
+Appearance (theme), Starting (start at sign-in, stay in the tray), Notifications
+(popups, the switch per kind, sound with "Hear", reactions) and Files (the folder
+with Change… / Reset to default, "Accept pictures without asking", "Open Received
+Files folder"). Profile keeps personal information, device identity and
+installation details. Notifications is the history with a link to the settings;
+Received Files shows the folder, keeps "Open Received Files folder" and links to
+the settings. Every switch exists once and reads and writes the one stored
+configuration (`useNetworkStore().config` / `saveConfig`); only its `ui` part is
+touched, so nothing about the network is shown, in either application.
+
+**The chat list**
+
+- **Row menu**: a right click on a conversation, the menu key, or the "…" button
+  that takes the place of the time while the pointer is on the row: Mark as
+  unread / Mark as read, Pin to the top / Unpin, Mute / Unmute, Delete chat (the
+  dialog and wording of stage 4, now one component for the header and the list).
+  Notes to Self have no menu: the core refuses all four there, so a right click
+  opens Back / Refresh as anywhere else.
+- **Search**: one box, two labelled groups. "Conversations" — by the person's
+  name or the name of the group or channel (and a channel's department), at once,
+  without regard to case, accents or extra spaces, every word in any order, names
+  that begin with the query first. "Messages" — the full-text search, from two
+  characters on; a result opens the conversation at that message. Both look
+  through everything, whatever filter is on.
+- **A row** says: who wrote last in a group or channel by first name, "You:" for
+  one's own; "📎 report.pdf" (or "… and 2 more") for a message that is only files;
+  "Forwarded:" before a forward; "This message was deleted" in italics; "typing…";
+  a small amber count of files waiting for Accept or Decline; the unread count,
+  or a dot when the chat is only marked as unread; the kind badge; pinned and
+  muted icons. A muted row is drawn quieter. The time is the time for today, the
+  weekday for the six days before, a date before that, with the year when it is
+  not this year.
+- **Empty lists** say so in their own words for each filter.
+
+### Rules
+
+| Rule | Where |
+|---|---|
+| Order: Notes to Self, pinned, then by the latest message; equal ones keep their order | the store's query, and again `orderConversations` when a list is taken into the store |
+| A list answer older than one already shown is dropped (answers can arrive out of order) | `stores/chat.ts` (`reloadList`) |
+| A chat that left the list is closed if it was open, and its cached messages are dropped, so it shows only the new ones when it returns | `listChange`, `stores/chat.ts` (`withList`) |
+| Unread = a count or a mark; Notes to Self are in All only | `chatList.ts` (`isUnread`, `conversationsFor`) |
+| Row menu entries and labels; none for Notes to Self or a broadcast | `chatRowMenu.ts` |
+| Marking the open conversation as unread closes it first (open counts as read); deleting closes it on confirmation | `chatRowMenu.ts` (`closesOpenChat`), `stores/chat.ts` |
+| "Mark as read" is `conversations_mark_read`: it takes a mark away and reads what is unread | `stores/chat.ts` |
+| The row menu and Back / Refresh are never open together: the row prevents the event's default (the mechanism of the message menu), and a press outside closes whichever is open | `ConversationList.tsx`, `PopupMenu.tsx`, `AppContextMenu.tsx` |
+| Old paths: `/messages/unread` and `/messages/dm` open Chats with that chip; `/messages/starred` → Saved Messages; `/departments` → Employees; an unknown `/messages/…` → All | `navigation.ts` (`chatRoute`, `LEGACY_REDIRECTS`), `MessagesView.tsx`, `App.tsx` |
+| The administrator's entries are left out of the employee application when it is built | `NavRail.tsx` (`ADMIN_NAV` behind `IS_ADMIN_APP`); the shared list in `navigation.ts` names none of them |
+
+### What the core adds
+
+No migration, no event kind, no command; the protocol version stays 5. The list
+row (`ConversationRow`, so `conversations_list`) has four more fields, all read:
+
+| Field | Meaning |
+|---|---|
+| `last_forwarded` | the latest message is a forward and is not deleted |
+| `last_file_count`, `last_file_name` | how many files the latest message carries, and the name of the first |
+| `pending_files` | files of this conversation in state `remote` (nobody answered here) on a message neither deleted for everyone nor hidden on this device |
+
+They are filled by one pass over the attachments table per list
+(`repo/conversations.rs`, `list`). The sender's own files are `local` from the
+start, so nothing waits on the sender's side.
+
+### Stated, not hidden
+
+- The count on Received Files is of requests that are answered in their
+  conversations, not on that screen; the screen names the conversations they are
+  in and opens them.
+- A file somebody declined is not counted as waiting, although it can still be
+  accepted.
+- The search finds conversations that are in the list. It does not offer people
+  one has no conversation with (the pencil button does), and a chat deleted from
+  this computer is not found until it returns.
+- The chips show a number only on Unread; the others say theirs as a tooltip.
+- With the Unread chip on, a conversation leaves the list the moment it is opened
+  (opening reads it).
+- A conversation of a kind this version does not know is in All and Unread only.
+- The theme is still kept twice, as before: in the window's own storage (so the
+  first paint has it) and in the configuration. Settings writes both.
+- `dist/` holds whichever frontend was built last.
+
+### Where it is
+
+| Part | File |
+|---|---|
+| Places, old paths, the current place, badge text, and their test | `src/lib/navigation.ts`, `navigation.test.ts` |
+| Filters, order, chip counts, empty texts, the row's preview and unread marker, the time, search matching, and their test | `src/lib/chatList.ts`, `chatList.test.ts`; `format.ts` (`formatListTime`) |
+| Row menu rules, and their test | `src/lib/chatRowMenu.ts`, `chatRowMenu.test.ts` |
+| The rail and its styles | `src/components/layout/NavRail.tsx`; `.nav-*` in `src/index.css` |
+| Routes | `src/App.tsx` (`/settings`, old paths), `src/views/MessagesView.tsx` |
+| Settings | `src/views/SettingsPage.tsx`; what left `ProfilePage.tsx`, `NotificationsView.tsx`, `FilesView.tsx` |
+| List, chips, search groups, row, row menu | `src/components/chat/ConversationList.tsx` |
+| The menu itself, the shared dialog | `src/components/ui/PopupMenu.tsx`, `src/components/chat/DeleteChatDialog.tsx` (also used by `ChatPane.tsx`) |
+| List reload, row actions | `src/stores/chat.ts` |
+| The four fields | `crates/qtonz-store/src/repo/conversations.rs`; `src/lib/types.ts` |
+
 ## Progress
 
 ### Stage 2 — 12 December 2026
@@ -840,3 +960,58 @@ there and overwrites nothing, which was not tried on that folder. Channels: an
 answer there is covered by the group rules and has no test of its own. A
 computer on protocol 4 beside one on protocol 5 was not tried (the refusal is
 the existing version check). macOS and Linux were not tried.
+
+### Stage 7 — 12 December 2026
+
+**Automated.** `cargo fmt`, `cargo clippy -D warnings` (workspace, and the shell
+with `--features admin`) clean; 349 Rust tests pass, 1 ignored; 91 frontend tests
+pass; `tsc` clean; both frontends build. The built employee bundle (`dist/` after
+`npm run build`) was searched for `/network/devices`, `/network/settings`,
+`/admin`, "Network Devices", "Network Settings" and "Administration": none of
+them is in it; all are in the Admin bundle. New tests:
+
+| Test | What it proves |
+|---|---|
+| `the_chat_list_names_files_forwards_and_waiting_requests` (core, two devices) | a text has no file, no forward mark, nothing waiting; a message that is only a file is named by its file on both sides and waits on the recipient only (the sender has 0); a second request is counted with the first; a declined one is no longer waiting; a later text leaves the request waiting and names no file; a forward is marked on both devices; deleted for everyone it is no forward; after "Delete chat" the row is gone, and a new message brings it back alone, unread 1, with nothing waiting |
+| `navigation.test.ts` (7 tests) | the entries and their order, none of them a filter; no administrator's name or path in the shared list; every old path (`unread`, `dm`, `groups`, `starred`, `direct`, unknown, `/departments`) and where it leads, never to another redirect; the chips' paths; the current place for every path, old and new, including a path below Network Settings and paths that only begin alike; trailing slash, query, fragment; badge text and the label read aloud |
+| `chatRowMenu.test.ts` (6 tests) | the four entries and their order for a direct conversation, a group, a channel and an unknown kind; each label and action by the state (read / unread / marked, pinned, muted); nothing for Notes to Self whatever is reported for them, nor for a broadcast; which action closes the open conversation; where the menu opens from the pointer and from the keyboard |
+| `chatList.test.ts` (23 tests, 19 new) | Groups and Channels apart, `dm` still Direct, an unknown kind in All and Unread only; marked as unread without a count is unread and shows a dot, a count wins and is capped; chip counts equal what each chip shows; a text of its own for every empty filter; waiting files added up; the order (notes, pinned, latest, none last), how a new message, a pin and a returning chat move a row, equal ones keep their order, the input untouched; a chat that left the list is forgotten and closed only if it was open, one opened before the list arrived is left; the preview for a direct conversation, a group and a channel (first name, "You:", never an id, nothing for a blank name), a file with one or several files, without a known name, with a caption, a forward, a deleted message (never a forward or a file), typing, Notes to Self, and a conversation without a message; the time for today, yesterday just before midnight, six and seven days back, another year, a later day, across a new year; the search without case, accents, full-width letters and extra spaces, every word in any order and across fields, names beginning with the query first, a channel by its department, nothing for an empty query |
+
+**Not checked.** Nothing of this stage was looked at on screen: the application
+was not started. The whole layout is reasoned, not seen. In the order in which
+it is most likely to need adjustment:
+
+1. **The rail at 960 × 640 in the Admin application** (13 entries). By the
+   arithmetic it fits without scrolling with 16 pixels to spare (rows of 34,
+   status bar 40); if the window's inner height is less than 640 the middle part
+   scrolls, and a scroll bar of 8 pixels then narrows the 48-pixel entries.
+2. **Where the rail collapses** (below 1180 wide or 720 high): a guess at where
+   the conversation needs the room. The wide rail is 212 pixels; "QTONZ CONNECT
+   Admin" beside the logo may be cut with an ellipsis.
+3. **The "…" button of a row**: it sits on the top-right corner over the time,
+   which is hidden while the pointer is on the row. Whether that reads well, and
+   whether it should stay visible on the open row, is a matter of seeing it.
+4. **A row at 320 pixels** with a long title, the kind badge, pin, mute and time
+   in one line, and in the second line the preview with "Forwarded:", the amber
+   file count and the unread count: the title and preview give way first.
+5. **The three chips** share the width of the list; the Unread chip also carries
+   its count.
+6. **Badges on the collapsed rail** (top-right corner of a 48 × 34 entry) may
+   touch the icon for "99+".
+7. **Settings**: the popup kinds are indented under their main switch with a
+   line; the three folder buttons wrap; long folder paths break anywhere.
+8. **Received Files**: the folder line with its link, and the amber line of
+   waiting requests with one button per conversation.
+9. **The page headers** of Notifications (a link and a button beside a
+   two-line subtitle) at the narrowest width.
+10. The focus ring inside the scrolling part of the rail (8 pixels of padding
+    were left for it), and the row menu's place when opened from the keyboard.
+
+Also not tried: the row menu against Back / Refresh in the WebView (the
+mechanism is the one the message menu uses, and its rules are tested); Escape in
+the menu and in the dialog opened from the list; the tooltip of a collapsed
+entry; the folder picker from Settings; the theme buttons. `ConversationRow`
+gained fields, and the generated files in `src/lib/bindings` were not
+regenerated (`src/lib/types.ts`, kept by hand, has them). The pass over the
+attachments table for the list was not measured on a large database. macOS and
+Linux were not tried.

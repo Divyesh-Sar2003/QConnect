@@ -1,35 +1,67 @@
 import { clsx } from "clsx";
-import { UNKNOWN_EMPLOYEE } from "../../lib/format";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
-import { BellOff, Check, Pin, Search, SquarePen, Users, X } from "lucide-react";
+import {
+  BellOff,
+  BellRing,
+  Check,
+  Download,
+  Forward,
+  Mail,
+  MailOpen,
+  MoreHorizontal,
+  Pin,
+  PinOff,
+  Search,
+  SquarePen,
+  Trash2,
+  Users,
+  X,
+} from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
-import { formatListTime } from "../../lib/format";
+import { UNKNOWN_EMPLOYEE, formatListTime, plural } from "../../lib/format";
 import type { ConversationView, MessageSource, SearchHit } from "../../lib/types";
 import { employeePresence, useChatStore } from "../../stores/chat";
 import { useIdentityStore } from "../../stores/identity";
 import { Button, Input } from "../ui";
+import { PopupMenu } from "../ui/PopupMenu";
 import { Avatar, NotesAvatar, PresenceMenu } from "./Avatar";
-import { conversationsFor } from "../../lib/chatList";
+import {
+  CHIPS,
+  CHIP_LABELS,
+  MESSAGE_SEARCH_MIN,
+  chipCounts,
+  conversationsFor,
+  emptyText,
+  isUnread,
+  previewLine,
+  rowPreview,
+  searchConversations,
+  unreadMarker,
+} from "../../lib/chatList";
+import { closesOpenChat, hasRowMenu, rowMenuAnchor, rowMenuEntries } from "../../lib/chatRowMenu";
+import type { RowMenuItem } from "../../lib/chatRowMenu";
+import { SECTION_TITLES, chipPath } from "../../lib/navigation";
+import type { ChatSection } from "../../lib/navigation";
 import { SourceBadge, sourceOfKind } from "./SourceBadge";
 import { NewChannelForm } from "./NewChannelForm";
 import { SavedList } from "./SavedList";
+import { DeleteChatDialog } from "./DeleteChatDialog";
 
-const TITLES: Record<string, string> = {
-  all: "All Messages",
-  unread: "Unread",
-  saved: "Saved Messages",
-  dm: "Direct Messages",
-  groups: "Groups",
-};
-
-const EMPTY_TEXT: Record<string, string> = {
-  all: "No conversations yet. Start one with the pencil button.",
-  unread: "Nothing unread.",
-  saved: "No saved messages. Right-click a message and choose “Move to Saved Messages”. They stay on this computer.",
-  dm: "No direct messages yet.",
-  groups: "No groups or department channels yet. Create a group with the pencil button.",
-};
+/** The picture of each entry of a row's menu, by what it would do now. */
+function rowMenuIcon(id: RowMenuItem, c: ConversationView) {
+  const props = { size: 15, strokeWidth: 1.9 } as const;
+  switch (id) {
+    case "read":
+      return isUnread(c) ? <Mail {...props} /> : <MailOpen {...props} />;
+    case "pin":
+      return c.is_pinned ? <PinOff {...props} /> : <Pin {...props} />;
+    case "mute":
+      return c.is_muted ? <BellRing {...props} /> : <BellOff {...props} />;
+    case "delete":
+      return <Trash2 {...props} />;
+  }
+}
 
 /** Render an FTS snippet: matched words sit between U+0001 and U+0002. */
 function Snippet({ text }: { text: string }) {
@@ -49,7 +81,12 @@ function Snippet({ text }: { text: string }) {
   );
 }
 
-export function ConversationList({ filter }: { filter: string }) {
+/**
+ * The list beside a conversation (docs/11 §7). `section` is the place of the rail
+ * it is shown for; `filter` is what of the list that place shows: for Chats the
+ * chip (`all` | `unread` | `direct`), otherwise `groups`, `channels` or `saved`.
+ */
+export function ConversationList({ section, filter }: { section: ChatSection; filter: string }) {
   const conversations = useChatStore((s) => s.conversations);
   const activeId = useChatStore((s) => s.activeId);
   const saved = useChatStore((s) => s.saved);
@@ -58,12 +95,22 @@ export function ConversationList({ filter }: { filter: string }) {
   const openDm = useChatStore((s) => s.openDm);
   const loadSaved = useChatStore((s) => s.loadSaved);
   const setError = useChatStore((s) => s.setError);
+  const closeChat = useChatStore((s) => s.close);
+  const markUnread = useChatStore((s) => s.markUnread);
+  const markRead = useChatStore((s) => s.markRead);
+  const setPinned = useChatStore((s) => s.setPinned);
+  const setMuted = useChatStore((s) => s.setMuted);
+  const deleteChat = useChatStore((s) => s.deleteChat);
   const me = useIdentityStore((s) => s.status?.employee_id ?? "");
   const peers = useIdentityStore((s) => s.peers);
   const employees = useIdentityStore((s) => s.directory?.employees);
 
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[] | null>(null);
+  // The menu of a row: which conversation, and where in the window.
+  const [menu, setMenu] = useState<{ id: string; at: { x: number; y: number } } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const [confirmDelete, setConfirmDelete] = useState<ConversationView | null>(null);
   const [picking, setPicking] = useState(false);
   const [personFilter, setPersonFilter] = useState("");
   const [groupMode, setGroupMode] = useState(false);
@@ -87,10 +134,9 @@ export function ConversationList({ filter }: { filter: string }) {
   // Search as the user types (local full-text index, so no need to wait long).
   useEffect(() => {
     const q = query.trim();
-    if (q.length < 2) {
-      setHits(null);
-      return;
-    }
+    // An answer to an earlier query is not shown under a new one.
+    setHits(null);
+    if (q.length < MESSAGE_SEARCH_MIN) return;
     let cancelled = false;
     const t = window.setTimeout(() => {
       api.messages
@@ -108,11 +154,72 @@ export function ConversationList({ filter }: { filter: string }) {
 
   const nameOf = (employeeId: string) =>
     employeeId === me ? "You" : (employees?.find((e) => e.employee_id === employeeId)?.display_name ?? UNKNOWN_EMPLOYEE);
+  // Who wrote last in a group, as the directory names them; nobody stands in for
+  // someone it no longer lists.
+  const senderNameOf = (employeeId: string | null) =>
+    employeeId ? (employees?.find((e) => e.employee_id === employeeId)?.display_name ?? null) : null;
   const titleOf = (conversationId: string) =>
     conversations.find((c) => c.conversation_id === conversationId)?.display_title ?? "Conversation";
 
   // Notes to Self are the first entry of "All" and in no other filter.
   const shown = useMemo(() => conversationsFor(filter, conversations), [conversations, filter]);
+  const counts = useMemo(() => chipCounts(conversations), [conversations]);
+
+  // The search box: conversations by name at once, messages by text from the
+  // full-text index a moment later. Both look through everything, whatever the filter.
+  const searching = query.trim().length > 0;
+  const found = useMemo(
+    () => (searching ? searchConversations(query, conversationsFor("all", conversations)) : []),
+    [searching, query, conversations],
+  );
+  const messageQuery = query.trim().length >= MESSAGE_SEARCH_MIN;
+
+  // The conversation a menu is open for, as the list has it now.
+  const menuFor = menu ? (conversations.find((c) => c.conversation_id === menu.id) ?? null) : null;
+  useEffect(() => {
+    if (menu && !menuFor) setMenu(null);
+  }, [menu, menuFor]);
+
+  const pick = (c: ConversationView, item: string) => {
+    const entry = rowMenuEntries(c).find((e) => e.id === item);
+    setMenu(null);
+    if (!entry) return;
+    const id = c.conversation_id;
+    const action = entry.action;
+    if (closesOpenChat(action) && activeId === id) closeChat();
+    switch (action.do) {
+      case "mark_unread":
+        void markUnread(id);
+        break;
+      case "mark_read":
+        void markRead(id);
+        break;
+      case "pin":
+        void setPinned(id, action.on);
+        break;
+      case "mute":
+        void setMuted(id, action.on);
+        break;
+      case "confirm_delete":
+        setConfirmDelete(c);
+        break;
+    }
+  };
+
+  const row = (c: ConversationView) => (
+    <ConversationItem
+      key={c.conversation_id}
+      c={c}
+      active={c.conversation_id === activeId}
+      me={me}
+      typing={Object.keys(typing[c.conversation_id] ?? {}).some((e) => e !== me)}
+      presence={employeePresence(peers, c.peer_employee)}
+      senderName={senderNameOf(c.last_sender)}
+      menuOpen={menu?.id === c.conversation_id}
+      onOpen={() => void open(c.conversation_id)}
+      onMenu={(at) => setMenu((m) => (at == null || (m?.id === c.conversation_id && at.toggle) ? null : { id: c.conversation_id, at }))}
+    />
+  );
 
   const people = useMemo(() => {
     const f = personFilter.trim().toLowerCase();
@@ -132,7 +239,7 @@ export function ConversationList({ filter }: { filter: string }) {
     <aside className="w-[320px] shrink-0 border-r border-base flex flex-col min-h-0">
       <div className="px-4 pt-4 pb-2 flex items-center gap-2">
         <h1 className="flex-1 text-lg font-semibold tracking-tight truncate">
-          {picking ? "New conversation" : (TITLES[filter] ?? "Messages")}
+          {picking ? "New conversation" : SECTION_TITLES[section]}
         </h1>
         {!picking && <PresenceMenu />}
         <button
@@ -300,13 +407,27 @@ export function ConversationList({ filter }: { filter: string }) {
         </>
       ) : (
         <>
-          <div className="px-4 pb-2 relative">
+          <div className="px-4 pb-2 relative shrink-0">
             <Search size={15} className="absolute left-7 top-[11px] text-faint pointer-events-none" />
-            <Input className="pl-9 pr-8" placeholder="Search messages" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <Input
+              className="pl-9 pr-8"
+              placeholder="Search chats and messages"
+              aria-label="Search conversations by name and messages by text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                // Escape empties the box first; the conversation stays open.
+                if (e.key === "Escape" && query) {
+                  e.stopPropagation();
+                  setQuery("");
+                }
+              }}
+            />
             {query && (
               <button
                 type="button"
                 title="Clear"
+                aria-label="Clear the search"
                 onClick={() => setQuery("")}
                 className="absolute right-6 top-[7px] h-6 w-6 rounded-md grid place-items-center text-faint hover:text-[var(--text)]"
               >
@@ -315,60 +436,140 @@ export function ConversationList({ filter }: { filter: string }) {
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto px-2 pb-2">
-            {hits ? (
-              <>
-                <div className="px-2.5 py-1.5 text-[11.5px] text-faint">
-                  {hits.length ? `${hits.length} message${hits.length === 1 ? "" : "s"} on this device` : "No message on this device matches."}
-                </div>
-                {hits.map((h) => (
-                  <MessageItem
-                    key={h.message.message_id}
-                    title={
-                      h.conversation_kind.startsWith("broadcast_")
-                        ? "Broadcast"
-                        : (h.conversation_title ?? titleOf(h.message.conversation_id))
-                    }
-                    source={sourceOfKind(h.conversation_kind)}
-                    who={nameOf(h.message.sender_employee)}
-                    time={h.message.created_ms}
-                    onClick={() =>
-                      // A broadcast is not a conversation to write in: it opens in its own screen.
-                      h.conversation_kind.startsWith("broadcast_")
-                        ? void navigate("/broadcasts", { state: { focus: h.message.conversation_id } })
-                        : void open(h.message.conversation_id, h.message.message_id)
-                    }
+          {/* Filters of Chats. They are filters, not places: the rail keeps showing Chats. */}
+          {section === "chats" && !searching && (
+            <div className="px-4 pb-2 flex gap-1.5 shrink-0" role="group" aria-label="Filter conversations">
+              {CHIPS.map((chip) => {
+                const on = filter === chip;
+                return (
+                  <button
+                    key={chip}
+                    type="button"
+                    aria-pressed={on}
+                    data-chip={chip}
+                    title={`${CHIP_LABELS[chip]}: ${plural(counts[chip], "conversation")}`}
+                    onClick={() => void navigate(chipPath(chip), { replace: true })}
+                    className={clsx(
+                      "flex-1 min-w-0 h-7 px-2 rounded-full text-[12px] font-medium border flex items-center justify-center gap-1.5 transition-colors",
+                      on
+                        ? "border-brand-500 bg-brand-500/12 text-brand-500"
+                        : "border-[var(--border-strong)] text-muted hover:bg-[var(--surface-2)] hover:text-[var(--text)]",
+                    )}
                   >
-                    <Snippet text={h.snippet} />
-                  </MessageItem>
-                ))}
-              </>
-            ) : filter === "saved" ? (
+                    <span className="truncate">{CHIP_LABELS[chip]}</span>
+                    {/* Unread is the count worth a glance; the others say theirs as a tooltip. */}
+                    {chip === "unread" && counts.unread > 0 && (
+                      <span
+                        className={clsx(
+                          "h-4 min-w-4 px-1 rounded-full text-[10px] font-semibold grid place-items-center shrink-0",
+                          on ? "bg-brand-500 text-white" : "bg-[var(--border-strong)] text-[var(--text)]",
+                        )}
+                      >
+                        {counts.unread > 99 ? "99+" : counts.unread}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-2">
+            {searching ? (
               <>
-                {saved.length === 0 && <Empty text={EMPTY_TEXT.saved} />}
+                <GroupLabel>
+                  {found.length ? `Conversations · ${found.length}` : "Conversations"}
+                </GroupLabel>
+                {found.length === 0 && (
+                  <div className="px-2.5 pb-2 text-[12.5px] text-muted">No conversation has this in its name.</div>
+                )}
+                {found.map(row)}
+
+                <GroupLabel>{hits && hits.length ? `Messages · ${hits.length}` : "Messages"}</GroupLabel>
+                {!messageQuery ? (
+                  <div className="px-2.5 pb-2 text-[12.5px] text-muted">
+                    Type at least {MESSAGE_SEARCH_MIN} characters to search in messages.
+                  </div>
+                ) : hits == null ? (
+                  <div className="px-2.5 pb-2 text-[12.5px] text-muted">Searching…</div>
+                ) : hits.length === 0 ? (
+                  <div className="px-2.5 pb-2 text-[12.5px] text-muted">No message on this computer matches.</div>
+                ) : (
+                  hits.map((h) => (
+                    <MessageItem
+                      key={h.message.message_id}
+                      title={
+                        h.conversation_kind.startsWith("broadcast_")
+                          ? "Broadcast"
+                          : (h.conversation_title ?? titleOf(h.message.conversation_id))
+                      }
+                      source={sourceOfKind(h.conversation_kind)}
+                      who={nameOf(h.message.sender_employee)}
+                      time={h.message.created_ms}
+                      onClick={() =>
+                        // A broadcast is not a conversation to write in: it opens in its own screen.
+                        h.conversation_kind.startsWith("broadcast_")
+                          ? void navigate("/broadcasts", { state: { focus: h.message.conversation_id } })
+                          : void open(h.message.conversation_id, h.message.message_id)
+                      }
+                    >
+                      <Snippet text={h.snippet} />
+                    </MessageItem>
+                  ))
+                )}
+              </>
+            ) : section === "saved" ? (
+              <>
+                {saved.length === 0 && <Empty text={emptyText("saved")} />}
                 <SavedList saved={saved} />
               </>
             ) : (
               <>
-                {shown.length === 0 && <Empty text={EMPTY_TEXT[filter] ?? EMPTY_TEXT.all} />}
-                {shown.map((c) => (
-                  <ConversationItem
-                    key={c.conversation_id}
-                    c={c}
-                    active={c.conversation_id === activeId}
-                    me={me}
-                    typing={Object.keys(typing[c.conversation_id] ?? {}).some((e) => e !== me)}
-                    presence={employeePresence(peers, c.peer_employee)}
-                    lastSenderName={(c.kind === "group" || c.kind === "channel") && c.last_sender ? nameOf(c.last_sender) : undefined}
-                    onClick={() => void open(c.conversation_id)}
-                  />
-                ))}
+                {shown.length === 0 && <Empty text={emptyText(filter)} />}
+                {shown.map(row)}
               </>
             )}
           </div>
         </>
       )}
+
+      {menu && menuFor && (
+        <PopupMenu
+          at={menu.at}
+          label={`Menu of the chat with ${menuFor.display_title}`}
+          testId="chat-row-menu"
+          entries={rowMenuEntries(menuFor).map((e) => ({
+            id: e.id,
+            label: e.label,
+            danger: e.danger,
+            icon: rowMenuIcon(e.id, menuFor),
+          }))}
+          onPick={(item) => pick(menuFor, item)}
+          onClose={closeMenu}
+        />
+      )}
+      {confirmDelete && (
+        <DeleteChatDialog
+          overWindow
+          title={confirmDelete.display_title}
+          kind={confirmDelete.kind}
+          onCancel={() => setConfirmDelete(null)}
+          onConfirm={() => {
+            const id = confirmDelete.conversation_id;
+            setConfirmDelete(null);
+            void deleteChat(id);
+          }}
+        />
+      )}
     </aside>
+  );
+}
+
+function GroupLabel({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="px-2.5 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-faint" role="heading" aria-level={2}>
+      {children}
+    </div>
   );
 }
 
@@ -376,95 +577,192 @@ function Empty({ text }: { text: string }) {
   return <div className="px-6 py-10 text-center text-[12.5px] text-muted">{text}</div>;
 }
 
+/** Where a row's menu is asked for; `toggle` when it comes from the "More" button. */
+type MenuAt = { x: number; y: number; toggle?: boolean };
+
 function ConversationItem({
   c,
   active,
   me,
   typing,
   presence,
-  onClick,
-  lastSenderName,
+  senderName,
+  menuOpen,
+  onOpen,
+  onMenu,
 }: {
-  /** In a group: who wrote the last message. */
-  lastSenderName?: string;
   c: ConversationView;
   active: boolean;
   me: string;
   typing: boolean;
   presence: ReturnType<typeof employeePresence>;
-  onClick: () => void;
+  /** In a group or channel: the directory's name of who wrote last, if it has one. */
+  senderName: string | null;
+  menuOpen: boolean;
+  onOpen: () => void;
+  /** Open the row's menu at a place in the window. */
+  onMenu: (at: MenuAt | null) => void;
 }) {
-  const preview = c.is_notes
-    ? // One's own notes: no "You:", and a deleted note leaves nothing to say.
-      c.last_sender && c.last_text != null
-      ? c.last_text === ""
-        ? "📎 File"
-        : c.last_text
-      : "Only you can see this"
-    : typing
-    ? "typing…"
-    : c.last_sender
-      ? `${c.last_sender === me ? "You: " : lastSenderName ? `${lastSenderName.split(" ")[0]}: ` : ""}${
-          // A message without text that is not deleted is a file.
-          c.last_text == null ? "This message was deleted" : c.last_text === "" ? "📎 File" : c.last_text
-        }`
-      : c.kind === "channel" && !c.i_am_member
-        ? "You are no longer in this department"
-        : c.kind === "group" && !c.i_am_member
-        ? "You are no longer a member"
-        : "No messages yet";
+  const preview = rowPreview(c, { me, typing, senderName });
+  const marker = unreadMarker(c);
+  const unread = isUnread(c);
+  const withMenu = hasRowMenu(c);
+  // A muted conversation is drawn quieter, unless it is the open one.
+  const quiet = c.is_muted && !c.is_notes && !active;
+  const time = formatListTime(c.last_message_ms);
+  const pending = c.is_notes ? 0 : (c.pending_files ?? 0);
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      data-notes={c.is_notes || undefined}
-      className={clsx(
-        "w-full flex items-center gap-3 px-2.5 py-2.5 rounded-xl text-left transition-colors",
-        active ? "bg-brand-500/12" : "hover:bg-[var(--surface-2)]",
-      )}
+    <div
+      className="group relative"
+      data-conversation={c.conversation_id}
+      data-kind={c.kind}
+      data-muted={quiet || undefined}
+      // The row's own menu, in place of the application's Back / Refresh. A row
+      // without one (Notes to Self) leaves the right click to the application.
+      onContextMenu={
+        withMenu
+          ? (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onMenu(rowMenuAnchor({ x: e.clientX, y: e.clientY }, e.currentTarget.getBoundingClientRect()));
+            }
+          : undefined
+      }
     >
-      {c.is_notes ? (
-        <NotesAvatar />
-      ) : (
-        <Avatar
-          id={c.peer_employee ?? c.conversation_id}
-          name={c.display_title}
-          image={c.avatar}
-          presence={c.kind === "dm" ? presence : undefined}
-        />
-      )}
-      <span className="flex-1 min-w-0">
-        <span className="flex items-center gap-1.5">
-          <span className={clsx("flex-1 truncate text-[13.5px]", c.unread_count > 0 ? "font-semibold" : "font-medium")}>
-            {c.display_title}
-          </span>
-          <SourceBadge source={c.source} />
-          {c.is_pinned && !c.is_notes && <Pin size={12} className="text-faint shrink-0" />}
-          {c.is_muted && !c.is_notes && <BellOff size={12} className="text-faint shrink-0" />}
-          <span className="text-[11px] text-faint shrink-0">{formatListTime(c.last_message_ms)}</span>
-        </span>
-        <span className="flex items-center gap-2 mt-0.5">
-          <span
-            className={clsx(
-              "flex-1 truncate text-[12.5px]",
-              typing ? "text-brand-500" : c.unread_count > 0 ? "text-[var(--text)]" : "text-muted",
-            )}
-          >
-            {preview}
-          </span>
-          {c.unread_count > 0 && (
-            <span
-              className={clsx(
-                "h-[18px] min-w-[18px] px-1.5 rounded-full text-[11px] font-semibold grid place-items-center shrink-0",
-                c.is_muted ? "bg-[var(--border-strong)] text-[var(--text)]" : "bg-brand-500 text-white",
-              )}
-            >
-              {c.unread_count > 99 ? "99+" : c.unread_count}
-            </span>
+      <button
+        type="button"
+        onClick={onOpen}
+        data-notes={c.is_notes || undefined}
+        aria-current={active ? "true" : undefined}
+        className={clsx(
+          "w-full flex items-center gap-3 px-2.5 py-2.5 rounded-xl text-left transition-colors",
+          active ? "bg-brand-500/12" : menuOpen ? "bg-[var(--surface-2)]" : "hover:bg-[var(--surface-2)]",
+        )}
+      >
+        <span className={clsx("shrink-0 flex", quiet && "opacity-60")}>
+          {c.is_notes ? (
+            <NotesAvatar />
+          ) : (
+            <Avatar
+              id={c.peer_employee ?? c.conversation_id}
+              name={c.display_title}
+              image={c.avatar}
+              presence={c.kind === "dm" ? presence : undefined}
+            />
           )}
         </span>
-      </span>
-    </button>
+        <span className="flex-1 min-w-0">
+          <span className="flex items-center gap-1.5">
+            <span
+              className={clsx(
+                "flex-1 min-w-0 truncate text-[13.5px]",
+                unread ? "font-semibold" : "font-medium",
+                quiet && "text-muted",
+              )}
+            >
+              {c.display_title}
+            </span>
+            <SourceBadge source={c.source} className={quiet ? "opacity-70" : undefined} />
+            {c.is_pinned && !c.is_notes && (
+              <span title="Pinned" className="shrink-0 flex">
+                <Pin size={12} className="text-faint" aria-label="Pinned" />
+              </span>
+            )}
+            {c.is_muted && !c.is_notes && (
+              <span title="Muted" className="shrink-0 flex">
+                <BellOff size={12} className="text-faint" aria-label="Muted" />
+              </span>
+            )}
+            {/* The "More" button takes the place of the time while the pointer is on the row. */}
+            <span
+              className={clsx(
+                "text-[11px] text-faint shrink-0 min-w-6 text-right",
+                withMenu && (menuOpen ? "invisible" : "group-hover:invisible group-has-[[data-row-more]:focus-visible]:invisible"),
+              )}
+              title={c.last_message_ms ? new Date(c.last_message_ms).toLocaleString() : undefined}
+            >
+              {time}
+            </span>
+          </span>
+          <span className="flex items-center gap-2 mt-0.5">
+            <span
+              title={previewLine(preview)}
+              className={clsx(
+                "flex-1 min-w-0 truncate text-[12.5px]",
+                preview.tone === "typing"
+                  ? "text-brand-500"
+                  : quiet
+                    ? "text-faint"
+                    : unread
+                      ? "text-[var(--text)]"
+                      : "text-muted",
+                preview.tone === "deleted" && "italic",
+              )}
+            >
+              {preview.prefix}
+              {preview.forwarded && (
+                <span className="text-faint italic">
+                  <Forward size={11} className="inline-block align-[-1px] mr-0.5" aria-hidden />
+                  Forwarded:{" "}
+                </span>
+              )}
+              {preview.text}
+            </span>
+            {pending > 0 && (
+              <span
+                title={`${plural(pending, "file")} waiting for your answer`}
+                aria-label={`${plural(pending, "file")} waiting for your answer`}
+                data-pending-files={pending}
+                className="shrink-0 h-[18px] px-1.5 rounded-full border border-warning/40 bg-warning/12 text-warning text-[10.5px] font-semibold flex items-center gap-0.5"
+              >
+                <Download size={10} aria-hidden />
+                {pending > 99 ? "99+" : pending}
+              </span>
+            )}
+            {marker?.kind === "count" && (
+              <span
+                aria-label={`${c.unread_count} unread`}
+                className={clsx(
+                  "h-[18px] min-w-[18px] px-1.5 rounded-full text-[11px] font-semibold grid place-items-center shrink-0",
+                  c.is_muted ? "bg-[var(--border-strong)] text-[var(--text)]" : "bg-brand-500 text-white",
+                )}
+              >
+                {marker.text}
+              </span>
+            )}
+            {marker?.kind === "dot" && (
+              <span
+                title="Marked as unread"
+                aria-label="Marked as unread"
+                className={clsx("h-2.5 w-2.5 mx-1 rounded-full shrink-0", c.is_muted ? "bg-[var(--text-faint)]" : "bg-brand-500")}
+              />
+            )}
+          </span>
+        </span>
+      </button>
+      {withMenu && (
+        <button
+          type="button"
+          data-row-more
+          data-popup-toggle
+          aria-label={`More for the chat with ${c.display_title}`}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          title="More"
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            onMenu({ x: r.left, y: r.bottom + 4, toggle: true });
+          }}
+          className={clsx(
+            "absolute right-1.5 top-1.5 h-6 w-6 rounded-lg grid place-items-center border border-[var(--border-strong)] text-muted hover:text-[var(--text)] transition-opacity",
+            menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+          )}
+          style={{ background: "var(--surface-solid)" }}
+        >
+          <MoreHorizontal size={14} />
+        </button>
+      )}
+    </div>
   );
 }
 

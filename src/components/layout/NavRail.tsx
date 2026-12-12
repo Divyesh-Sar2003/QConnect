@@ -1,16 +1,15 @@
-import { NavLink } from "react-router";
-import { clsx } from "clsx";
+import { Link, useLocation } from "react-router";
 import {
-  AtSign,
   Bell,
   Bookmark,
-  UserCheck,
+  Contact,
   FolderDown,
-  Inbox,
+  Hash,
   Megaphone,
-  MessageSquare,
+  MessagesSquare,
   Monitor,
-  Settings2,
+  Network,
+  Settings,
   ShieldCheck,
   UserRound,
   Users,
@@ -22,119 +21,139 @@ import { unreadBroadcasts, useBroadcastStore } from "../../stores/broadcasts";
 import { useNotificationStore } from "../../stores/notifications";
 import { isOpen, useLockStore } from "../../stores/lock";
 import { APP_TITLE, IS_ADMIN_APP } from "../../lib/flavor";
+import { pendingFilesTotal } from "../../lib/chatList";
+import { FOOT_NAV, MAIN_NAV, activeNavId, badgeText, navAriaLabel } from "../../lib/navigation";
+import type { NavEntry } from "../../lib/navigation";
 
-const items: { to: string; label: string; icon: LucideIcon; end?: boolean }[] = [
-  { to: "/messages/all", label: "All Messages", icon: Inbox },
-  { to: "/messages/unread", label: "Unread", icon: AtSign },
-  { to: "/messages/saved", label: "Saved Messages", icon: Bookmark },
-  { to: "/messages/dm", label: "Direct Messages", icon: MessageSquare },
-  { to: "/messages/groups", label: "Groups", icon: Users },
-  { to: "/broadcasts", label: "Broadcast", icon: Megaphone },
-  { to: "/files", label: "Received Files", icon: FolderDown },
-  { to: "/notifications", label: "Notifications", icon: Bell },
-  { to: "/employees", label: "Active Employees", icon: UserCheck },
-  { to: "/network/devices", label: "Network Devices", icon: Monitor },
-  { to: "/network/settings", label: "Network Settings", icon: Settings2 },
-];
+/** One stroke width for every icon of the rail. */
+const STROKE = 1.8;
 
+const ICONS: Record<string, LucideIcon> = {
+  chats: MessagesSquare,
+  groups: Users,
+  channels: Hash,
+  broadcasts: Megaphone,
+  employees: Contact,
+  saved: Bookmark,
+  files: FolderDown,
+  notifications: Bell,
+  profile: UserRound,
+  settings: Settings,
+  devices: Monitor,
+  network: Network,
+  admin: ShieldCheck,
+};
+
+/**
+ * The administrator's places. They exist in the Admin application only: in the
+ * employee application this list is empty when it is built, so neither their names
+ * nor their paths are in its files.
+ */
+const ADMIN_NAV: NavEntry[] = IS_ADMIN_APP
+  ? [
+      { id: "devices", to: "/network/devices", label: "Network Devices" },
+      { id: "network", to: "/network/settings", label: "Network Settings" },
+      { id: "admin", to: "/admin", label: "Administration" },
+    ]
+  : [];
+
+interface Count {
+  n: number;
+  /** What the number counts, for a screen reader and the tooltip. */
+  what: string;
+  tone?: "warning";
+}
+
+function Item({ entry, active, count }: { entry: NavEntry; active: boolean; count?: Count }) {
+  const Icon = ICONS[entry.id] ?? MessagesSquare;
+  const badge = badgeText(count?.n);
+  const label = navAriaLabel(entry.label, count?.n, count?.what);
+  return (
+    <Link
+      to={entry.to}
+      // The label is hidden while the rail is collapsed: the tooltip says it then.
+      title={label}
+      aria-label={label}
+      aria-current={active ? "page" : undefined}
+      data-nav={entry.id}
+      className="nav-item"
+    >
+      <Icon size={19} strokeWidth={STROKE} className="shrink-0" aria-hidden />
+      <span className="nav-label">{entry.label}</span>
+      {badge && (
+        <span className="nav-badge" data-tone={count?.tone} aria-hidden>
+          {badge}
+        </span>
+      )}
+    </Link>
+  );
+}
+
+/**
+ * The places of the application (docs/11 §7): Chats, Groups, Channels, Broadcasts,
+ * Employees, Saved Messages, Received Files, Notifications; in the Admin
+ * application the administrator's three; Profile and Settings at the bottom.
+ *
+ * Icons with a label beside each. In a narrow or a low window the rail collapses
+ * to icons with tooltips (`.nav-rail` in `index.css`); the middle part scrolls
+ * when the window is too low for every entry, and Profile and Settings stay in
+ * view.
+ */
 export function NavRail() {
+  const { pathname } = useLocation();
   const isAdmin = useIdentityStore((s) => s.status?.is_admin ?? false);
   const pendingCount = useIdentityStore((s) => s.pending.length);
   // Network Devices is an administrator's screen: listed on an administrator device
   // and while an administrator session is open (or before enrollment, when nothing
   // is locked). The core guards its data either way.
   const lockOpen = useLockStore((s) => isOpen(s.status));
-  // The employee application has neither network screen.
-  const shown = items.filter((i) =>
-    i.to.startsWith("/network/") ? IS_ADMIN_APP && (i.to !== "/network/devices" || isAdmin || lockOpen) : true,
+  const admin = ADMIN_NAV.filter((e) =>
+    e.id === "devices" ? isAdmin || lockOpen : e.id === "admin" ? isAdmin : true,
   );
   const unread = useChatStore((s) => totalUnread(s.conversations));
+  const pendingFiles = useChatStore((s) => pendingFilesTotal(s.conversations));
   const unreadBroadcast = useBroadcastStore((s) => unreadBroadcasts(s.broadcasts));
-  // Which rail entries carry a count.
   const unreadNotifications = useNotificationStore((s) => s.unread);
-  const counts: Record<string, number> = {
-    "/messages/unread": unread,
-    "/broadcasts": unreadBroadcast,
-    "/notifications": unreadNotifications,
+  // Which entries carry a count.
+  const counts: Record<string, Count> = {
+    chats: { n: unread, what: "unread" },
+    broadcasts: { n: unreadBroadcast, what: "unread" },
+    notifications: { n: unreadNotifications, what: "unread" },
+    files: { n: pendingFiles, what: pendingFiles === 1 ? "file waiting for your answer" : "files waiting for your answer" },
+    admin: { n: pendingCount, what: "waiting for approval", tone: "warning" },
   };
+  const active = activeNavId(pathname, [...MAIN_NAV, ...admin, ...FOOT_NAV]);
+  const item = (e: NavEntry) => <Item key={e.id} entry={e} active={active === e.id} count={counts[e.id]} />;
+
   return (
-    <nav className="glass rounded-[var(--radius-tile)] w-[76px] shrink-0 flex flex-col items-center py-3 gap-1">
-      <div
-        className="mb-3 h-11 w-11 rounded-2xl grid place-items-center text-white font-bold text-lg select-none"
-        style={{
-          background: "linear-gradient(135deg, var(--color-brand-400), var(--color-brand-700))",
-          boxShadow: "0 8px 20px rgba(51,102,255,0.35)",
-        }}
-        title={APP_TITLE}
-      >
-        Q
+    <nav className="nav-rail glass rounded-[var(--radius-tile)]" aria-label="Main">
+      <div className="nav-brand" title={APP_TITLE}>
+        <span
+          className="nav-logo"
+          style={{
+            background: "linear-gradient(135deg, var(--color-brand-400), var(--color-brand-700))",
+            boxShadow: "0 8px 20px rgba(51,102,255,0.35)",
+          }}
+          aria-hidden
+        >
+          Q
+        </span>
+        <span className="nav-label font-semibold text-[13px] tracking-tight text-[var(--text)]">{APP_TITLE}</span>
       </div>
-      {shown.map(({ to, label, icon: Icon }) => (
-        <NavLink
-          key={to}
-          to={to}
-          title={label}
-          aria-label={(counts[to] ?? 0) > 0 ? `${label}, ${counts[to]} unread` : label}
-          className={({ isActive }) =>
-            clsx(
-              "group relative h-11 w-11 rounded-xl grid place-items-center transition-all duration-150",
-              isActive
-                ? "bg-brand-500/15 text-brand-500"
-                : "text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]",
-            )
-          }
-        >
-          {({ isActive }) => (
-            <>
-              {isActive && (
-                <span className="absolute left-[-14px] top-1/2 -translate-y-1/2 h-6 w-1 rounded-full bg-brand-500" />
-              )}
-              <Icon size={20} strokeWidth={1.8} />
-              {(counts[to] ?? 0) > 0 && (
-                <span className="absolute top-1 right-1 h-4 min-w-4 px-1 rounded-full bg-brand-500 text-[10px] font-semibold text-white grid place-items-center">
-                  {counts[to] > 99 ? "99+" : counts[to]}
-                </span>
-              )}
-            </>
-          )}
-        </NavLink>
-      ))}
-      <div className="flex-1" />
-      {IS_ADMIN_APP && isAdmin && (
-        <NavLink
-          to="/admin"
-          title="Administration"
-          className={({ isActive }) =>
-            clsx(
-              "relative h-11 w-11 rounded-xl grid place-items-center transition-all",
-              isActive
-                ? "bg-brand-500/15 text-brand-500"
-                : "text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]",
-            )
-          }
-        >
-          <ShieldCheck size={20} strokeWidth={1.8} />
-          {pendingCount > 0 && (
-            <span className="absolute top-1 right-1 h-4 min-w-4 px-1 rounded-full bg-warning text-[10px] font-semibold text-black grid place-items-center">
-              {pendingCount}
-            </span>
-          )}
-        </NavLink>
-      )}
-      <NavLink
-        to="/profile"
-        title="Profile"
-        className={({ isActive }) =>
-          clsx(
-            "h-11 w-11 rounded-xl grid place-items-center transition-all",
-            isActive
-              ? "bg-brand-500/15 text-brand-500"
-              : "text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]",
-          )
-        }
-      >
-        <UserRound size={20} strokeWidth={1.8} />
-      </NavLink>
+      {/* Scrolls by itself when the window is too low for every entry. */}
+      <div className="nav-scroll">
+        {MAIN_NAV.map(item)}
+        {admin.length > 0 && (
+          <>
+            <div className="nav-rule" role="separator" />
+            {admin.map(item)}
+          </>
+        )}
+      </div>
+      <div className="nav-foot">
+        <div className="nav-rule" role="separator" />
+        {FOOT_NAV.map(item)}
+      </div>
     </nav>
   );
 }

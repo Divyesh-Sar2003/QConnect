@@ -1,3 +1,5 @@
+import { listTimeKind } from "./chatList.ts";
+
 export function formatUptime(secs: number): string {
   if (secs < 60) return `${secs}s`;
   const m = Math.floor(secs / 60);
@@ -48,13 +50,19 @@ export function formatDay(ms: number, now = Date.now()): string {
   return d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 }
 
-/** Time for today, weekday within a week, otherwise a short date: the list's right column. */
+/**
+ * Time for today, the weekday for the six days before, otherwise a short date (with
+ * the year when it is another year): the list's right column. Which of them is
+ * decided by `listTimeKind`.
+ */
 export function formatListTime(ms: number | null, now = Date.now()): string {
-  if (!ms) return "";
+  const kind = listTimeKind(ms, now);
+  if (kind === "none" || !ms) return "";
   const d = new Date(ms);
-  if (sameDay(d, new Date(now))) return formatTime(ms);
-  if (now - ms < 6 * 86_400_000) return d.toLocaleDateString([], { weekday: "short" });
-  return d.toLocaleDateString([], { day: "numeric", month: "short" });
+  if (kind === "time") return formatTime(ms);
+  if (kind === "weekday") return d.toLocaleDateString([], { weekday: "short" });
+  if (kind === "date") return d.toLocaleDateString([], { day: "numeric", month: "short" });
+  return d.toLocaleDateString([], { day: "numeric", month: "short", year: "2-digit" });
 }
 
 export function dayKey(ms: number): string {

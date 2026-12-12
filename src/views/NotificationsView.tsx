@@ -1,10 +1,9 @@
-import { playSound } from "../lib/sounds";
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { clsx } from "clsx";
-import { Bell, CheckCheck } from "lucide-react";
+import { Bell, CheckCheck, Settings } from "lucide-react";
 import { PageHeader } from "../components/layout/PageHeader";
-import { Button, EmptyState, Section, Toggle } from "../components/ui";
+import { Button, EmptyState } from "../components/ui";
 import { Avatar } from "../components/chat/Avatar";
 import { SourceBadge } from "../components/chat/SourceBadge";
 import { useChatStore } from "../stores/chat";
@@ -32,8 +31,6 @@ export function NotificationsView() {
   const load = useNotificationStore((s) => s.load);
   const markRead = useNotificationStore((s) => s.markRead);
   const config = useNetworkStore((s) => s.config);
-  const saving = useNetworkStore((s) => s.saving);
-  const saveConfig = useNetworkStore((s) => s.saveConfig);
   const open = useChatStore((s) => s.open);
   const navigate = useNavigate();
   const [now, setNow] = useState(Date.now());
@@ -59,11 +56,6 @@ export function NotificationsView() {
     }
   };
 
-  const setUi = (patch: Partial<NonNullable<typeof config>["ui"]>) => {
-    if (!config) return;
-    void saveConfig({ ...config, ui: { ...config.ui, ...patch } }).then(() => load());
-  };
-
   return (
     <div className="flex-1 flex flex-col min-w-0">
       <PageHeader
@@ -71,68 +63,25 @@ export function NotificationsView() {
         subtitle={
           on
             ? `Who reacted to your messages and broadcasts. ${unread > 0 ? `${unread} unread.` : "Nothing unread."} Kept on this computer only.`
-            : "Reaction notifications are switched off: the list below is still kept, but nothing is announced."
+            : "Reaction notifications are switched off in Settings: the list below is still kept, but nothing is announced."
         }
         actions={
-          <Button size="sm" disabled={!anyUnread} onClick={() => void markRead(null)}>
-            <CheckCheck size={15} /> Mark all as read
-          </Button>
+          <>
+            {/* Popups, sounds and the reaction switch are preferences: they live in Settings. */}
+            <Link
+              to="/settings"
+              title="Popups, sounds and what is announced"
+              className="inline-flex items-center gap-2 h-8 px-3 rounded-xl text-[13px] font-medium text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] whitespace-nowrap"
+            >
+              <Settings size={15} /> Notification settings
+            </Link>
+            <Button size="sm" disabled={!anyUnread} onClick={() => void markRead(null)}>
+              <CheckCheck size={15} /> Mark all as read
+            </Button>
+          </>
         }
       />
       <div className="flex-1 overflow-y-auto px-6 py-4 flex flex-col gap-4">
-        <Section
-          title="Popups"
-          description="A small card at the bottom-right corner of the screen while this window is not in front. A click on it opens the conversation at that message. These apply to this computer. Do not disturb and muted conversations stay quiet; a mention, or an answer to one of your messages, is always shown."
-        >
-          <Toggle
-            label="Show notification popups"
-            checked={config?.ui.notifications_enabled ?? true}
-            disabled={!config || saving}
-            onChange={(v) => setUi({ notifications_enabled: v })}
-          />
-          {(
-            [
-              ["notify_direct", "Direct messages"],
-              ["notify_groups", "Group messages"],
-              ["notify_channels", "Department channels"],
-              ["notify_broadcasts", "Broadcasts"],
-              ["notify_files", "Files"],
-            ] as const
-          ).map(([key, label]) => (
-            <Toggle
-              key={key}
-              label={label}
-              checked={config?.ui[key] ?? true}
-              disabled={!config || saving || !(config?.ui.notifications_enabled ?? true)}
-              onChange={(v) => setUi({ [key]: v })}
-            />
-          ))}
-          <Toggle
-            label="Play a sound"
-            description="Each kind has its own short sound: direct message, group, channel, broadcast, mention, reaction, file."
-            checked={config?.ui.notification_sound ?? true}
-            disabled={!config || saving}
-            onChange={(v) => setUi({ notification_sound: v })}
-          />
-          <div className="flex flex-wrap gap-2 pt-1">
-            {(["direct", "group", "channel", "broadcast", "mention", "reaction", "file"] as const).map((c) => (
-              <Button key={c} size="sm" variant="ghost" onClick={() => playSound(c)}>
-                Hear: {c}
-              </Button>
-            ))}
-          </div>
-        </Section>
-
-        <Section title="Reactions" description="These apply to this computer.">
-          <Toggle
-            label="Tell me when someone reacts to my message"
-            description="Shows the count on the bell and, while this window is not in front, a desktop notification. Do not disturb and muted conversations stay quiet whatever this is set to."
-            checked={on}
-            disabled={!config || saving}
-            onChange={(v) => setUi({ reaction_notifications: v })}
-          />
-        </Section>
-
         {error && (
           <div role="alert" className="rounded-xl border border-danger/25 bg-danger/10 text-danger text-[13px] px-3 py-2">
             {error}

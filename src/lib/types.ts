@@ -862,6 +862,13 @@ export interface ConversationView {
   is_pinned: boolean;
   /** The picture of a group or channel as a `data:` URL, if one is set. */
   avatar: string | null;
+  /** The latest message is a forward. */
+  last_forwarded: boolean;
+  /** How many files the latest message carries, and the name of the first. */
+  last_file_count: number;
+  last_file_name: string | null;
+  /** Files in this conversation that wait for Accept or Decline on this computer. */
+  pending_files: number;
   peer_employee: string | null;
   display_title: string;
   peer_connected: boolean;

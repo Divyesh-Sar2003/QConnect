@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { clsx } from "clsx";
-import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-import { ArrowUpRight, Download, File as FileIcon, FolderDown, FolderOpen, Search, ShieldAlert } from "lucide-react";
+import { ArrowUpRight, Download, File as FileIcon, FolderDown, FolderOpen, Search, Settings, ShieldAlert } from "lucide-react";
 import { PageHeader } from "../components/layout/PageHeader";
-import { Badge, Button, EmptyState, Input, Section, Toggle } from "../components/ui";
+import { Badge, Button, EmptyState, Input } from "../components/ui";
 import { SourceBadge } from "../components/chat/SourceBadge";
 import { api, errorMessage } from "../lib/ipc";
-import { formatBytes } from "../lib/format";
+import { formatBytes, plural } from "../lib/format";
+import { pendingFilesTotal } from "../lib/chatList";
 import type { ReceivedDirInfo, ReceivedFileView } from "../lib/types";
 import { useChatStore } from "../stores/chat";
 import { useNetworkStore } from "../stores/network";
@@ -37,18 +37,16 @@ function condition(f: ReceivedFileView): { tone: "success" | "warning" | "danger
 
 /**
  * Received Files (docs/11 §6): every file this computer downloaded, with who sent
- * it, where and when, and the folder they are copied to. The folder and the switch
- * for pictures are this user's own preferences on this computer.
+ * it, where and when, and the folder they are copied to. Changing the folder and the
+ * switch for pictures are preferences and live in Settings (docs/11 §7).
  */
 export function FilesView() {
   const [files, setFiles] = useState<ReceivedFileView[] | null>(null);
   const [dir, setDir] = useState<ReceivedDirInfo | null>(null);
   const [query, setQuery] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const config = useNetworkStore((s) => s.config);
-  const saving = useNetworkStore((s) => s.saving);
-  const saveConfig = useNetworkStore((s) => s.saveConfig);
-  const issues = useNetworkStore((s) => s.issues);
+  // The folder is a preference (Settings): read again when it changes.
+  const downloadDir = useNetworkStore((s) => s.config?.ui.download_dir);
   // Something about a message or a transfer changed: the list may have too.
   const conversations = useChatStore((s) => s.conversations);
   const transfers = useChatStore((s) => s.transfers.length);
@@ -67,7 +65,7 @@ export function FilesView() {
 
   useEffect(() => {
     void load();
-  }, [load, conversations, transfers, config?.ui.download_dir]);
+  }, [load, conversations, transfers, downloadDir]);
 
   const fail = (e: unknown) => setError(errorMessage(e));
   const act = (p: Promise<unknown>) => {
@@ -75,25 +73,8 @@ export function FilesView() {
     void p.then(() => load()).catch(fail);
   };
 
-  const setUi = (patch: Partial<NonNullable<typeof config>["ui"]>) => {
-    if (!config) return;
-    setError(null);
-    void saveConfig({ ...config, ui: { ...config.ui, ...patch } }).then(() => load());
-  };
-
-  const chooseFolder = async () => {
-    try {
-      const picked = await pickFolder({
-        directory: true,
-        multiple: false,
-        title: "Folder for received files",
-        defaultPath: dir?.path,
-      });
-      if (typeof picked === "string" && picked) setUi({ download_dir: picked });
-    } catch (e) {
-      fail(e);
-    }
-  };
+  // Requests nobody has answered yet: they are answered in their conversations.
+  const waiting = useMemo(() => conversations.filter((c) => !c.is_notes && (c.pending_files ?? 0) > 0), [conversations]);
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -118,48 +99,48 @@ export function FilesView() {
         }
       />
       <div className="flex-1 overflow-y-auto px-6 py-4 flex flex-col gap-4">
-        <Section
-          title="Where files are saved"
-          description="A copy of every file you accept is placed here, in one folder per conversation. A file never replaces another one: a second report.pdf becomes report (2).pdf. This applies to this computer."
-          actions={
-            <div className="flex items-center gap-2 shrink-0">
-              <Button size="sm" disabled={!config || saving} onClick={() => void chooseFolder()}>
-                Change…
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={!config || saving || !dir?.custom}
-                title={dir ? `Back to ${dir.default_path}` : undefined}
-                onClick={() => setUi({ download_dir: "" })}
-              >
-                Reset to default
-              </Button>
+        {/* Where they go and whether pictures are asked about are preferences: in Settings. */}
+        <div className="glass-2 rounded-[var(--radius-tile)] px-4 py-3 flex items-center gap-3 min-w-0">
+          <FolderDown size={18} className="shrink-0 text-muted" />
+          <div className="flex-1 min-w-0">
+            <div className="text-[12px] text-muted">Saved to</div>
+            <div className="text-[13px] font-medium break-all selectable" data-testid="download-dir">
+              {dir?.path ?? "…"}
             </div>
-          }
-        >
-          <div className="text-[13px] font-medium break-all selectable" data-testid="download-dir">
-            {dir?.path ?? "…"}
           </div>
-          <div className="text-[12px] text-faint mt-1">
-            {dir?.custom ? "Your own choice." : "The default: Received Files in your Documents folder."} A change applies
-            to files received from now on; files already saved stay where they are.
-          </div>
-          {issues
-            .filter((i) => i.field === "ui.download_dir")
-            .map((i) => (
-              <div key={i.message} className="text-[12px] text-danger mt-1">
-                {i.message}
-              </div>
+          <Link
+            to="/settings"
+            title="Change the folder, or accept pictures without asking"
+            className="shrink-0 inline-flex items-center gap-2 h-8 px-3 rounded-xl text-[13px] font-medium text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] whitespace-nowrap"
+          >
+            <Settings size={15} /> File settings
+          </Link>
+        </div>
+
+        {waiting.length > 0 && (
+          <div
+            role="status"
+            data-testid="pending-file-requests"
+            className="rounded-[var(--radius-tile)] border border-warning/30 bg-warning/10 px-4 py-3 flex flex-wrap items-center gap-2 text-[13px]"
+          >
+            <span className="font-medium">
+              {plural(pendingFilesTotal(waiting), "file")} waiting for your answer in
+            </span>
+            {waiting.map((c) => (
+              <button
+                key={c.conversation_id}
+                type="button"
+                onClick={() => {
+                  void openChat(c.conversation_id);
+                  void navigate("/messages/all");
+                }}
+                className="h-7 px-2.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-solid)] text-[12.5px] font-medium hover:border-brand-500 hover:text-brand-500 max-w-[220px] truncate"
+              >
+                {c.display_title} · {c.pending_files}
+              </button>
             ))}
-          <Toggle
-            label="Accept pictures without asking"
-            description="Off: nothing is fetched until you press Accept, pictures included (their small preview comes with the message). On: pictures are fetched by themselves, up to the size your organization allows. Programs and scripts are never fetched this way."
-            checked={config?.ui.auto_accept_images ?? false}
-            disabled={!config || saving}
-            onChange={(v) => setUi({ auto_accept_images: v })}
-          />
-        </Section>
+          </div>
+        )}
 
         {error && (
           <div role="alert" className="rounded-xl border border-danger/25 bg-danger/10 text-danger text-[13px] px-3 py-2">

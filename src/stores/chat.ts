@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { api, errorMessage } from "../lib/ipc";
-import { unreadTotal } from "../lib/chatList";
+import { listChange, orderConversations, unreadTotal } from "../lib/chatList";
 import type {
   ConnectedPeer,
   ConversationView,
@@ -57,10 +57,53 @@ interface ChatState {
   setError: (e: string | null) => void;
   setPresence: (p: PresenceName) => Promise<void>;
 
+  /** Ask the core for the list again. An answer older than one already shown is dropped. */
+  reloadList: () => Promise<void>;
+  /** The row menu of the chat list (docs/11 §7). Each is for this computer only. */
+  markUnread: (conversationId: string) => Promise<void>;
+  markRead: (conversationId: string) => Promise<void>;
+  setPinned: (conversationId: string, pinned: boolean) => Promise<void>;
+  setMuted: (conversationId: string, muted: boolean) => Promise<void>;
+  deleteChat: (conversationId: string) => Promise<void>;
+
   onMessagesChanged: (conversationId: string) => void;
   onTyping: (conversationId: string, employeeId: string, typing: boolean) => void;
   pruneTyping: () => void;
   onPresence: (p: OwnPresence) => void;
+}
+
+/**
+ * The list is asked for from several places at once (a change event, an action of
+ * the user, a refresh), and the answers may come back in another order than the
+ * questions. Each question is numbered; an answer is shown only if no later
+ * question has been answered already, so an old list never replaces a newer one.
+ */
+let listAsked = 0;
+let listShown = 0;
+
+/**
+ * What a new list changes in the store: the list in its order, and nothing kept of
+ * a chat that is no longer in it (see `listChange`).
+ */
+function withList(s: ChatState, list: ConversationView[]): Partial<ChatState> {
+  const conversations = orderConversations(list);
+  const { gone, closeActive } = listChange(s.conversations, conversations, s.activeId);
+  if (!gone.length) return { conversations };
+  const messages = { ...s.messages };
+  const hasMore = { ...s.hasMore };
+  const typing = { ...s.typing };
+  for (const id of gone) {
+    delete messages[id];
+    delete hasMore[id];
+    delete typing[id];
+  }
+  return {
+    conversations,
+    messages,
+    hasMore,
+    typing,
+    ...(closeActive ? { activeId: null, focusMessageId: null } : {}),
+  };
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -95,7 +138,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   createGroup: async (req) => {
     try {
       const id = await api.groups.create(req);
-      set({ conversations: await api.conversations.list() });
+      await get().reloadList();
       await get().open(id);
       return true;
     } catch (e) {
@@ -109,14 +152,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // Notes to Self exist from the first time the list is shown. Refused while
       // this computer is not registered: then there is no list either.
       await api.notes.open().catch(() => undefined);
-      const [conversations, presence, transfers, editWindowMin] = await Promise.all([
-        api.conversations.list(),
+      const [, presence, transfers, editWindowMin] = await Promise.all([
+        get().reloadList(),
         api.presence.get(),
         api.files.transfers(),
         // Not known before this computer is registered: no limit is assumed until it is.
         api.messages.editWindow().catch(() => 0),
       ]);
-      set({ conversations, presence, transfers, editWindowMin, loaded: true });
+      set({ presence, transfers, editWindowMin, loaded: true });
     } catch (e) {
       set({ error: errorMessage(e), loaded: true });
     }
@@ -130,7 +173,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   openDm: async (employeeId) => {
     try {
       const id = await api.conversations.openDm(employeeId);
-      set({ conversations: await api.conversations.list() });
+      await get().reloadList();
       await get().open(id);
     } catch (e) {
       set({ error: errorMessage(e) });
@@ -193,11 +236,71 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
+  reloadList: async () => {
+    const asked = ++listAsked;
+    try {
+      const list = await api.conversations.list();
+      // A later question was answered first: that list is newer than this one.
+      if (asked < listShown) return;
+      listShown = asked;
+      set((s) => withList(s, list));
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+  },
+
+  markUnread: async (conversationId) => {
+    try {
+      // An open conversation counts as being read: the mark would not stay.
+      if (get().activeId === conversationId) get().close();
+      await api.conversations.markUnread(conversationId, true);
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+    await get().reloadList();
+  },
+
+  markRead: async (conversationId) => {
+    try {
+      // Takes a mark away, and reads what is unread (the others learn that it was
+      // read only if there was something they had not been told of).
+      await api.conversations.markRead(conversationId);
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+    await get().reloadList();
+  },
+
+  setPinned: async (conversationId, pinned) => {
+    try {
+      await api.conversations.setPinned(conversationId, pinned);
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+    await get().reloadList();
+  },
+
+  setMuted: async (conversationId, muted) => {
+    try {
+      await api.conversations.setMuted(conversationId, muted);
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+    await get().reloadList();
+  },
+
+  deleteChat: async (conversationId) => {
+    try {
+      if (get().activeId === conversationId) get().close();
+      await api.conversations.delete(conversationId);
+    } catch (e) {
+      set({ error: errorMessage(e) });
+    }
+    await get().reloadList();
+  },
+
   onMessagesChanged: (conversationId) => {
-    void api.conversations
-      .list()
-      .then((conversations) => set({ conversations }))
-      .catch((e) => set({ error: errorMessage(e) }));
+    void get().reloadList();
     const { messages, refresh, loadSaved } = get();
     if (conversationId === "") {
       // Everything changed (restore): reload whatever is on screen.
