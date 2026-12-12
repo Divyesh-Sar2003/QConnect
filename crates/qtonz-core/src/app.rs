@@ -77,6 +77,10 @@ pub struct AppCore {
     /// Downloads in progress, by attachment.
     pub(crate) transfers: StdMutex<HashMap<qtonz_proto::ContentHash, crate::files::Transfer>>,
     pub(crate) download_slots: Arc<tokio::sync::Semaphore>,
+    /// Tests slow a transfer down with this (milliseconds per chunk), to pause,
+    /// cancel or interrupt it part-way.
+    #[cfg(test)]
+    pub(crate) test_chunk_delay_ms: std::sync::atomic::AtomicU64,
     /// Audit-log requests sent to other devices that are waiting for their answer.
     pub(crate) audit_waiters: StdMutex<HashMap<uuid::Uuid, tokio::sync::oneshot::Sender<String>>>,
     /// Our own presence (user choice + idle).
@@ -283,7 +287,8 @@ impl AppCore {
             trust.clone(),
             qtonz_proto::consts::ALPN_FILE,
         )?;
-        // Nothing is downloading across a restart; partial files stay for a resume.
+        // Nothing is downloading across a restart: what was on its way shows as
+        // interrupted, and its partial file stays for a resume.
         store.with_conn(qtonz_store::repo::attachments::reset_interrupted)?;
 
         let core = Arc::new(Self {
@@ -308,6 +313,8 @@ impl AppCore {
             file_server: tokio::sync::Mutex::new(None),
             transfers: StdMutex::new(HashMap::new()),
             download_slots: Arc::new(tokio::sync::Semaphore::new(crate::files::MAX_DOWNLOADS)),
+            #[cfg(test)]
+            test_chunk_delay_ms: std::sync::atomic::AtomicU64::new(0),
             audit_waiters: StdMutex::new(HashMap::new()),
             presence: StdMutex::new(Default::default()),
             peer_presence: StdMutex::new(HashMap::new()),
@@ -3256,7 +3263,12 @@ mod tests {
         assert!(b.transfers().is_empty());
         assert_eq!(b.network_status().await.active_transfers, 0);
 
-        // An image: a preview travels in the message and the file follows by itself.
+        // An image: a preview travels in the message, and the file follows by itself
+        // because Newbie has switched that on for pictures on this device.
+        let mut prefs = b.config().await;
+        assert!(!prefs.ui.auto_accept_images, "off unless the user says so");
+        prefs.ui.auto_accept_images = true;
+        b.update_config(prefs).await.unwrap();
         let photo = work.path().join("whiteboard.png");
         image::RgbImage::from_fn(800, 600, |x, y| {
             image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
@@ -3431,6 +3443,775 @@ mod tests {
         for core in [a, b, c] {
             core.shutdown().await;
         }
+    }
+
+    /* --------------------------------- accepting files, Received Files (H6) */
+
+    /// Titles of the file popups a device has asked for since the last look.
+    fn file_notices(rx: &mut broadcast::Receiver<CoreEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(CoreEvent::FileNotice(n)) => {
+                    assert_eq!(n.category, "file");
+                    assert!(n.message_id.is_some() && !n.key.is_empty());
+                    out.push(n.title);
+                }
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    /// The file popups asked for, waiting until there are `n` of them (or five
+    /// seconds have passed).
+    async fn wait_notices(rx: &mut broadcast::Receiver<CoreEvent>, n: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for _ in 0..50 {
+            out.extend(file_notices(rx));
+            if out.len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        out
+    }
+
+    /// The file at `path` is there, whole.
+    async fn wait_file(path: &std::path::Path, bytes: &[u8]) {
+        for _ in 0..200 {
+            if std::fs::read(path).is_ok_and(|b| b == bytes) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{} is not there or not whole", path.display());
+    }
+
+    /// What the recipients answered about a file, as this device knows it.
+    async fn answers(core: &Arc<AppCore>, conv: &str, name: &str) -> Vec<(String, String)> {
+        attachment_of(core, conv, name)
+            .await
+            .map(|a| {
+                a.responses
+                    .into_iter()
+                    .map(|r| (r.employee_id, r.status))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn wait_answer(core: &Arc<AppCore>, conv: &str, name: &str, who: &str, status: &str) {
+        until(&format!("{who} {status} {name}"), 15, || async {
+            answers(core, conv, name).await == vec![(who.to_string(), status.to_string())]
+        })
+        .await;
+    }
+
+    async fn send(
+        core: &Arc<AppCore>,
+        conv: &str,
+        dir: &std::path::Path,
+        name: &str,
+        bytes: &[u8],
+    ) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        core.send_file(conv, &path.display().to_string(), "")
+            .await
+            .unwrap()
+    }
+
+    /// Stage 6 on one host, two devices. Nothing of a file is fetched before the
+    /// recipient accepts it; declining and accepting are told to the sender by
+    /// signed events; a verified file is copied into Received Files by conversation
+    /// without ever overwriting; a folder that cannot be written does not fail the
+    /// transfer; the chosen folder applies to the next file; all of it survives a
+    /// restart.
+    #[tokio::test]
+    async fn a_file_waits_for_accept_and_lands_in_received_files() {
+        let (da, db, work, elsewhere) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let dm = a.open_dm("QPL002").await.unwrap();
+        let (mut a_news, mut b_news) = (a.bus().subscribe(), b.bus().subscribe());
+        assert!(!b.config().await.ui.auto_accept_images);
+        assert_eq!(
+            b.received_dir().await.path,
+            b.paths.received_dir.display().to_string()
+        );
+        assert!(!b.received_dir().await.custom);
+
+        // A request, not a download: the description is here and nothing else.
+        let report = pattern(700_000, 3);
+        let sent = send(&a, &dm, work.path(), "Q3 report.txt", &report).await;
+        wait_state(&b, &dm, "Q3 report.txt", "remote", 10).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let row = attachment_of(&b, &dm, "Q3 report.txt").await.unwrap();
+        let id = row.attachment_id;
+        assert_eq!(row.state, "remote");
+        assert_eq!((row.partial_bytes, row.downloaded_ms), (0, None));
+        assert!(row.local_path.is_none() && row.received_path.is_none());
+        assert_eq!(b.blobs.part_len(&id), 0);
+        assert!(b.blobs.find(&id).is_none());
+        assert!(!b.blobs.dir(&id).exists(), "not a byte, not even a folder");
+        assert!(b.transfers().is_empty());
+        assert!(!b.paths.received_dir.exists());
+        assert!(b.received_files().await.is_empty());
+        assert!(answers(&a, &dm, "Q3 report.txt").await.is_empty());
+        assert!(
+            b.open_attachment(&sent, &id.to_hex()).await.is_err(),
+            "nothing to open"
+        );
+        // The popup reads as a request.
+        let n = b.notification_for(&dm).await.unwrap();
+        assert_eq!(n.category, "file");
+        assert_eq!(n.body, "Admin wants to send you Q3 report.txt (684 KB)");
+
+        // Declined: still nothing here, and the sender is told. In a direct
+        // conversation that is worth one card on the sender's screen.
+        b.decline_attachment(&sent, &id.to_hex()).await.unwrap();
+        assert_eq!(
+            attachment_of(&b, &dm, "Q3 report.txt").await.unwrap().state,
+            "declined"
+        );
+        wait_answer(&a, &dm, "Q3 report.txt", "QPL002", "declined").await;
+        assert!(b.blobs.find(&id).is_none());
+        assert_eq!(
+            wait_notices(&mut a_news, 1).await,
+            vec!["Newbie declined Q3 report.txt"]
+        );
+        // An answer is not a message: nothing unread, nothing new in the view.
+        assert_eq!(a.conversations().await[0].row.unread_count, 0);
+        assert_eq!(a.messages(&dm, None, 10).await.unwrap().len(), 1);
+        assert!(a.notification_for(&dm).await.is_none());
+        // Declining twice tells nobody twice.
+        let events = a.dump_events(&dm).await.unwrap().len();
+        b.decline_attachment(&sent, &id.to_hex()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(a.dump_events(&dm).await.unwrap().len(), events);
+
+        // Accepted after all: the sender holds the file, so it still works.
+        b.download_attachment(&sent, &id.to_hex()).await.unwrap();
+        wait_state(&b, &dm, "Q3 report.txt", "local", 15).await;
+        wait_answer(&a, &dm, "Q3 report.txt", "QPL002", "completed").await;
+        assert_eq!(
+            wait_notices(&mut b_news, 1).await,
+            vec!["Received Q3 report.txt"]
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            file_notices(&mut a_news).is_empty(),
+            "accepted and received are shown in the bubble, not popped up"
+        );
+        let row = attachment_of(&b, &dm, "Q3 report.txt").await.unwrap();
+        let copy = b.paths.received_dir.join("Admin").join("Q3 report.txt");
+        assert_eq!(row.received_path.as_deref(), Some(copy.to_str().unwrap()));
+        assert!(row.downloaded_ms.is_some() && row.copy_error.is_none());
+        assert_eq!(std::fs::read(&copy).unwrap(), report);
+        // The application's own copy is another file: the one peers are served from.
+        let own = std::path::PathBuf::from(row.local_path.clone().unwrap());
+        assert!(own.starts_with(&b.paths.attachments_dir) && own != copy);
+        std::fs::write(&copy, b"edited by the user").unwrap();
+        assert_eq!(std::fs::read(&own).unwrap(), report);
+        std::fs::write(&copy, &report).unwrap();
+        // The sender's own file is not a received file.
+        assert!(a.received_files().await.is_empty());
+        assert!(!a.paths.received_dir.exists());
+        assert_eq!(
+            a.dump_events(&dm).await.unwrap(),
+            b.dump_events(&dm).await.unwrap()
+        );
+
+        let list = b.received_files().await;
+        assert_eq!(list.len(), 1);
+        let f = &list[0];
+        assert_eq!(
+            (
+                f.sender_name.as_str(),
+                f.conversation_title.as_str(),
+                f.source.as_str()
+            ),
+            ("Admin", "Admin", "direct")
+        );
+        assert!(f.can_jump && !f.missing && !f.copy_missing && !f.is_program);
+        assert_eq!(f.location.as_deref(), Some(copy.to_str().unwrap()));
+
+        // Another file of the same name is numbered; the first is untouched.
+        let second = pattern(50_000, 9);
+        let sent2 = send(&a, &dm, work.path(), "Q3 report.txt", &second).await;
+        until("the second request", 10, || async {
+            b.messages(&dm, None, 10).await.unwrap().len() == 2
+        })
+        .await;
+        let id2 = b.messages(&dm, None, 10).await.unwrap()[1].attachments[0].attachment_id;
+        b.download_attachment(&sent2, &id2.to_hex()).await.unwrap();
+        let copy2 = b.paths.received_dir.join("Admin").join("Q3 report (2).txt");
+        wait_file(&copy2, &second).await;
+        until("recorded", 5, || async {
+            b.received_files().await.len() == 2
+        })
+        .await;
+        assert_eq!(std::fs::read(&copy).unwrap(), report);
+
+        // The user deletes a copy: listed as gone from the folder, and put back.
+        std::fs::remove_file(&copy).unwrap();
+        let gone = b
+            .received_files()
+            .await
+            .into_iter()
+            .find(|f| f.attachment.attachment_id == id)
+            .unwrap();
+        assert!(gone.copy_missing && !gone.missing);
+        assert_eq!(gone.location.as_deref(), Some(own.to_str().unwrap()));
+        b.restore_received(&sent, &id.to_hex()).await.unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), report);
+        // Both copies gone: missing, and fetched again from the sender.
+        std::fs::remove_file(&copy).unwrap();
+        std::fs::remove_file(&own).unwrap();
+        let gone = b
+            .received_files()
+            .await
+            .into_iter()
+            .find(|f| f.attachment.attachment_id == id)
+            .unwrap();
+        assert!(gone.missing && gone.location.is_none());
+        b.restore_received(&sent, &id.to_hex()).await.unwrap();
+        wait_file(&copy, &report).await;
+        wait_state(&b, &dm, "Q3 report.txt", "local", 5).await;
+        wait_answer(&a, &dm, "Q3 report.txt", "QPL002", "completed").await;
+
+        // The user chooses another folder: it applies to the next file only.
+        let mut prefs = b.config().await;
+        prefs.ui.download_dir = "relative/folder".into();
+        assert!(b.update_config(prefs.clone()).await.is_err());
+        let chosen = elsewhere.path().join("My downloads");
+        prefs.ui.download_dir = chosen.display().to_string();
+        // A personal preference: saved without an administrator session.
+        let stored = b.config().await;
+        let merged = crate::lock::merge_unprivileged(&stored, &crate::lock::redact_config(prefs))
+            .expect("the download folder is a personal preference");
+        b.update_config(merged).await.unwrap();
+        let info = b.received_dir().await;
+        assert!(info.custom);
+        assert_eq!(info.path, chosen.display().to_string());
+        assert_eq!(
+            info.default_path,
+            b.paths.received_dir.display().to_string()
+        );
+        let third = pattern(20_000, 5);
+        let sent3 = send(&a, &dm, work.path(), "notes.txt", &third).await;
+        wait_state(&b, &dm, "notes.txt", "remote", 10).await;
+        let id3 = attachment_of(&b, &dm, "notes.txt")
+            .await
+            .unwrap()
+            .attachment_id;
+        b.download_attachment(&sent3, &id3.to_hex()).await.unwrap();
+        let copy3 = chosen.join("Admin").join("notes.txt");
+        wait_file(&copy3, &third).await;
+        assert!(
+            copy.is_file() && copy2.is_file(),
+            "earlier files stay where they are"
+        );
+        assert!(!b
+            .paths
+            .received_dir
+            .join("Admin")
+            .join("notes.txt")
+            .exists());
+
+        // A folder that cannot be written (its parent is a file): the transfer
+        // completes all the same, the reason is kept, and the file is opened from
+        // the application's own store.
+        let blocker = elsewhere.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut prefs = b.config().await;
+        prefs.ui.download_dir = blocker.join("inside").display().to_string();
+        b.update_config(prefs).await.unwrap();
+        wait_answer(&a, &dm, "notes.txt", "QPL002", "completed").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        file_notices(&mut b_news);
+        let fourth = pattern(30_000, 6);
+        let sent4 = send(&a, &dm, work.path(), "minutes.txt", &fourth).await;
+        wait_state(&b, &dm, "minutes.txt", "remote", 10).await;
+        let id4 = attachment_of(&b, &dm, "minutes.txt")
+            .await
+            .unwrap()
+            .attachment_id;
+        b.download_attachment(&sent4, &id4.to_hex()).await.unwrap();
+        wait_state(&b, &dm, "minutes.txt", "local", 15).await;
+        wait_answer(&a, &dm, "minutes.txt", "QPL002", "completed").await;
+        let row4 = attachment_of(&b, &dm, "minutes.txt").await.unwrap();
+        assert!(row4.received_path.is_none());
+        assert!(
+            row4.copy_error
+                .as_deref()
+                .unwrap()
+                .contains("cannot create"),
+            "{:?}",
+            row4.copy_error
+        );
+        assert!(row4.downloaded_ms.is_some());
+        assert_eq!(
+            std::fs::read(row4.local_path.clone().unwrap()).unwrap(),
+            fourth
+        );
+        assert_eq!(
+            wait_notices(&mut b_news, 1).await,
+            vec!["Received minutes.txt"]
+        );
+        let listed = b
+            .received_files()
+            .await
+            .into_iter()
+            .find(|f| f.attachment.attachment_id == id4)
+            .unwrap();
+        assert!(!listed.missing && !listed.copy_missing);
+        assert_eq!(listed.location, row4.local_path);
+        assert!(b.restore_received(&sent4, &id4.to_hex()).await.is_err());
+
+        // Back to the default folder; with "Files" popups off, Do not disturb or a
+        // muted conversation, a finished transfer is quiet.
+        let mut prefs = b.config().await;
+        prefs.ui.download_dir = String::new();
+        prefs.ui.notify_files = false;
+        b.update_config(prefs).await.unwrap();
+        assert!(!b.received_dir().await.custom);
+        let fifth = pattern(10_000, 7);
+        let sent5 = send(&a, &dm, work.path(), "quiet.txt", &fifth).await;
+        wait_state(&b, &dm, "quiet.txt", "remote", 10).await;
+        let id5 = attachment_of(&b, &dm, "quiet.txt")
+            .await
+            .unwrap()
+            .attachment_id;
+        b.download_attachment(&sent5, &id5.to_hex()).await.unwrap();
+        wait_state(&b, &dm, "quiet.txt", "local", 15).await;
+        wait_file(
+            &b.paths.received_dir.join("Admin").join("quiet.txt"),
+            &fifth,
+        )
+        .await;
+        wait_answer(&a, &dm, "quiet.txt", "QPL002", "completed").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(file_notices(&mut b_news).is_empty());
+
+        // A message deleted for everyone takes its copy in Received Files with it,
+        // unless the user has changed that copy.
+        std::fs::write(&copy2, b"my own notes now").unwrap();
+        a.delete_message(&dm, &sent5).await.unwrap();
+        a.delete_message(&dm, &sent2).await.unwrap();
+        until("the unchanged copy is removed", 10, || async {
+            !b.paths
+                .received_dir
+                .join("Admin")
+                .join("quiet.txt")
+                .exists()
+        })
+        .await;
+        until("the list follows", 10, || async {
+            b.received_files().await.len() == 3
+        })
+        .await;
+        assert_eq!(std::fs::read(&copy2).unwrap(), b"my own notes now");
+
+        // All of it is still so after a restart.
+        let before: Vec<_> = b
+            .received_files()
+            .await
+            .into_iter()
+            .map(|f| {
+                (
+                    f.attachment.name,
+                    f.attachment.received_path,
+                    f.attachment.downloaded_ms,
+                )
+            })
+            .collect();
+        let b_paths = b.paths.clone();
+        b.shutdown().await;
+        drop(b);
+        let b = AppCore::start(b_paths).await.unwrap();
+        let after: Vec<_> = b
+            .received_files()
+            .await
+            .into_iter()
+            .map(|f| {
+                (
+                    f.attachment.name,
+                    f.attachment.received_path,
+                    f.attachment.downloaded_ms,
+                )
+            })
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(
+            attachment_of(&b, &dm, "Q3 report.txt").await.unwrap().state,
+            "local"
+        );
+        assert_eq!(
+            answers(&b, &dm, "minutes.txt").await,
+            vec![("QPL002".to_string(), "completed".to_string())]
+        );
+        assert!(!b.config().await.ui.notify_files);
+
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Stage 6: a transfer is paused (the partial file is kept, also across a
+    /// restart) and resumed from where it stopped; cancelled (the partial file is
+    /// discarded) and accepted again from the beginning; interrupted by the
+    /// application closing and retried. Every file ends with the right bytes.
+    #[tokio::test]
+    async fn a_transfer_is_paused_resumed_cancelled_and_interrupted() {
+        use std::sync::atomic::Ordering;
+        let (da, db, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let dm = a.open_dm("QPL002").await.unwrap();
+        const SIZE: usize = 6_000_000;
+        let slow = |core: &Arc<AppCore>| core.test_chunk_delay_ms.store(40, Ordering::Relaxed);
+        let running = |core: Arc<AppCore>| async move {
+            core.transfers()
+                .first()
+                .is_some_and(|t| t.state == "active" && t.done_bytes > 0)
+        };
+        // Accept as soon as the sender is reachable again (after a restart).
+        let accept = |core: Arc<AppCore>, message: String, file: String| async move {
+            for _ in 0..300 {
+                match core.download_attachment(&message, &file).await {
+                    Ok(()) => return,
+                    Err(e) if e.to_string().contains("reachable") => {
+                        tokio::time::sleep(Duration::from_millis(100)).await
+                    }
+                    Err(e) => panic!("{e:#}"),
+                }
+            }
+            panic!("the sender did not come back");
+        };
+
+        /* ---- pause, restart, resume ---- */
+        let first = pattern(SIZE, 11);
+        let m1 = send(&a, &dm, work.path(), "video.bin", &first).await;
+        wait_state(&b, &dm, "video.bin", "remote", 10).await;
+        let id1 = attachment_of(&b, &dm, "video.bin")
+            .await
+            .unwrap()
+            .attachment_id;
+        assert!(
+            b.pause_transfer(&id1.to_hex()).is_err(),
+            "nothing is running"
+        );
+        slow(&b);
+        b.download_attachment(&m1, &id1.to_hex()).await.unwrap();
+        assert_eq!(
+            attachment_of(&b, &dm, "video.bin").await.unwrap().state,
+            "downloading"
+        );
+        until("the transfer is running", 15, || running(b.clone())).await;
+        b.pause_transfer(&id1.to_hex()).unwrap();
+        wait_state(&b, &dm, "video.bin", "paused", 10).await;
+        assert!(b.transfers().is_empty());
+        let kept = b.blobs.part_len(&id1);
+        assert!(kept > 0 && kept < SIZE as u64, "{kept}");
+        assert_eq!(
+            attachment_of(&b, &dm, "video.bin")
+                .await
+                .unwrap()
+                .partial_bytes,
+            kept
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(b.blobs.part_len(&id1), kept, "nothing arrives while paused");
+        assert!(b.blobs.find(&id1).is_none());
+        // Pausing is not an answer: the sender reads "accepted" and goes on doing so.
+        wait_answer(&a, &dm, "video.bin", "QPL002", "accepted").await;
+
+        // Still paused after a restart, with the partial file.
+        let b_paths = b.paths.clone();
+        b.shutdown().await;
+        drop(b);
+        let b = AppCore::start(b_paths).await.unwrap();
+        let row = attachment_of(&b, &dm, "video.bin").await.unwrap();
+        assert_eq!((row.state.as_str(), row.partial_bytes), ("paused", kept));
+        assert_eq!(b.blobs.part_len(&id1), kept);
+
+        // Resumed: it continues from what was kept and ends as the right file.
+        slow(&b);
+        accept(b.clone(), m1.clone(), id1.to_hex()).await;
+        until("it continues from the partial file", 15, || async {
+            b.transfers().first().is_some_and(|t| t.done_bytes >= kept)
+        })
+        .await;
+        b.test_chunk_delay_ms.store(0, Ordering::Relaxed);
+        wait_state(&b, &dm, "video.bin", "local", 30).await;
+        wait_answer(&a, &dm, "video.bin", "QPL002", "completed").await;
+        let row = attachment_of(&b, &dm, "video.bin").await.unwrap();
+        assert_eq!(std::fs::read(row.local_path.unwrap()).unwrap(), first);
+        assert_eq!(std::fs::read(row.received_path.unwrap()).unwrap(), first);
+        assert_eq!(b.blobs.part_len(&id1), 0);
+
+        /* ---- cancel, accept again ---- */
+        let second = pattern(SIZE, 22);
+        let m2 = send(&a, &dm, work.path(), "backup.bin", &second).await;
+        wait_state(&b, &dm, "backup.bin", "remote", 10).await;
+        let id2 = attachment_of(&b, &dm, "backup.bin")
+            .await
+            .unwrap()
+            .attachment_id;
+        slow(&b);
+        b.download_attachment(&m2, &id2.to_hex()).await.unwrap();
+        until("the second transfer is running", 15, || running(b.clone())).await;
+        b.cancel_transfer(&id2.to_hex(), None).await.unwrap();
+        wait_state(&b, &dm, "backup.bin", "cancelled", 10).await;
+        assert_eq!(
+            b.blobs.part_len(&id2),
+            0,
+            "a cancelled transfer keeps nothing"
+        );
+        assert!(b.blobs.find(&id2).is_none());
+        assert!(b.transfers().is_empty());
+        wait_answer(&a, &dm, "backup.bin", "QPL002", "cancelled").await;
+        assert_eq!(b.received_files().await.len(), 1);
+        // A paused transfer can be cancelled too (it is not running then).
+        b.download_attachment(&m2, &id2.to_hex()).await.unwrap();
+        until("running again", 15, || running(b.clone())).await;
+        b.pause_transfer(&id2.to_hex()).unwrap();
+        wait_state(&b, &dm, "backup.bin", "paused", 10).await;
+        assert!(b.blobs.part_len(&id2) > 0);
+        b.cancel_transfer(&id2.to_hex(), Some(&m2)).await.unwrap();
+        assert_eq!(
+            attachment_of(&b, &dm, "backup.bin").await.unwrap().state,
+            "cancelled"
+        );
+        assert_eq!(b.blobs.part_len(&id2), 0);
+        // Accepted again: from the beginning, and whole.
+        b.test_chunk_delay_ms.store(0, Ordering::Relaxed);
+        b.download_attachment(&m2, &id2.to_hex()).await.unwrap();
+        wait_state(&b, &dm, "backup.bin", "local", 30).await;
+        let row = attachment_of(&b, &dm, "backup.bin").await.unwrap();
+        assert_eq!(std::fs::read(row.local_path.unwrap()).unwrap(), second);
+        wait_answer(&a, &dm, "backup.bin", "QPL002", "completed").await;
+
+        /* ---- the application closes in the middle, then a retry ---- */
+        let third = pattern(SIZE, 33);
+        let m3 = send(&a, &dm, work.path(), "archive.bin", &third).await;
+        wait_state(&b, &dm, "archive.bin", "remote", 10).await;
+        let id3 = attachment_of(&b, &dm, "archive.bin")
+            .await
+            .unwrap()
+            .attachment_id;
+        slow(&b);
+        b.download_attachment(&m3, &id3.to_hex()).await.unwrap();
+        until("the third transfer is running", 15, || running(b.clone())).await;
+        let b_paths = b.paths.clone();
+        b.shutdown().await;
+        drop(b);
+        let b = AppCore::start(b_paths).await.unwrap();
+        let row = attachment_of(&b, &dm, "archive.bin").await.unwrap();
+        assert_eq!(row.state, "interrupted");
+        assert!(row.transfer_error.is_some());
+        until("what had arrived is on disk", 5, || async {
+            b.blobs.part_len(&id3) > 0
+        })
+        .await;
+        assert!(b.blobs.part_len(&id3) < SIZE as u64);
+        assert!(b.blobs.find(&id3).is_none());
+        assert!(b.transfers().is_empty());
+        // The sender was told "accepted" once and is not told again by the retry.
+        wait_answer(&a, &dm, "archive.bin", "QPL002", "accepted").await;
+        let events = a.dump_events(&dm).await.unwrap().len();
+        accept(b.clone(), m3.clone(), id3.to_hex()).await;
+        wait_state(&b, &dm, "archive.bin", "local", 30).await;
+        let row = attachment_of(&b, &dm, "archive.bin").await.unwrap();
+        assert_eq!(std::fs::read(row.local_path.unwrap()).unwrap(), third);
+        assert!(row.transfer_error.is_none());
+        wait_answer(&a, &dm, "archive.bin", "QPL002", "completed").await;
+        assert_eq!(
+            a.dump_events(&dm).await.unwrap().len(),
+            events + 1,
+            "only the completion"
+        );
+        assert_eq!(b.received_files().await.len(), 3);
+
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Stage 6: a transfer whose bytes are not the file, or that the holder cannot
+    /// give whole, ends as failed; nothing is kept and nothing is copied to Received
+    /// Files; the sender is told; a retry with a good copy completes.
+    #[tokio::test]
+    async fn a_damaged_or_short_file_fails_and_is_never_copied() {
+        let (da, db, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let dm = a.open_dm("QPL002").await.unwrap();
+        let (mut a_news, mut b_news) = (a.bus().subscribe(), b.bus().subscribe());
+        let good = pattern(900_000, 4);
+        let sent = send(&a, &dm, work.path(), "contract.pdf", &good).await;
+        wait_state(&b, &dm, "contract.pdf", "remote", 10).await;
+        let id = attachment_of(&b, &dm, "contract.pdf")
+            .await
+            .unwrap()
+            .attachment_id;
+        let a_copy = attachment_of(&a, &dm, "contract.pdf")
+            .await
+            .unwrap()
+            .local_path
+            .unwrap();
+
+        // The sender's copy is damaged on disk, same size: every byte arrives and
+        // the SHA-256 of the whole does not match the message.
+        let mut damaged = good.clone();
+        damaged[123_456] ^= 0x01;
+        std::fs::write(&a_copy, &damaged).unwrap();
+        b.download_attachment(&sent, &id.to_hex()).await.unwrap();
+        wait_state(&b, &dm, "contract.pdf", "failed", 20).await;
+        let row = attachment_of(&b, &dm, "contract.pdf").await.unwrap();
+        assert!(
+            row.transfer_error.as_deref().unwrap().contains("checksum"),
+            "{:?}",
+            row.transfer_error
+        );
+        assert!(row.local_path.is_none() && row.received_path.is_none());
+        assert_eq!(row.downloaded_ms, None);
+        assert!(b.blobs.find(&id).is_none());
+        assert_eq!(b.blobs.part_len(&id), 0, "the wrong bytes are not kept");
+        assert!(!b.paths.received_dir.exists(), "nothing was copied");
+        assert!(b.received_files().await.is_empty());
+        assert!(b.open_attachment(&sent, &id.to_hex()).await.is_err());
+        wait_answer(&a, &dm, "contract.pdf", "QPL002", "failed").await;
+        assert_eq!(
+            wait_notices(&mut b_news, 1).await,
+            vec!["Could not receive contract.pdf"]
+        );
+        assert_eq!(
+            wait_notices(&mut a_news, 1).await,
+            vec!["Newbie could not receive contract.pdf"]
+        );
+
+        // The sender's copy is cut short: it is not served as if it were whole.
+        std::fs::write(&a_copy, &good[..500_000]).unwrap();
+        b.download_attachment(&sent, &id.to_hex()).await.unwrap();
+        wait_state(&b, &dm, "contract.pdf", "failed", 20).await;
+        assert!(b.blobs.find(&id).is_none());
+        assert!(!b.paths.received_dir.exists());
+        assert_eq!(
+            wait_notices(&mut b_news, 1).await.len(),
+            1,
+            "a new failure is news again"
+        );
+        wait_answer(&a, &dm, "contract.pdf", "QPL002", "failed").await;
+
+        // With the real file back, a retry completes and the copy is made.
+        std::fs::write(&a_copy, &good).unwrap();
+        b.download_attachment(&sent, &id.to_hex()).await.unwrap();
+        wait_state(&b, &dm, "contract.pdf", "local", 20).await;
+        wait_answer(&a, &dm, "contract.pdf", "QPL002", "completed").await;
+        let row = attachment_of(&b, &dm, "contract.pdf").await.unwrap();
+        assert!(row.transfer_error.is_none());
+        assert_eq!(std::fs::read(row.received_path.unwrap()).unwrap(), good);
+
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Stage 6: a picture waits for Accept like any file. It is accepted without
+    /// asking only when the user switched that on for this device, only within the
+    /// size the organization allows, and the sender learns of it the same way.
+    #[tokio::test]
+    async fn pictures_wait_for_accept_unless_the_user_allows_them() {
+        let (da, db, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let dm = a.open_dm("QPL002").await.unwrap();
+        let picture = |name: &str, shade: u8| {
+            let path = work.path().join(name);
+            image::RgbImage::from_fn(320, 200, |x, y| {
+                image::Rgb([(x % 256) as u8, (y % 256) as u8, shade])
+            })
+            .save(&path)
+            .unwrap();
+            path.display().to_string()
+        };
+
+        // An installation from before the switch existed has it off as well.
+        let old: crate::config::UiConfig =
+            serde_json::from_str(r#"{"theme":"dark","notify_files":true}"#).unwrap();
+        assert!(!old.auto_accept_images && old.download_dir.is_empty());
+
+        // Off (the default): the preview is shown, the picture is not fetched.
+        a.send_file(&dm, &picture("one.png", 10), "").await.unwrap();
+        wait_state(&b, &dm, "one.png", "remote", 10).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let one = attachment_of(&b, &dm, "one.png").await.unwrap();
+        assert_eq!(one.state, "remote");
+        assert!(one.thumb.is_some());
+        assert!(b.blobs.find(&one.attachment_id).is_none());
+        assert_eq!(b.blobs.part_len(&one.attachment_id), 0);
+        assert!(answers(&a, &dm, "one.png").await.is_empty());
+
+        // The user declines it, and then switches pictures on.
+        b.decline_attachment(&one.message_id.to_string(), &one.attachment_id.to_hex())
+            .await
+            .unwrap();
+        // Switched on: the next picture comes by itself, and the sender is told.
+        let mut prefs = b.config().await;
+        prefs.ui.auto_accept_images = true;
+        b.update_config(prefs).await.unwrap();
+        a.send_file(&dm, &picture("two.png", 20), "").await.unwrap();
+        wait_state(&b, &dm, "two.png", "local", 20).await;
+        wait_answer(&a, &dm, "two.png", "QPL002", "completed").await;
+        assert!(b.paths.received_dir.join("Admin").join("two.png").is_file());
+        // The picture the user declined is not fetched behind their back.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            attachment_of(&b, &dm, "one.png").await.unwrap().state,
+            "declined"
+        );
+
+        // The organization allows none: the switch does not go past that.
+        a.admin_publish_policy(qtonz_identity::documents::PolicyBundle {
+            auto_download_mb: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        until("B has the policy", 15, || async {
+            b.current_policy().await.auto_download_mb == 0
+        })
+        .await;
+        a.send_file(&dm, &picture("four.png", 40), "")
+            .await
+            .unwrap();
+        wait_state(&b, &dm, "four.png", "remote", 10).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            attachment_of(&b, &dm, "four.png").await.unwrap().state,
+            "remote"
+        );
+        assert_eq!(
+            attachment_of(&b, &dm, "one.png").await.unwrap().state,
+            "declined"
+        );
+
+        a.shutdown().await;
+        b.shutdown().await;
     }
 
     /// Phase 10 on one host with three devices: a policy published while one device
@@ -4755,7 +5536,17 @@ mod tests {
             .attachments
             .iter()
             .all(|x| x.state == "local"));
-        // The picture comes by itself, with its preview; the documents wait.
+        // Nothing comes by itself: the picture waits for Accept like the documents,
+        // with its preview already there.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        for name in names {
+            assert_eq!(attachment_of(&b, &id, name).await.unwrap().state, "remote");
+        }
+        let pic = attachment_of(&b, &id, "floor-plan.png").await.unwrap();
+        assert!(pic.thumb.is_some());
+        b.download_attachment(&id, &pic.attachment_id.to_hex())
+            .await
+            .unwrap();
         wait_state(&b, &id, "floor-plan.png", "local", 20).await;
         let pic = attachment_of(&b, &id, "floor-plan.png").await.unwrap();
         assert_eq!((pic.width, pic.height), (Some(640), Some(480)));

@@ -2,8 +2,8 @@ use crate::state::CoreState;
 use qtonz_core::api::messaging::{
     AttachmentRow, BackupInfo, BroadcastStatus, BroadcastView, ConversationView,
     CreateChannelRequest, CreateGroupRequest, DeletionStatus, ForwardOutcome, GroupInfo,
-    GroupNotice, GroupPermissionsView, MessageRow, NotificationView, OwnPresence, SavedRow,
-    SearchHit, SendBroadcastRequest, SyncStatus, TransferView,
+    GroupNotice, GroupPermissionsView, MessageRow, NotificationView, OwnPresence, ReceivedDirInfo,
+    ReceivedFileView, SavedRow, SearchHit, SendBroadcastRequest, SyncStatus, TransferView,
 };
 use tauri::State;
 
@@ -143,7 +143,8 @@ pub async fn files_send(
         .map_err(err)
 }
 
-/// Start (or resume) fetching an attachment. Progress arrives as `transfers_changed`.
+/// Accept a file: start fetching it. Also continues a paused or interrupted
+/// transfer and tries a failed one again. Progress arrives as `transfers_changed`.
 #[tauri::command]
 pub async fn files_download(
     state: State<'_, CoreState>,
@@ -157,12 +158,72 @@ pub async fn files_download(
         .map_err(err)
 }
 
+/// Decline a file on this computer; the sender is told. It can still be accepted.
+#[tauri::command]
+pub async fn files_decline(
+    state: State<'_, CoreState>,
+    message_id: String,
+    attachment_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .decline_attachment(&message_id, &attachment_id)
+        .await
+        .map_err(err)
+}
+
+/// Pause a running transfer; what has arrived is kept for `files_download`.
+#[tauri::command]
+pub async fn files_pause(state: State<'_, CoreState>, attachment_id: String) -> Result<(), String> {
+    state.0.pause_transfer(&attachment_id).map_err(err)
+}
+
+/// Cancel a transfer and discard what has arrived. `message_id` names the message
+/// for a transfer that is not running (paused, interrupted, failed).
 #[tauri::command]
 pub async fn files_cancel(
     state: State<'_, CoreState>,
     attachment_id: String,
+    message_id: Option<String>,
 ) -> Result<(), String> {
-    state.0.cancel_transfer(&attachment_id).map_err(err)
+    state
+        .0
+        .cancel_transfer(&attachment_id, message_id.as_deref())
+        .await
+        .map_err(err)
+}
+
+/// Every file received on this computer, the most recently downloaded first.
+#[tauri::command]
+pub async fn files_received(state: State<'_, CoreState>) -> Result<Vec<ReceivedFileView>, String> {
+    Ok(state.0.received_files().await)
+}
+
+/// Where received files are placed, and whether that is the user's own choice.
+#[tauri::command]
+pub async fn files_received_dir(state: State<'_, CoreState>) -> Result<ReceivedDirInfo, String> {
+    Ok(state.0.received_dir().await)
+}
+
+/// Open the folder of received files in the file manager.
+#[tauri::command]
+pub async fn files_open_received_folder(state: State<'_, CoreState>) -> Result<(), String> {
+    state.0.open_received_folder().await.map_err(err)
+}
+
+/// "Download again": put the copy back into Received Files, from this computer's
+/// own store or, when the file is no longer here, from someone who has it.
+#[tauri::command]
+pub async fn files_restore_received(
+    state: State<'_, CoreState>,
+    message_id: String,
+    attachment_id: String,
+) -> Result<(), String> {
+    state
+        .0
+        .restore_received(&message_id, &attachment_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -170,7 +231,8 @@ pub async fn files_transfers(state: State<'_, CoreState>) -> Result<Vec<Transfer
     Ok(state.0.transfers())
 }
 
-/// Open with the default application. Refused for programs and scripts.
+/// Open with the default application: the user's copy in Received Files when there
+/// is one, otherwise the application's own. Refused for programs and scripts.
 #[tauri::command]
 pub async fn files_open(
     state: State<'_, CoreState>,

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { EditHistoryDialog } from "./EditHistory";
 import { UNKNOWN_EMPLOYEE } from "../../lib/format";
-import { ArrowDown, BellOff, BellRing, MailOpen, MoreVertical, Pin, PinOff, Trash2, Users } from "lucide-react";
+import { ArrowDown, BellOff, BellRing, Download, MailOpen, MoreVertical, Pin, PinOff, Trash2, Users } from "lucide-react";
 import { api, errorMessage } from "../../lib/ipc";
 import { dayKey, formatDay, plural } from "../../lib/format";
 import type { ConversationView, GroupNotice, MessageRow } from "../../lib/types";
@@ -17,6 +17,7 @@ import { MessageMenu } from "./MessageMenu";
 import { ForwardDialog } from "./ForwardDialog";
 import { forwardedLabel, messageCopyText, messageMenu, textToCopy } from "../../lib/messageMenu";
 import type { MessageMenuItem } from "../../lib/messageMenu";
+import { pendingSummary } from "../../lib/fileTransfer";
 
 /** Messages of one sender closer together than this are drawn as a group. */
 const GROUP_GAP_MS = 5 * 60_000;
@@ -146,6 +147,27 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
     (employeeId: string) => (employeeId === me ? "You" : realNameOf(employeeId)),
     [realNameOf, me],
   );
+
+  // Everybody else in the conversation: whose answers a file sent here waits for.
+  const recipients = useMemo(
+    () =>
+      isNotes
+        ? []
+        : (isGroup && group ? group.members.map((m) => m.employee_id) : conversation.members).filter((m) => m !== me),
+    [isNotes, isGroup, group, conversation.members, me],
+  );
+  // Files other people offered here that nobody has answered on this computer.
+  const pendingFiles = useMemo(
+    () =>
+      messages
+        .filter((m) => m.deleted_ms == null && m.sender_employee !== me)
+        .flatMap((m) => m.attachments.filter((a) => a.state === "remote").map((a) => ({ a, sender: m.sender_employee }))),
+    [messages, me],
+  );
+  const acceptAll = () => {
+    for (const { a } of pendingFiles)
+      void api.files.download(a.message_id, a.attachment_id).catch((e) => setError(errorMessage(e)));
+  };
 
   // A different conversation: forget per-conversation UI state, start at the bottom.
   useEffect(() => {
@@ -630,6 +652,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
                   readByOthers={isNotes ? 0 : conversation.read_by_others}
                   notes={isNotes}
                   canReply={closed == null}
+                  recipients={recipients}
                   nameOf={nameOf}
                   realNameOf={realNameOf}
                   senderName={isMulti && !mine && !compact ? realNameOf(m.sender_employee) : undefined}
@@ -679,6 +702,29 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
               </span>
             )}
           </button>
+        )}
+
+        {/* Several requests waiting: one button for all of them. Each keeps its own. */}
+        {pendingFiles.length > 1 && (
+          <div className="px-4 pt-2" data-testid="pending-files">
+            <div className="rounded-xl glass-2 px-3 py-2 flex items-center gap-2 text-[12.5px]">
+              <Download size={15} className="shrink-0 text-brand-500" />
+              <span className="flex-1 min-w-0 truncate">
+                {pendingSummary(
+                  pendingFiles.map((p) => p.sender),
+                  realNameOf,
+                )}
+                <span className="text-faint"> · nothing is fetched until you accept</span>
+              </span>
+              <button
+                type="button"
+                onClick={acceptAll}
+                className="h-7 px-2.5 rounded-lg bg-brand-500 text-white text-[12px] font-medium hover:bg-brand-600"
+              >
+                Accept all {pendingFiles.length}
+              </button>
+            </div>
+          </div>
         )}
 
         {closed ? (

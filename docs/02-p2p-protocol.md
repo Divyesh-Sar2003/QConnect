@@ -2,7 +2,7 @@
 
 **Document:** 02 of 07 (Phase 1 deliverable)
 **Protocol name:** QCP — Qtonz Connect Protocol
-**Protocol version:** 3 (since enhancement E4b, 2026-11-21; see §13)
+**Protocol version:** 5 (since round H stage 6, 2026-12-12; see §13)
 **Status:** DRAFT — awaiting approval
 
 ---
@@ -174,6 +174,7 @@ Validation on receipt (all must pass or the event is rejected and audited):
 | 5 | `ReactionRemoved` | `{message_id, emoji}` | |
 | 6 | `ReadMarker` | `{up_to_lamport}` | read receipt: "this employee read everything ≤ lamport"; one row per (conversation, employee) kept, max wins |
 | 7 | `Starred` / 8 `Unstarred` | `{message_id}` | **local-only** events (seq space `local`, never synced) |
+| 9 | `FileResponse` | `{message_id, attachment_id, status (1 accepted, 2 declined, 3 completed, 4 failed, 5 cancelled)}` | protocol version 5. A recipient's answer to a file a message offers. The author must be a member of the conversation and not the sender of that message; the message must be in that conversation and carry that file. Per (file, message, employee) the answer with the highest `(lamport, created_ms, id)` stands. Never counted as a message or as unread. Not accepted in a broadcast. |
 | 10 | `GroupCreated` | `{name, description, image_sha256?, creator, members[], admins[], permissions}` | signed by creator; creator is first admin |
 | 11 | `GroupUpdated` | `{name?, description?, image_sha256?, permissions?}` | admin only |
 | 12 | `MemberAdded` | `{employee_id, added_by}` | admin only (or anyone if permissions.allow_member_invite) |
@@ -423,4 +424,6 @@ Each device stores the highest valid version of each kind and forwards it to eve
 | 1 | Phases 1-12. |
 | 2 | Event kind 30 (`BroadcastCreated`). The version had to change because an event kind is not an unknown key: a version 1 build cannot decode an `EVENTS` frame that contains kind 30, stores nothing from it and never acknowledges it (test `a_batch_with_an_unknown_event_kind_is_refused_whole`). All devices of an organization are therefore updated together. |
 | 3 | Event kind 31 (`ChannelCreated`), for the same reason. No version 2 build was installed outside development. The directory snapshot gained the optional field `channel_grants`; that alone would not have needed a new version (a missing field means nobody is granted). |
+| 4 | The modules of doc 09: the `NameChanges` frame and the employee record's `name_revision`. |
+| 5 | Event kind 9 (`FileResponse`), for the same reason as 2 and 3 (doc 11 §6). Every computer of the organization is updated together: a version 4 build and a version 5 build refuse each other's connections. |
  Future minor extensions use `capabilities[]` strings and CBOR unknown-key tolerance, so a protocol bump is reserved for incompatible framing changes.

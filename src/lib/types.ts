@@ -95,6 +95,13 @@ export interface UiConfig {
   notify_channels: boolean;
   notify_broadcasts: boolean;
   notify_files: boolean;
+  /**
+   * Accept pictures without asking, up to the size the organization allows and
+   * never a program. Off unless the user switches it on.
+   */
+  auto_accept_images: boolean;
+  /** Folder the user chose for received files; empty: Documents/Received Files. */
+  download_dir: string;
 }
 
 export interface LoggingConfig {
@@ -614,6 +621,8 @@ export type CoreEvent =
   | { type: "typing"; data: { conversation_id: string; employee_id: string; typing: boolean } }
   | { type: "presence_changed"; data: OwnPresence }
   | { type: "transfers_changed"; data: TransferView[] }
+  /** News about a file for the popup; the shell shows it, the page ignores it. */
+  | { type: "file_notice"; data: NotificationContent }
   /** `new`: created by this change; `sound`: whether a sound is due for it. */
   | { type: "settings_lock"; data: SettingsLockStatus }
   | { type: "notifications_changed"; data: { unread: number; new: number; sound: boolean } };
@@ -1074,7 +1083,31 @@ export interface ImportOrgKeyRequest {
 /* ---- Phase 9: files ---- */
 
 /** `remote`: only the description is here · `downloading` · `local`: on this computer, verified · `failed`. */
-export type AttachmentState = "remote" | "downloading" | "local" | "failed";
+/**
+ * Where a file stands on this computer (docs/11 §6): `remote` waits for Accept;
+ * `declined`; `downloading` (accepted: waiting for a slot or being transferred);
+ * `paused` and `interrupted` keep what has arrived; `cancelled` discarded it;
+ * `failed`; `local` is here and verified.
+ */
+export type AttachmentState =
+  | "remote"
+  | "declined"
+  | "downloading"
+  | "paused"
+  | "interrupted"
+  | "cancelled"
+  | "failed"
+  | "local";
+
+export type FileResponseStatus = "accepted" | "declined" | "completed" | "failed" | "cancelled";
+
+/** What one recipient answered about a file, as known to this computer. */
+export interface FileResponseRow {
+  employee_id: string;
+  status: FileResponseStatus;
+  /** When they answered, by the clock of their computer. */
+  created_ms: number;
+}
 
 export interface AttachmentRow {
   /** SHA-256 of the file, hex. */
@@ -1094,6 +1127,44 @@ export interface AttachmentRow {
   thumb: string | null;
   state: AttachmentState;
   local_path: string | null;
+  /** The user's copy in Received Files, if one was made. */
+  received_path: string | null;
+  /** When the verified download finished here; null for a file this computer sent. */
+  downloaded_ms: number | null;
+  /** Why the copy into Received Files could not be made (the file itself is here). */
+  copy_error: string | null;
+  /** Why the last attempt failed or was interrupted. */
+  transfer_error: string | null;
+  /** Bytes kept from a transfer that stopped (paused, interrupted, failed). */
+  partial_bytes: number;
+  /** What the recipients answered. */
+  responses: FileResponseRow[];
+}
+
+/** A file this computer received, as the Received Files screen lists it. */
+export interface ReceivedFileView extends AttachmentRow {
+  sender_name: string;
+  /** The person, group or channel it came in; "Notes to Self"; "Broadcast". */
+  conversation_title: string;
+  source: MessageSource;
+  /** Neither the copy in Received Files nor the application's own is on disk. */
+  missing: boolean;
+  /** The copy in Received Files is gone while the application still holds the file. */
+  copy_missing: boolean;
+  /** Where "Show in folder" leads; null when `missing`. */
+  location: string | null;
+  /** The message is still shown in its conversation on this computer. */
+  can_jump: boolean;
+  is_program: boolean;
+}
+
+/** Where received files are placed. */
+export interface ReceivedDirInfo {
+  path: string;
+  /** `Received Files` in the operating system's Documents folder. */
+  default_path: string;
+  /** The user chose a folder of their own. */
+  custom: boolean;
 }
 
 export interface TransferView {
@@ -1104,7 +1175,7 @@ export interface TransferView {
   total_bytes: number;
   done_bytes: number;
   state: "queued" | "active";
-  /** Measured rate; transfers are not throttled. */
+  /** Measured rate, smoothed; 0 until the first sample. Transfers are not throttled. */
   bytes_per_sec: number;
 }
 

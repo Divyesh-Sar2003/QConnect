@@ -1271,9 +1271,13 @@ async fn run() -> Result<()> {
                         code = 0;
                         break;
                     }
-                    Some(a) if a.state == "failed" && started => {
+                    Some(a) if (a.state == "failed" || a.state == "interrupted") && started => {
                         eprintln!(
-                            "download failed (no reachable device could provide a matching file)"
+                            "download {}: {}",
+                            a.state,
+                            a.transfer_error
+                                .as_deref()
+                                .unwrap_or("no reachable device could provide a matching file")
                         );
                         code = 2;
                         break;

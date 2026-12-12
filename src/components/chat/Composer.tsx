@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { CornerUpLeft, Paperclip, Pencil, SendHorizontal, Smile, X } from "lucide-react";
+import { CornerUpLeft, Loader2, Paperclip, Pencil, SendHorizontal, Smile, X } from "lucide-react";
+import { STAGE_LABEL, fileStage } from "../../lib/fileTransfer";
 import { api, errorMessage } from "../../lib/ipc";
 import type { GroupMemberView, MessageRow } from "../../lib/types";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -54,6 +55,11 @@ export function Composer({
   const [picker, setPicker] = useState(false);
   /** Paths of files waiting to be sent with the next Enter. */
   const [files, setFiles] = useState<string[]>([]);
+  /**
+   * The file being copied and checked before its message exists ("Preparing").
+   * The core does that work off the window's thread; this only says so.
+   */
+  const [preparing, setPreparing] = useState<string | null>(null);
   /** Files are being dragged over the window. */
   const [dragging, setDragging] = useState(false);
   const [caret, setCaret] = useState(0);
@@ -182,6 +188,7 @@ export function Composer({
       if (files.length && !editing) {
         // The text goes with the first file as its caption.
         for (const [i, path] of files.entries()) {
+          setPreparing(path);
           await api.files.send(conversationId, path, i === 0 ? value : "");
           setFiles((cur) => cur.filter((p) => p !== path));
         }
@@ -202,6 +209,7 @@ export function Composer({
     } catch (e) {
       setError(errorMessage(e));
     } finally {
+      setPreparing(null);
       setBusy(false);
       area.current?.focus();
     }
@@ -282,16 +290,28 @@ export function Composer({
               title={p}
               className="max-w-[260px] flex items-center gap-1.5 rounded-lg glass-2 pl-2.5 pr-1 py-1 text-[12.5px]"
             >
-              <Paperclip size={13} className="text-brand-500 shrink-0" />
+              {preparing === p ? (
+                <Loader2 size={13} className="text-brand-500 shrink-0 animate-spin" />
+              ) : (
+                <Paperclip size={13} className="text-brand-500 shrink-0" />
+              )}
               <span className="truncate">{p.split(/[\\/]/).pop()}</span>
-              <button
-                type="button"
-                title="Remove"
-                onClick={() => setFiles((cur) => cur.filter((x) => x !== p))}
-                className="h-5 w-5 rounded grid place-items-center text-muted hover:bg-[var(--surface-2)]"
-              >
-                <X size={12} />
-              </button>
+              {preparing === p ? (
+                // Copied into the application's store and hashed; a large file takes a while.
+                <span className="shrink-0 pr-1.5 text-[11.5px] text-muted" data-file-stage={fileStage({ mine: true, preparing: true })}>
+                  {STAGE_LABEL[fileStage({ mine: true, preparing: true })]}…
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  title="Remove"
+                  disabled={busy}
+                  onClick={() => setFiles((cur) => cur.filter((x) => x !== p))}
+                  className="h-5 w-5 rounded grid place-items-center text-muted hover:bg-[var(--surface-2)] disabled:opacity-40"
+                >
+                  <X size={12} />
+                </button>
+              )}
             </span>
           ))}
         </div>

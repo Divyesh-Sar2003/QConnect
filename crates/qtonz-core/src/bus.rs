@@ -60,6 +60,10 @@ pub enum CoreEvent {
         /// Whether a sound is due for it (the preference is on, not Do not disturb).
         sound: bool,
     },
+    /// News about a file for the desktop shell to announce (`docs/11` §6): a
+    /// transfer finished or failed on this device, or the other person of a direct
+    /// conversation declined a file. Already filtered by the user's preferences.
+    FileNotice(crate::api::messaging::NotificationContent),
 }
 
 #[derive(Clone)]

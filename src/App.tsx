@@ -19,6 +19,7 @@ import { useChatStore } from "./stores/chat";
 import { useBroadcastStore } from "./stores/broadcasts";
 import { BroadcastsView } from "./views/BroadcastsView";
 import { NotificationsView } from "./views/NotificationsView";
+import { FilesView } from "./views/FilesView";
 import { useNotificationStore } from "./stores/notifications";
 import { StartupScreen } from "./views/StartupScreen";
 import { WifiOff } from "lucide-react";
@@ -111,6 +112,7 @@ function MainApp() {
               <Route path="/messages/:filter" element={<MessagesView />} />
               <Route path="/broadcasts" element={<BroadcastsView />} />
               <Route path="/notifications" element={<NotificationsView />} />
+              <Route path="/files" element={<FilesView />} />
               <Route path="/employees" element={<ActiveEmployeesView />} />
               <Route path="/departments" element={<Navigate to="/employees" replace />} />
               {/* Network configuration and administration: the Admin application only. */}

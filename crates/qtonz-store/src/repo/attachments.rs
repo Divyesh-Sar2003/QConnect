@@ -1,8 +1,18 @@
 //! `attachments` — the files named by messages. One row per (file, message); the
 //! bytes live in the content-addressed attachment directory, not in the database.
 //!
-//! States: `remote` (only the metadata is here), `downloading`, `local` (the file is
-//! on this device and verified), `failed` (the last attempt did not succeed).
+//! States (`docs/11` §6):
+//!
+//! | State | Meaning on this device |
+//! |---|---|
+//! | `remote` | only the description is here: waiting for this device to accept |
+//! | `declined` | the user declined it here (it can still be accepted) |
+//! | `downloading` | accepted: waiting for a free slot, or being transferred |
+//! | `paused` | the user paused the transfer; the partial file is kept |
+//! | `interrupted` | the transfer stopped by itself (connection lost, application closed); the partial file is kept |
+//! | `cancelled` | the user cancelled; the partial file was discarded |
+//! | `failed` | the last attempt did not produce a file that matches |
+//! | `local` | the file is on this device and verified |
 
 use crate::error::StoreError;
 use base64::Engine;
@@ -12,7 +22,11 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub const REMOTE: &str = "remote";
+pub const DECLINED: &str = "declined";
 pub const DOWNLOADING: &str = "downloading";
+pub const PAUSED: &str = "paused";
+pub const INTERRUPTED: &str = "interrupted";
+pub const CANCELLED: &str = "cancelled";
 pub const LOCAL: &str = "local";
 pub const FAILED: &str = "failed";
 
@@ -61,6 +75,18 @@ pub fn insert(conn: &Connection, a: &NewAttachment<'_>) -> Result<(), StoreError
     Ok(())
 }
 
+/// What one recipient answered about a file (`FileResponse`, `docs/11` §6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FileResponseRow {
+    pub employee_id: String,
+    /// `accepted` | `declined` | `completed` | `failed` | `cancelled`
+    pub status: String,
+    /// When they answered, by the clock of their device.
+    #[ts(type = "number")]
+    pub created_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AttachmentRow {
@@ -82,12 +108,28 @@ pub struct AttachmentRow {
     pub height: Option<u32>,
     /// Small JPEG preview from the sender as a `data:` URL, if any.
     pub thumb: Option<String>,
-    /// `remote` | `downloading` | `local` | `failed`
+    /// `remote` | `declined` | `downloading` | `paused` | `interrupted` |
+    /// `cancelled` | `failed` | `local`
     pub state: String,
     pub local_path: Option<String>,
+    /// The user's copy in Received Files, if one was made.
+    pub received_path: Option<String>,
+    /// When the verified download finished here. `None` for a file this device sent.
+    #[ts(type = "number | null")]
+    pub downloaded_ms: Option<i64>,
+    /// Why the copy into Received Files could not be made (the file itself is here).
+    pub copy_error: Option<String>,
+    /// Why the last attempt failed or was interrupted.
+    pub transfer_error: Option<String>,
+    /// Bytes kept from a transfer that stopped (paused, interrupted, failed).
+    #[ts(type = "number")]
+    pub partial_bytes: u64,
+    /// What the recipients answered, as known to this device.
+    pub responses: Vec<FileResponseRow>,
 }
 
-const COLS: &str = "attachment_id, message_id, conversation_id, name, size, mime, mime_sniffed, width, height, thumb, state, local_path";
+/// The columns of [`map`], each with the table alias `a.`.
+const COLS: &str = "a.attachment_id, a.message_id, a.conversation_id, a.name, a.size, a.mime, a.mime_sniffed, a.width, a.height, a.thumb, a.state, a.local_path, a.received_path, a.downloaded_ms, a.copy_error, a.transfer_error, a.partial_bytes";
 
 fn map(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow> {
     let thumb: Option<Vec<u8>> = r.get(9)?;
@@ -109,15 +151,34 @@ fn map(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow> {
         }),
         state: r.get(10)?,
         local_path: r.get(11)?,
+        received_path: r.get(12)?,
+        downloaded_ms: r.get(13)?,
+        copy_error: r.get(14)?,
+        transfer_error: r.get(15)?,
+        partial_bytes: r.get::<_, i64>(16)?.max(0) as u64,
+        responses: Vec::new(),
     })
 }
 
+fn with_responses(
+    conn: &Connection,
+    mut rows: Vec<AttachmentRow>,
+) -> Result<Vec<AttachmentRow>, StoreError> {
+    for r in &mut rows {
+        r.responses = responses(conn, &r.attachment_id, &r.message_id)?;
+    }
+    Ok(rows)
+}
+
 pub fn for_message(conn: &Connection, message: &EventId) -> Result<Vec<AttachmentRow>, StoreError> {
-    let mut st = conn.prepare_cached(&format!(
-        "SELECT {COLS} FROM attachments WHERE message_id = ?1 ORDER BY rowid"
-    ))?;
-    let rows = st.query_map(params![message], map)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let rows = {
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT {COLS} FROM attachments a WHERE a.message_id = ?1 ORDER BY a.rowid"
+        ))?;
+        let rows = st.query_map(params![message], map)?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    with_responses(conn, rows)
 }
 
 pub fn get(
@@ -125,13 +186,16 @@ pub fn get(
     attachment: &ContentHash,
     message: &EventId,
 ) -> Result<Option<AttachmentRow>, StoreError> {
-    Ok(conn
+    let row = conn
         .query_row(
-            &format!("SELECT {COLS} FROM attachments WHERE attachment_id = ?1 AND message_id = ?2"),
+            &format!(
+                "SELECT {COLS} FROM attachments a WHERE a.attachment_id = ?1 AND a.message_id = ?2"
+            ),
             params![attachment, message],
             map,
         )
-        .optional()?)
+        .optional()?;
+    Ok(with_responses(conn, row.into_iter().collect())?.pop())
 }
 
 /// What a holder needs to answer a request: the file must be named by a message of
@@ -181,7 +245,8 @@ pub fn set_local(
     now_ms: i64,
 ) -> Result<(), StoreError> {
     conn.execute(
-        "UPDATE attachments SET state = 'local', local_path = ?2, mime_sniffed = ?3, verified_ms = ?4 WHERE attachment_id = ?1",
+        "UPDATE attachments SET state = 'local', local_path = ?2, mime_sniffed = ?3, verified_ms = ?4,
+                transfer_error = NULL, partial_bytes = 0 WHERE attachment_id = ?1",
         params![attachment, path, mime_sniffed, now_ms],
     )?;
     Ok(())
@@ -200,10 +265,31 @@ pub fn set_state(
     Ok(())
 }
 
-/// After a restart nothing is downloading any more; partial files stay for a resume.
+/// A transfer stopped without a file: record how (`paused`, `interrupted`,
+/// `cancelled`, `failed`), why, and how much of the partial file is kept.
+pub fn stop(
+    conn: &Connection,
+    attachment: &ContentHash,
+    state: &str,
+    error: Option<&str>,
+    partial_bytes: u64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE attachments SET state = ?2, transfer_error = ?3, partial_bytes = ?4
+         WHERE attachment_id = ?1 AND state != 'local'",
+        params![attachment, state, error, partial_bytes as i64],
+    )?;
+    Ok(())
+}
+
+/// After a restart nothing is downloading any more: what was on its way shows as
+/// interrupted, and its partial file stays for a resume. A paused transfer stays
+/// paused.
 pub fn reset_interrupted(conn: &Connection) -> Result<usize, StoreError> {
     Ok(conn.execute(
-        "UPDATE attachments SET state = 'remote' WHERE state = 'downloading'",
+        "UPDATE attachments SET state = 'interrupted',
+                transfer_error = 'The application was closed during the transfer'
+         WHERE state = 'downloading'",
         [],
     )?)
 }
@@ -215,6 +301,37 @@ pub fn forget_local(conn: &Connection, attachment: &ContentHash) -> Result<(), S
         params![attachment],
     )?;
     Ok(())
+}
+
+/// The download of (file, message) finished at `now_ms`; `path` is the user's copy
+/// in Received Files, or `None` with the reason in `error` when it could not be made.
+pub fn set_received(
+    conn: &Connection,
+    attachment: &ContentHash,
+    message: &EventId,
+    path: Option<&str>,
+    error: Option<&str>,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE attachments SET received_path = ?3, copy_error = ?4, downloaded_ms = COALESCE(downloaded_ms, ?5)
+         WHERE attachment_id = ?1 AND message_id = ?2",
+        params![attachment, message, path, error, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Every copy in Received Files that was made of a file (one per message it was
+/// downloaded through).
+pub fn received_paths(
+    conn: &Connection,
+    attachment: &ContentHash,
+) -> Result<Vec<String>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT received_path FROM attachments WHERE attachment_id = ?1 AND received_path IS NOT NULL",
+    )?;
+    let rows = st.query_map(params![attachment], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Files on this device that no live message names any more: every message that
@@ -239,15 +356,163 @@ pub fn for_conversation(
     conv: &ConversationId,
     limit: u32,
 ) -> Result<Vec<AttachmentRow>, StoreError> {
-    let mut st = conn.prepare_cached(
-        "SELECT a.attachment_id, a.message_id, a.conversation_id, a.name, a.size, a.mime, a.mime_sniffed, a.width, a.height, a.thumb, a.state, a.local_path
-         FROM attachments a JOIN messages m ON m.message_id = a.message_id
-         WHERE a.conversation_id = ?1 AND m.deleted_ms IS NULL
-           AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)
-         ORDER BY m.lamport DESC, a.rowid LIMIT ?2",
+    let rows = {
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT {COLS}
+             FROM attachments a JOIN messages m ON m.message_id = a.message_id
+             WHERE a.conversation_id = ?1 AND m.deleted_ms IS NULL
+               AND NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)
+             ORDER BY m.lamport DESC, a.rowid LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![conv, limit], map)?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    with_responses(conn, rows)
+}
+
+/// A file this device downloaded, with what the Received Files screen says about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedRow {
+    pub attachment: AttachmentRow,
+    pub sender_employee: String,
+    /// `dm` | `group` | `channel` | `notes` | a broadcast kind.
+    pub conversation_kind: String,
+    pub conversation_title: Option<String>,
+    /// The message is still shown in its conversation on this device.
+    pub message_visible: bool,
+}
+
+/// Every file downloaded on this device whose message has not been deleted for
+/// everyone, the most recently downloaded first.
+pub fn received(conn: &Connection, limit: u32) -> Result<Vec<ReceivedRow>, StoreError> {
+    let rows = {
+        let mut st = conn.prepare(&format!(
+            "SELECT {COLS}, m.sender_employee, c.kind, c.title,
+                    NOT EXISTS (SELECT 1 FROM hidden_messages h WHERE h.message_id = m.message_id)
+             FROM attachments a
+             JOIN messages m ON m.message_id = a.message_id
+             JOIN conversations c ON c.conversation_id = a.conversation_id
+             WHERE a.downloaded_ms IS NOT NULL AND m.deleted_ms IS NULL
+             ORDER BY a.downloaded_ms DESC, a.rowid DESC LIMIT ?1"
+        ))?;
+        let rows = st.query_map(params![limit], |r| {
+            Ok(ReceivedRow {
+                attachment: map(r)?,
+                sender_employee: r.get(17)?,
+                conversation_kind: r.get(18)?,
+                conversation_title: r.get(19)?,
+                message_visible: r.get(20)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(rows)
+}
+
+/* ------------------------------------------------------------ responses */
+
+/// One recipient's answer about a file of a message, as an event carries it.
+pub struct NewResponse<'a> {
+    pub attachment_id: &'a ContentHash,
+    pub message_id: &'a EventId,
+    pub conversation_id: &'a ConversationId,
+    pub employee_id: &'a str,
+    pub status: &'a str,
+    pub lamport: u64,
+    pub created_ms: u64,
+    pub event_id: &'a EventId,
+}
+
+/// Record an answer. Per (file, message, employee) the one with the highest
+/// `(lamport, created_ms, event_id)` stands, whatever order they arrive in.
+/// Returns true if this one decided the state.
+pub fn record_response(conn: &Connection, r: &NewResponse<'_>) -> Result<bool, StoreError> {
+    let cur: Option<(i64, i64, EventId)> = conn
+        .query_row(
+            "SELECT lamport, created_ms, event_id FROM file_responses
+             WHERE attachment_id = ?1 AND message_id = ?2 AND employee_id = ?3",
+            params![r.attachment_id, r.message_id, r.employee_id],
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+        )
+        .optional()?;
+    let new = (r.lamport as i64, r.created_ms as i64, *r.event_id);
+    if cur.is_some_and(|c| new <= c) {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO file_responses (attachment_id, message_id, employee_id, conversation_id, status, lamport, created_ms, event_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(attachment_id, message_id, employee_id) DO UPDATE SET
+           status = excluded.status, lamport = excluded.lamport, created_ms = excluded.created_ms, event_id = excluded.event_id",
+        params![
+            r.attachment_id,
+            r.message_id,
+            r.employee_id,
+            r.conversation_id,
+            r.status,
+            new.0,
+            new.1,
+            r.event_id
+        ],
     )?;
-    let rows = st.query_map(params![conv, limit], map)?;
+    Ok(true)
+}
+
+/// The answers about a file of a message, in the order they were given.
+pub fn responses(
+    conn: &Connection,
+    attachment: &ContentHash,
+    message: &EventId,
+) -> Result<Vec<FileResponseRow>, StoreError> {
+    let mut st = conn.prepare_cached(
+        "SELECT employee_id, status, created_ms FROM file_responses
+         WHERE attachment_id = ?1 AND message_id = ?2 ORDER BY lamport, created_ms, employee_id",
+    )?;
+    let rows = st.query_map(params![attachment, message], |r| {
+        Ok(FileResponseRow {
+            employee_id: r.get(0)?,
+            status: r.get(1)?,
+            created_ms: r.get::<_, i64>(2)? as u64,
+        })
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// What `employee` last answered about a file of a message, if anything.
+pub fn response_of(
+    conn: &Connection,
+    attachment: &ContentHash,
+    message: &EventId,
+    employee: &str,
+) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT status FROM file_responses WHERE attachment_id = ?1 AND message_id = ?2 AND employee_id = ?3",
+            params![attachment, message, employee],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The answers go with their message (deleted for everyone) or with the view of
+/// their conversation (rebuilt from the log).
+pub fn forget_responses_of_message(conn: &Connection, message: &EventId) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM file_responses WHERE message_id = ?1",
+        params![message],
+    )?;
+    Ok(())
+}
+
+pub fn forget_responses_of_conversation(
+    conn: &Connection,
+    conv: &ConversationId,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM file_responses WHERE conversation_id = ?1",
+        params![conv],
+    )?;
+    Ok(())
 }
 
 /// A file of a message as another message can carry it on: what the event says
@@ -368,13 +633,31 @@ mod tests {
             );
             assert!(servable(c, &conv, &file)?.is_none());
 
+            // A restart: what was on its way is interrupted, what was paused stays so.
             set_state(c, &file, DOWNLOADING)?;
             assert_eq!(reset_interrupted(c)?, 1);
-            set_state(c, &file, FAILED)?;
-            assert_eq!(for_message(c, &m1)?[0].state, FAILED);
+            let row = &for_message(c, &m1)?[0];
+            assert_eq!(row.state, INTERRUPTED);
+            assert!(row.transfer_error.is_some());
+            stop(c, &file, PAUSED, None, 700)?;
+            assert_eq!(reset_interrupted(c)?, 0);
+            let row = &for_message(c, &m1)?[0];
+            assert_eq!((row.state.as_str(), row.partial_bytes), (PAUSED, 700));
+            assert!(row.transfer_error.is_none());
+            stop(c, &file, FAILED, Some("checksum"), 0)?;
+            let row = &for_message(c, &m1)?[0];
+            assert_eq!(row.state, FAILED);
+            assert_eq!(row.transfer_error.as_deref(), Some("checksum"));
 
             set_local(c, &file, "C:/a/Plan _v2_.pdf", Some("application/pdf"), 9)?;
             set_state(c, &file, FAILED)?; // a local file is not downgraded
+            stop(c, &file, CANCELLED, None, 0)?; // nor by a late stop
+            let row = &for_message(c, &m1)?[0];
+            assert_eq!(row.state, LOCAL);
+            assert!(
+                row.transfer_error.is_none(),
+                "cleared when the file is here"
+            );
             let (name, size, mime, path) = servable(c, &conv, &file)?.unwrap();
             assert_eq!(
                 (name.as_str(), size, mime.as_str(), path.as_str()),
@@ -398,15 +681,93 @@ mod tests {
             assert_eq!(row.local_path.as_deref(), Some("C:/a/Plan _v2_.pdf"));
             assert!(servable(c, &other, &file)?.is_some());
 
+            // Received Files: the row it was downloaded through, and only that one.
+            assert!(received(c, 10)?.is_empty());
+            set_received(
+                c,
+                &file,
+                &m1,
+                Some("D:/Docs/Received Files/B/Plan.pdf"),
+                None,
+                50,
+            )?;
+            set_received(c, &file, &m1, None, Some("disk full"), 99)?;
+            let list = received(c, 10)?;
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].attachment.message_id, m1);
+            assert_eq!(
+                list[0].attachment.downloaded_ms,
+                Some(50),
+                "the first time stands"
+            );
+            assert_eq!(list[0].attachment.copy_error.as_deref(), Some("disk full"));
+            assert_eq!(list[0].sender_employee, "A");
+            assert_eq!(list[0].conversation_kind, "dm");
+            assert!(list[0].message_visible);
+            set_received(c, &file, &m1, Some("D:/x/Plan.pdf"), None, 120)?;
+            assert_eq!(received_paths(c, &file)?, vec!["D:/x/Plan.pdf".to_string()]);
+
             // A deleted message no longer gives access to its file.
             messages::apply_delete(c, &m1, "A", 5)?;
             assert!(servable(c, &conv, &file)?.is_none());
             assert!(!referenced(c, &conv, &file)?);
             assert!(for_conversation(c, &conv, 10)?.is_empty());
             assert_eq!(for_conversation(c, &other, 10)?.len(), 1);
+            assert!(received(c, 10)?.is_empty(), "nor is it listed as received");
 
             forget_local(c, &file)?;
             assert_eq!(get(c, &file, &m2)?.unwrap().state, REMOTE);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_latest_answer_of_each_recipient_stands() {
+        let s = Store::open_in_memory().unwrap();
+        s.with_conn(|c| {
+            let conv = ConversationId::for_dm(&EmployeeId::new("A"), &EmployeeId::new("B"));
+            conversations::ensure_dm(c, &conv, "A", "B", 1)?;
+            let file = ContentHash::digest(b"file");
+            let m = message(c, &conv, 1);
+            insert(c, &new(&file, &m, &conv, &[]))?;
+            let (e1, e2, e3) = (EventId::new(), EventId::new(), EventId::new());
+            let answer = |who: &'static str, status: &'static str, lamport: u64, e: &EventId| {
+                record_response(
+                    c,
+                    &NewResponse {
+                        attachment_id: &file,
+                        message_id: &m,
+                        conversation_id: &conv,
+                        employee_id: who,
+                        status,
+                        lamport,
+                        created_ms: lamport * 10,
+                        event_id: e,
+                    },
+                )
+            };
+            assert!(answer("B", "accepted", 2, &e1)?);
+            assert!(answer("B", "completed", 4, &e3)?);
+            // An older answer arriving late changes nothing, nor does the same again.
+            assert!(!answer("B", "declined", 3, &e2)?);
+            assert!(!answer("B", "completed", 4, &e3)?);
+            assert!(answer("C", "declined", 3, &e2)?);
+            let rows = get(c, &file, &m)?.unwrap().responses;
+            assert_eq!(
+                rows.iter()
+                    .map(|r| (r.employee_id.as_str(), r.status.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![("C", "declined"), ("B", "completed")]
+            );
+            assert_eq!(
+                response_of(c, &file, &m, "B")?.as_deref(),
+                Some("completed")
+            );
+            assert_eq!(response_of(c, &file, &m, "Z")?, None);
+            // Deleted for everyone: the answers go with the message.
+            messages::apply_delete(c, &m, "A", 9)?;
+            assert!(responses(c, &file, &m)?.is_empty());
             Ok(())
         })
         .unwrap();

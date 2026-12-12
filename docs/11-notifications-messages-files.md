@@ -475,6 +475,212 @@ loaded) or by the first note arriving from another device of the same employee.
 | List order and filters, and their test | `src/lib/chatList.ts`, `chatList.test.ts` |
 | Interface | `ConversationList.tsx`, `ChatPane.tsx`, `Composer.tsx`, `ForwardDialog.tsx`, `Avatar.tsx` (`NotesAvatar`), `SourceBadge.tsx`, `MessageBubble.tsx` (`NoteReceipt`), `stores/chat.ts` |
 
+## 6. Accepting a file, transfer states, Received Files (stage 6)
+
+### What the reader sees
+
+- **A file is a request.** A message that carries a file shows a card: "Asha wants
+  to send you a file", the name, the kind and the size, with **Accept** and
+  **Decline**. Nothing of the file is fetched before Accept. (The small preview of
+  a picture is part of the message itself and is shown.) Decline can be taken back:
+  the card then offers "Accept anyway", because the sender still holds the file.
+- **One set of states**, on both sides: Preparing → Waiting for acceptance →
+  Accepted → Transferring → Completed, and beside them Paused, Declined,
+  Cancelled, Failed, Interrupted.
+- **While it transfers**: a bar, "1.5 MB of 6.0 MB · 25% · 800 KB/s · 6 s left",
+  **Pause** and **Cancel**. Paused and Interrupted say how much is kept and offer
+  **Resume** / **Try again** (they continue from what arrived) and Cancel. Cancel
+  discards what arrived; the file can be accepted again from the beginning.
+- **The sender's bubble** says what the other side answered: "Waiting for Bina to
+  accept", "Accepted by Bina", "Received by Bina", "Declined by Bina", "Failed for
+  Bina", "Cancelled by Bina". In a group or channel it shows counts ("2 received ·
+  1 declined · 3 waiting") and, behind the arrow, who is under which.
+- **Several requests**: each file has its own card and controls. With two or more
+  unanswered in a conversation, a bar above the text box offers "Accept all N".
+- **Sending**: while a file is copied and checked before its message exists, its
+  chip in the text box says "Preparing…". That work runs in the core; the window
+  stays usable.
+- **Received Files** in the rail: every file accepted on this computer with its
+  name, size, sender, conversation, the time it was downloaded and where it
+  stands (Saved / Removed from the folder / Not copied / Missing); a search by
+  name; Open, Show in folder, Go to message, "Download again" for a file that is
+  gone, and "Open Received Files folder". On the same screen: the folder files
+  are saved to (Change… / Reset to default) and the switch "Accept pictures
+  without asking".
+
+### The states
+
+`attachments.state` on the receiving device (free text; no column was changed):
+
+| Stored | Shown as | Meaning |
+|---|---|---|
+| `remote` | Waiting for acceptance | only the description is here |
+| `declined` | Declined | the user declined here; nothing is on disk |
+| `downloading` | Accepted (waiting for one of the 4 slots) or Transferring | |
+| `paused` | Paused | the user stopped it; the `.part` file is kept |
+| `interrupted` | Interrupted | it stopped by itself part-way; the `.part` file is kept |
+| `cancelled` | Cancelled | the user stopped it; the `.part` file was deleted |
+| `failed` | Failed | no copy that matches could be had |
+| `local` | Completed | here, with its SHA-256 and size checked |
+
+What ends a transfer decides between Failed and Interrupted
+(`files::state_after`): bytes that do not hash to the attachment id, a holder
+that refuses or is not the expected device → Failed. A connection or disk error
+with something already on disk → Interrupted; with nothing on disk → Failed.
+The application closing during a transfer → Interrupted.
+
+The stage shown is worked out in one function, `fileStage` in
+`src/lib/fileTransfer.ts`, from the stored state, the running transfer and the
+answers; the buttons of each stage in `recipientActions`; the progress line and
+the time remaining in `progressLine` / `etaSeconds` (nothing is shown for the
+time while the speed is unknown or zero). The speed is the half-second sample
+smoothed in the core (`files::smoothed_speed`).
+
+**What survives a restart.** The state and `partial_bytes` are columns of the
+attachment row, so Paused stays Paused; a transfer that was running reads
+Interrupted (`reset_interrupted` at start, with the reason). The `.part` file is
+where it was. The unused `transfers` table of the first schema is still unused:
+the attachment row already has one state per file, and a second table would
+have had to be kept in step with it.
+
+### Telling the sender
+
+A new signed event, `FileResponse`, kind **9**: `{ message_id, attachment_id,
+status }` with status 1 accepted, 2 declined, 3 completed, 4 failed, 5 cancelled.
+It is written by the recipient in the conversation of the message and travels
+like any event of that conversation, so a sender who is away learns it when the
+queue reaches them. (Cancelled was added to the four the plan named: without it
+a sender would read "Accepted" for ever after the recipient cancelled.)
+
+Rules, applied by `qtonz-sync` on every device (`apply.rs`):
+
+| Rule | Outcome otherwise |
+|---|---|
+| the author is a member of the conversation (in a group: at that point of its history; in a channel: by the directory) | not accepted on receipt (direct) / rejected (group) / waits (channel) |
+| the message exists in that conversation | waits for the message; rejected if it is in another conversation |
+| the message carries that file | rejected |
+| the author is not the sender of the message | rejected |
+| not in a broadcast | rejected |
+| per (file, message, employee) the answer with the highest `(lamport, created_ms, event id)` stands | an older one arriving later changes nothing |
+
+It is never a message: not counted as unread, no `new_messages`, no entry in the
+list preview. The answers of a message go when the message is deleted for
+everyone, and are rebuilt with the view of a group.
+
+When each is written (`files::respond`): Accepted on Accept (and on "Accept
+anyway", "Accept again", "Try again" after a failure — not on Resume, which was
+accepted before); Declined; Completed after the verified file is recorded and
+its copy attempted; Failed; Cancelled. Never the same answer twice in a row,
+never for one's own message, in Notes to Self or in a broadcast.
+
+**Protocol version 5.** A build that does not know kind 9 cannot decode a batch
+that contains it (the reason versions 2 and 3 existed), so `PROTOCOL_VERSION` is
+now 5. Version 4 and version 5 computers refuse each other's connections with
+"incompatible protocol version" and ignore each other's announcements: **every
+computer is updated together.** Nothing else of the handshake changed; the hello,
+discovery and probe all read the one constant.
+
+### Pictures
+
+`ui.auto_accept_images`, off by default and off for an existing installation
+(the field is absent from its settings file). On: a picture that arrives is
+accepted without asking if it is at most the organization's `auto_download_mb`
+and its name is not a program's; the sender is told as for any accept. Off:
+pictures wait like every file.
+
+### Received Files
+
+After a download is verified and recorded, a copy is placed in
+`<root>/<conversation>/<name>` (`crate::received::place`):
+
+- **Root**: `Received Files` in the operating system's Documents folder
+  (`dirs::document_dir()`; the home folder's `Documents` where the system names
+  none), or the folder the user chose (`ui.download_dir`, a full path). A change
+  applies to files received afterwards. An application started on an explicit
+  data folder (`--data-dir`, `QTONZ_DATA_DIR`, every test) uses `Received Files`
+  inside that folder instead, so a test or a second instance never writes into
+  the user's Documents.
+- **Conversation folder**: the other person's name for a direct conversation, the
+  name of the group or channel, "Notes to Self", "Broadcasts". Nothing deeper.
+- **Names**: `sanitize_name` for the file (the last path component only) and for
+  the folder (slashes become `_` first). After creating the folder its real path
+  must be a direct child of the root's real path, or nothing is written.
+- **Never overwrites**: the file is created with "create new". If the name is
+  taken by a file with the same SHA-256, that file is the copy; by a different
+  one, `name (2).ext`, `name (3).ext` … up to 999.
+- **A real copy, not a hard link.** The application's content-addressed store is
+  what other members download from; a link would let an edit of the user's copy
+  change those bytes and fail their checks. The price is the file's size on disk
+  twice. "Open" opens the user's copy when there is one, so editing a received
+  document no longer touches the stored one either.
+- **Failure does not fail the transfer**: no Documents folder, read-only, disk
+  full, path too long — the state is Completed, `copy_error` holds the reason,
+  the card says "Could not copy to Received Files: …", and "Show in folder" leads
+  to the application's own copy.
+- Recorded per (file, message): `received_path`, `downloaded_ms`, `copy_error`.
+- A message deleted for everyone takes its copy in Received Files with it, as it
+  takes the stored file, unless the copy no longer has the file's SHA-256 (the
+  user changed it): then it is theirs and stays.
+
+### Notifications
+
+| News | Card (category `file`) | Who |
+|---|---|---|
+| a message that is only a file arrives | "Asha wants to send you report.pdf (1.2 MB)" (and "and 2 more files") | the recipient; from `notification_for`, key `message:<id>` |
+| a transfer completed here | "Received report.pdf" | this device; key `file-received:<message>:<file>` |
+| a transfer failed / was interrupted here | "Could not receive …" / "Receiving … was interrupted" | this device; a new key per attempt |
+| the other person of a direct conversation declined, or could not receive, a file of ours | "Bina declined report.pdf" / "Bina could not receive report.pdf" | the sender; key `file-response:<event id>` |
+
+Accepted and Received are never popped up for the sender, and nothing is in a
+group: the bubble shows them. All follow "Show notification popups", the Files
+switch, Do not disturb and mute; a click opens the conversation at the message.
+The core decides and emits `CoreEvent::FileNotice`; the shell announces it once
+per key.
+
+### Stated, not hidden
+
+- **Accept needs the sender (or another member who has the file) to be reachable
+  at that moment.** Otherwise Accept answers "nobody who has this file is
+  reachable right now", the request stays as it was and the sender is not told
+  anything. There is no "accept now, fetch when they return".
+- The state of a file is one per file on a device, not one per message: the same
+  file in two conversations is Completed in both once it is here, and only the
+  message it was accepted through carries the answer and the entry in Received
+  Files. A file that is already here when a second message brings it is not a
+  request at all.
+- With "Accept pictures without asking" on, a new message in a conversation also
+  takes the earlier pictures of that conversation that nobody had answered
+  (never ones that were declined, cancelled or failed).
+- Broadcasts: their files wait for Accept too, but no answer is written and the
+  sender sees none. A broadcast keeps its own delivered / read account, and with
+  a large audience every answer would have travelled to every recipient.
+- Notes to Self: a file written on one's other computer is accepted like any
+  other; there is nobody to tell.
+- The sender's bubble never says "Receiving…": another computer's progress is
+  not known here. Between Accepted and Received it says Accepted.
+- Interrupted transfers are not retried by themselves.
+- Files received before this version are not listed in Received Files and have
+  no copy there (their rows have no download time). Declining is per device.
+- "Cancel" on a failed transfer mostly changes what the card says (and tells the
+  sender): usually nothing is left to discard by then.
+- The time remaining is an estimate from the smoothed speed; on a fast LAN most
+  files finish before the first half-second sample, and then none is shown.
+
+### Where it is
+
+| Part | File |
+|---|---|
+| Event kind 9, its body, the version | `crates/qtonz-proto/src/events.rs`, `consts.rs`; `docs/02` §4.2 and §13 |
+| Columns, the answers table | `migrations/0014_file_workflow.sql`; `repo/attachments.rs` (`stop`, `set_received`, `received`, `record_response`, …); `repo/messages.rs` (rebuild, deletion) |
+| The rules of an answer | `crates/qtonz-sync/src/apply.rs`; `engine.rs` (`ReceiveOutcome.file_responses`) |
+| Accept, decline, pause, cancel, the states, the answers, the popups | `crates/qtonz-core/src/files.rs` |
+| Placing the copy, names, collisions | `crates/qtonz-core/src/received.rs`; the default folder in `paths.rs` |
+| Preferences | `config.rs` (`ui.auto_accept_images`, `ui.download_dir`: personal, saved without an administrator session) |
+| The request wording of the popup | `chat.rs` (`notification_for`) |
+| Commands (common list) | `files_download` (accept, resume, retry), `files_decline`, `files_pause`, `files_cancel(attachment_id, message_id?)`, `files_received`, `files_received_dir`, `files_open_received_folder`, `files_restore_received`; `files_open` / `files_reveal` now prefer the copy in Received Files |
+| Stage, buttons, progress, wording, and their test | `src/lib/fileTransfer.ts`, `fileTransfer.test.ts` |
+| Interface | `AttachmentView.tsx`, `MessageBubble.tsx`, `ChatPane.tsx` (Accept all), `Composer.tsx` (Preparing), `views/FilesView.tsx`, `NavRail.tsx`, `App.tsx` (`/files`), `BroadcastsView.tsx` |
+
 ## Progress
 
 ### Stage 2 — 12 December 2026
@@ -591,3 +797,46 @@ by two running applications; the file of a note fetched by the employee's other
 computer goes through the unchanged download path and has no test of its own.
 A computer on an older build beside an updated one was not tried. macOS and
 Linux were not tried.
+
+### Stage 6 — 12 December 2026
+
+**Automated.** `cargo fmt`, `cargo clippy -D warnings` (workspace, and the shell
+with `--features admin`) clean; 348 Rust tests pass, 1 ignored; 59 frontend tests
+pass; `tsc` clean; both frontends build. New tests:
+
+| Test | What it proves |
+|---|---|
+| `a_file_waits_for_accept_and_lands_in_received_files` (core, two devices, one restart) | after a file message arrives and a second and a half pass: state `remote`, no partial file, no stored file, not even the file's folder, no transfer, no Received Files folder; the popup reads "Admin wants to send you Q3 report.txt (684 KB)"; decline tells the sender (`declined`) and raises one card there, adds no unread and no message, and a second decline writes no event; "accept anyway" completes, the sender learns `completed`, the event logs of both are equal; the copy is at `Received Files/Admin/Q3 report.txt` with the right bytes and is a different file from the stored one (overwriting the copy leaves the stored file intact); the sender has no received files; a second file of the same name becomes `Q3 report (2).txt`; a deleted copy is listed as removed and put back from the store; with both copies gone it is listed as missing and fetched again; a relative folder is refused; a chosen folder is a personal preference (passes `merge_unprivileged`) and takes the next file only; a folder that cannot be created leaves the transfer Completed with `copy_error`, no path, the file readable from the store, and the sender told `completed`; with the Files switch off a finished transfer is quiet; a message deleted for everyone takes its unchanged copy and leaves a changed one; list, state, answers and preferences are the same after a restart |
+| `a_transfer_is_paused_resumed_cancelled_and_interrupted` (core, two devices, two restarts; transfers slowed by a test hook) | pause keeps a partial file that stops growing, `partial_bytes` matches it, the sender reads `accepted`; still paused with the same bytes after a restart; resume completes and the stored file and the copy equal the original; cancel while running leaves no partial file and tells the sender `cancelled`; a paused transfer can be cancelled; accepted again it completes from the beginning; the application closed mid-transfer leaves `interrupted` with a reason and a partial file, and the retry completes with the right bytes and writes one event only (the completion) |
+| `a_damaged_or_short_file_fails_and_is_never_copied` (core, two devices) | the sender's copy damaged (same size): the transfer ends `failed` with the checksum reason, nothing stored, no partial file, no Received Files folder, `open` refused, the sender told `failed`, one card on each side; the sender's copy cut short: `failed` again and news again; with the real file back a retry completes and the copy is made |
+| `pictures_wait_for_accept_unless_the_user_allows_them` (core, two devices) | a settings file from before the switch reads as off; off: a picture stays `remote` with its preview and nothing on disk; on: the next picture arrives by itself, is copied and the sender learns `completed`, while a picture the user declined stays declined; with the organization's limit at 0 the switch fetches nothing |
+| `files_send_fetch_verify_and_safety`, `broadcast_files_reach_recipients_only_and_are_verified` (core, changed) | the picture is fetched by itself only after the switch is on, and a program still never is; in a broadcast all four files, the picture included, wait for Accept |
+| `a_file_response_reaches_the_sender_and_only_a_recipients_counts` (sync, three devices) | the sender cannot answer for its own file; an answer about a file the message does not carry, or a message that does not exist, is refused and stores nothing; an accepted answer reaches the sender as an answer (no message, no unread) and is news once; `declined` arriving after a later `completed` changes nothing and both logs are equal; an answer properly signed by an employee outside the conversation is not accepted from them or from a member; a member's device that skips its checks and signs an answer about another file: stored, marked rejected, not applied; after the message is deleted for everyone its answers are gone and a late one adds none |
+| `file_responses_in_a_group_follow_membership_and_a_rebuild` (sync, four devices) | each member's own answer reaches the others; a non-member's signed answer counts for nothing; the view rebuilt from the log has the same answers; after a member is removed their device refuses to write one and one signed by it all the same does not count |
+| `the_latest_answer_of_each_recipient_stands`, `states_serving_rules_and_shared_files` (store) | order of answers; the answers go with a deleted message; a restart turns `downloading` into `interrupted` and leaves `paused`; a file that is here is not downgraded by a late stop; the received columns, the first download time standing, the list leaving out a deleted message |
+| `received.rs` (4 tests) | the copy by conversation; the same file is reused; another of the same name is numbered, also without an extension; an edited copy is left and a new one written; a real copy; `..`, absolute paths, slashes, device names and non-ASCII in the folder and file names all end exactly two levels inside the root, and nothing is written outside; a folder that cannot be created and a missing source are errors and leave no empty file |
+| `a_broken_connection_is_interrupted_and_a_wrong_file_is_failed`, `the_speed_shown_follows_the_samples_without_jumping` (core) | which ending is Failed and which Interrupted; the smoothing |
+| `robustness.rs` (proto, extended) | kind 9 is known, synchronized, round-trips; an unknown status does not decode; the version is at least 5 |
+| `fileTransfer.test.ts` (13 tests) | the stage for every stored state with and without a running transfer; Preparing; the sender's stage for one and for several recipients; one's own file on another computer; one answer per person, silence is waiting; the bubble's wording, never an employee id; the buttons of each stage, and no Open before Completed; the "Accept all" wording; percent; time remaining only when it can be said (no speed, zero, negative, NaN, done, more than a day); its wording; speed; the progress line without invented numbers; the kind of a file |
+
+**Not checked.** Nothing of this stage was looked at on screen: the application
+was not started. So the request card, its buttons, the progress bar and line
+while a real transfer runs, the sender's status and its details, "Accept all",
+the "Preparing…" chip, the Received Files screen, the folder picker and the popup
+cards for files are covered by the tests of their rules, the type check and the
+builds only. Opening a file, "Show in folder" and "Open Received Files folder"
+start the system's file manager and are not called by any test; their refusal
+of programs is. A connection that drops in the middle of a transfer is covered
+at the rule (`state_after`) and by the application closing, not by a cable
+pulled between two running computers. Do not disturb and mute for the file
+cards share one check with the Files switch, of which only the switch was run.
+The default folder is the real Documents folder only in an installed build: every
+test uses a folder beside its scratch data, so `dirs::document_dir()` itself was
+not exercised, nor a read-only or full disk (a folder that cannot be created
+stands in for them), nor a path longer than Windows allows. On the development
+computer `Documents\Received Files` already exists and holds files of another
+program directly in it; this application adds its own folders per conversation
+there and overwrites nothing, which was not tried on that folder. Channels: an
+answer there is covered by the group rules and has no test of its own. A
+computer on protocol 4 beside one on protocol 5 was not tried (the refusal is
+the existing version check). macOS and Linux were not tried.

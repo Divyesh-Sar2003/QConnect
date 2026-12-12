@@ -8,7 +8,10 @@
 ///   that contains it, so the two must not exchange events.
 /// * 3: event kind 31 (`ChannelCreated`), for the same reason. No version 2 build was
 ///   ever installed outside development.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// * 4: the modules of `docs/09` (the `NameChanges` frame among them).
+/// * 5: event kind 9 (`FileResponse`, a recipient's answer to an offered file), for
+///   the same reason as 2 and 3: every computer is updated together.
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Default UDP port for discovery (configurable).
 pub const DEFAULT_DISCOVERY_PORT: u16 = 37020;

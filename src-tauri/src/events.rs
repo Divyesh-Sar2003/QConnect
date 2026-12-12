@@ -50,6 +50,11 @@ pub fn bridge(app: AppHandle, core: Arc<AppCore>) {
                             }
                         }
                     }
+                    // A transfer finished or failed here, or a file of ours was
+                    // declined: the core has already applied the preferences.
+                    if let CoreEvent::FileNotice(n) = &ev {
+                        announce(&app, n);
+                    }
                     if let CoreEvent::NotificationsChanged { new, .. } = &ev {
                         if *new > 0 {
                             // `None` covers: switched off, Do Not Disturb, muted.

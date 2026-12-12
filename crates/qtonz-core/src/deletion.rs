@@ -135,6 +135,22 @@ impl AppCore {
                     continue;
                 }
             }
+            // The user's copy in Received Files goes with it, as long as it is
+            // still that file: one they have changed is theirs and is left alone.
+            let copies = self
+                .store
+                .run(move |c| attachments::received_paths(c, &id))
+                .await
+                .unwrap_or_default();
+            let _ = tokio::task::spawn_blocking(move || {
+                for copy in copies {
+                    let copy = std::path::PathBuf::from(copy);
+                    if crate::received::is_unchanged_copy(&copy, &id) {
+                        let _ = std::fs::remove_file(&copy);
+                    }
+                }
+            })
+            .await;
             let _ = self
                 .store
                 .run(move |c| attachments::forget_local(c, &id))

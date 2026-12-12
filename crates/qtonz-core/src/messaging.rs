@@ -187,6 +187,10 @@ impl AppCore {
         if out.notifications > 0 {
             self.emit_notifications(out.notifications).await;
         }
+        // Somebody answered for a file of ours.
+        if !out.file_responses.is_empty() {
+            self.announce_file_responses(out.file_responses).await;
+        }
         for d in out.relay_targets {
             self.drain_queue(d).await;
         }

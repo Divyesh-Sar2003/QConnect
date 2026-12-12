@@ -129,6 +129,8 @@ pub fn apply_delete(
     )?;
     // And so does a copy in Saved Messages: saving does not defeat a deletion.
     super::saved::on_deleted(conn, id)?;
+    // What the recipients answered about its files goes with it.
+    super::attachments::forget_responses_of_message(conn, id)?;
     Ok(())
 }
 
@@ -374,15 +376,22 @@ pub struct MessageRow {
     pub forwarded_from_name: Option<String>,
 }
 
-/// One attachment row's local state: (file, message, state, path, sniffed type, verified).
-type FileState = (
-    qtonz_proto::ContentHash,
-    EventId,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<i64>,
-);
+/// One attachment row's local state: where the file is on this device, how its
+/// transfer stands and where the user's copy was placed.
+#[derive(Debug)]
+struct FileState {
+    file: qtonz_proto::ContentHash,
+    message: EventId,
+    state: String,
+    local_path: Option<String>,
+    mime_sniffed: Option<String>,
+    verified_ms: Option<i64>,
+    received_path: Option<String>,
+    downloaded_ms: Option<i64>,
+    copy_error: Option<String>,
+    transfer_error: Option<String>,
+    partial_bytes: i64,
+}
 
 /// What a device knows about its own copy of the messages, beyond the event log:
 /// stars, delivery state, receipts and which files are on disk. Kept across a rebuild
@@ -417,17 +426,24 @@ pub fn wipe_view(conn: &Connection, conv: &ConversationId) -> Result<LocalState,
         local.receipts = rows.collect::<Result<_, _>>()?;
         // Attachment rows go with their messages (ON DELETE CASCADE).
         let mut st = conn.prepare(
-            "SELECT attachment_id, message_id, state, local_path, mime_sniffed, verified_ms FROM attachments WHERE conversation_id = ?1",
+            "SELECT attachment_id, message_id, state, local_path, mime_sniffed, verified_ms,
+                    received_path, downloaded_ms, copy_error, transfer_error, partial_bytes
+             FROM attachments WHERE conversation_id = ?1",
         )?;
         let rows = st.query_map(params![conv], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
+            Ok(FileState {
+                file: r.get(0)?,
+                message: r.get(1)?,
+                state: r.get(2)?,
+                local_path: r.get(3)?,
+                mime_sniffed: r.get(4)?,
+                verified_ms: r.get(5)?,
+                received_path: r.get(6)?,
+                downloaded_ms: r.get(7)?,
+                copy_error: r.get(8)?,
+                transfer_error: r.get(9)?,
+                partial_bytes: r.get(10)?,
+            })
         })?;
         local.files = rows.collect::<Result<_, _>>()?;
     }
@@ -447,6 +463,8 @@ pub fn wipe_view(conn: &Connection, conv: &ConversationId) -> Result<LocalState,
         "DELETE FROM read_markers WHERE conversation_id = ?1",
         params![conv],
     )?;
+    // Rebuilt from the events like everything else.
+    super::attachments::forget_responses_of_conversation(conn, conv)?;
     Ok(local)
 }
 
@@ -466,11 +484,24 @@ pub fn restore_local(conn: &Connection, local: &LocalState) -> Result<(), StoreE
         st.execute(params![id, device, employee, delivered])?;
     }
     let mut st = conn.prepare(
-        "UPDATE attachments SET state = ?3, local_path = ?4, mime_sniffed = ?5, verified_ms = ?6
+        "UPDATE attachments SET state = ?3, local_path = ?4, mime_sniffed = ?5, verified_ms = ?6,
+                received_path = ?7, downloaded_ms = ?8, copy_error = ?9, transfer_error = ?10, partial_bytes = ?11
          WHERE attachment_id = ?1 AND message_id = ?2",
     )?;
-    for (file, message, state, path, sniffed, verified) in &local.files {
-        st.execute(params![file, message, state, path, sniffed, verified])?;
+    for f in &local.files {
+        st.execute(params![
+            f.file,
+            f.message,
+            f.state,
+            f.local_path,
+            f.mime_sniffed,
+            f.verified_ms,
+            f.received_path,
+            f.downloaded_ms,
+            f.copy_error,
+            f.transfer_error,
+            f.partial_bytes
+        ])?;
     }
     Ok(())
 }

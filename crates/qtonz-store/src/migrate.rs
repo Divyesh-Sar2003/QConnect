@@ -57,6 +57,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0013_message_actions",
         include_str!("../migrations/0013_message_actions.sql"),
     ),
+    (
+        "0014_file_workflow",
+        include_str!("../migrations/0014_file_workflow.sql"),
+    ),
 ];
 
 pub const LATEST_VERSION: u32 = MIGRATIONS.len() as u32;

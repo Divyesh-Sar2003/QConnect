@@ -490,8 +490,9 @@ function BroadcastCard({
 /** The files of a broadcast: each with its own state and progress. */
 function BroadcastFiles({ b }: { b: BroadcastView }) {
   const setError = useChatStore((s) => s.setError);
-  // Programs cannot be in a broadcast, so everything here may be fetched together.
-  const waiting = b.attachments.filter((a) => a.state === "remote" || a.state === "failed");
+  // Programs cannot be in a broadcast, so everything here may be accepted together.
+  // Not what the reader declined or cancelled: that was their answer.
+  const waiting = b.mine ? [] : b.attachments.filter((a) => a.state === "remote" || a.state === "failed");
   return (
     <div className="flex flex-col gap-1" data-testid="broadcast-attachments">
       <div className="flex items-center gap-2 text-[12px] text-faint">
@@ -505,14 +506,14 @@ function BroadcastFiles({ b }: { b: BroadcastView }) {
                 api.files.download(a.message_id, a.attachment_id).catch((e) => setError(errorMessage(e)));
             }}
           >
-            <Download size={12} /> Download all {waiting.length}
+            <Download size={12} /> Accept all {waiting.length}
           </button>
         )}
       </div>
       <div className="flex flex-wrap gap-2 items-start">
         {b.attachments.map((a) => (
           <div key={a.attachment_id} data-attachment={a.name} data-state={a.state} className="min-w-0 max-w-full">
-            <AttachmentView a={a} mine={false} />
+            <AttachmentView a={a} mine={false} senderName={b.sender_name} />
           </div>
         ))}
       </div>

@@ -13,10 +13,11 @@ use crate::error::SyncError;
 use crate::group::{self, PermissionHistory, ROLE_ADMIN};
 use qtonz_proto::cbor;
 use qtonz_proto::events::{
-    AttachmentMeta, Event, EventKind, ForwardedFrom, MessageCreated, MessageDeleted, MessageEdited,
-    Reaction, ReadMarker, MAX_FORWARDED_NAME_CHARS,
+    AttachmentMeta, Event, EventKind, FileResponse, ForwardedFrom, MessageCreated, MessageDeleted,
+    MessageEdited, Reaction, ReadMarker, MAX_FORWARDED_NAME_CHARS,
 };
 use qtonz_proto::ConversationId;
+use qtonz_proto::EventId;
 use qtonz_store::repo::{
     attachments, broadcasts, channels, conversations, deletions, events as ev, groups, messages,
     notifications,
@@ -43,6 +44,9 @@ pub struct ApplyStats {
     pub rebuilt: bool,
     /// Notifications created for this employee (somebody reacted to their message).
     pub new_notifications: usize,
+    /// `FileResponse` events applied in this pass (also ones applied again by a
+    /// rebuild; the caller knows which of them are new to this device).
+    pub file_responses: Vec<EventId>,
 }
 
 /// A reaction older than this, arriving now (a device that was away for a long time,
@@ -159,6 +163,9 @@ pub fn apply_pending(
                     }
                     if is_channel && e.kind == EventKind::GroupUpdated {
                         stats.group_changed = true;
+                    }
+                    if e.kind == EventKind::FileResponse {
+                        stats.file_responses.push(e.id);
                     }
                     progress = true;
                 }
@@ -486,6 +493,58 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
             if ctx.broadcast && body.up_to_lamport >= 1 {
                 broadcasts::mark_read(conn, &e.conversation_id, author, e.created_ms as i64)?;
             }
+            Ok(Step::Applied)
+        }
+        EventKind::FileResponse => {
+            let Ok(body) = cbor::decode::<FileResponse>(&e.body) else {
+                return Ok(Step::Rejected("undecodable body"));
+            };
+            // A broadcast keeps its own account of who has it, and with a large
+            // audience every answer would travel to every recipient.
+            if ctx.broadcast {
+                return Ok(Step::Rejected("a broadcast takes no file responses"));
+            }
+            // Only somebody in the conversation answers for a file of it. In a group
+            // and in a channel this was decided above; here for the others, where
+            // the receipt check (`engine::validate`) is the only one before this.
+            if !ctx.group
+                && !ctx.channel
+                && !conversations::is_member(conn, &e.conversation_id, author)?
+            {
+                return Ok(Step::Rejected("author is not a member of the conversation"));
+            }
+            let Some(m) = messages::meta(conn, &body.message_id)? else {
+                return Ok(Step::Pending);
+            };
+            if m.conversation_id != e.conversation_id {
+                return Ok(Step::Rejected("message belongs to another conversation"));
+            }
+            if attachments::get(conn, &body.attachment_id, &body.message_id)?.is_none() {
+                return Ok(Step::Rejected("the message does not carry that file"));
+            }
+            // The sender holds the file: there is nothing for them to accept.
+            if m.sender_employee == author {
+                return Ok(Step::Rejected(
+                    "the sender of a file does not answer for it",
+                ));
+            }
+            // Nobody answers any more for the files of a deleted message.
+            if m.deleted {
+                return Ok(Step::Applied);
+            }
+            attachments::record_response(
+                conn,
+                &attachments::NewResponse {
+                    attachment_id: &body.attachment_id,
+                    message_id: &body.message_id,
+                    conversation_id: &e.conversation_id,
+                    employee_id: author,
+                    status: body.status.as_str(),
+                    lamport: e.lamport,
+                    created_ms: e.created_ms,
+                    event_id: &e.id,
+                },
+            )?;
             Ok(Step::Applied)
         }
         EventKind::Starred | EventKind::Unstarred | EventKind::ConversationMeta => {

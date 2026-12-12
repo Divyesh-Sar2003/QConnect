@@ -355,6 +355,34 @@ fn a_batch_with_an_unknown_event_kind_is_refused_whole() {
     assert_eq!(EventKind::from_u16(30), Some(EventKind::BroadcastCreated));
     assert_eq!(EventKind::from_u16(31), Some(EventKind::ChannelCreated));
     const { assert!(PROTOCOL_VERSION >= 3) };
+    // Kind 9 (`FileResponse`) likewise for a version 4 build: version 5.
+    assert_eq!(EventKind::from_u16(9), Some(EventKind::FileResponse));
+    assert!(!EventKind::FileResponse.is_local_only());
+    const { assert!(PROTOCOL_VERSION >= 5) };
+    {
+        use qtonz_proto::events::{FileResponse, FileResponseStatus};
+        let body = FileResponse {
+            message_id: EventId::new(),
+            attachment_id: qtonz_proto::ContentHash::digest(b"file"),
+            status: FileResponseStatus::Completed,
+        };
+        let bytes = cbor::encode(&body).unwrap();
+        assert_eq!(cbor::decode::<FileResponse>(&bytes).unwrap(), body);
+        // A status this build does not know is not read as one it does.
+        #[derive(Serialize)]
+        struct Future {
+            message_id: EventId,
+            attachment_id: qtonz_proto::ContentHash,
+            status: u8,
+        }
+        let unknown = cbor::encode(&Future {
+            message_id: body.message_id,
+            attachment_id: body.attachment_id,
+            status: 99,
+        })
+        .unwrap();
+        assert!(cbor::decode::<FileResponse>(&unknown).is_err());
+    }
     // One event of a kind that is still free, between two known ones.
     assert!(EventKind::from_u16(40).is_none());
     let mixed = cbor::encode(&FutureBatch {

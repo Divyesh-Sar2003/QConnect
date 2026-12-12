@@ -134,7 +134,10 @@ export const MessageBubble = memo(function MessageBubble({
   forwarded,
   canReply = true,
   notes = false,
+  recipients,
 }: {
+  /** Everybody else in the conversation: whose answers a file of ours waits for. */
+  recipients?: string[];
   /** Replying is possible here: the message can be swiped to reply. */
   canReply?: boolean;
   /** The conversation is this employee's Notes to Self. */
@@ -351,7 +354,17 @@ export const MessageBubble = memo(function MessageBubble({
               </span>
             </button>
           )}
-          {!deleted && m.attachments.map((a) => <AttachmentView key={a.attachment_id} a={a} mine={mine} />)}
+          {!deleted &&
+            m.attachments.map((a) => (
+              <AttachmentView
+                key={a.attachment_id}
+                a={a}
+                mine={mine}
+                senderName={mine ? "Your other computer" : realNameOf(m.sender_employee)}
+                recipients={recipients}
+                nameOf={realNameOf}
+              />
+            ))}
           {deleted ? (
             <span className="italic">
               This message was deleted

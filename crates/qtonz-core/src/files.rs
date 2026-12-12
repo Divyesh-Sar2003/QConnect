@@ -2,11 +2,14 @@
 //! it, and opening it safely (`docs/02` §9, `docs/05` §9).
 //!
 //! A message carries the file's SHA-256, name, size and, for images, a small preview.
-//! The bytes are fetched over the file port from the sender's device or, if that
-//! fails, from any other connected member that has them. Whatever arrives is checked
-//! against the hash in the message before it counts as received.
+//! Nothing of the content is fetched until the recipient accepts the file
+//! (`docs/11` §6). Then the bytes come over the file port from the sender's device
+//! or, if that fails, from any other connected member that has them. Whatever
+//! arrives is checked against the hash in the message before it counts as received;
+//! only then is the user's own copy placed in Received Files ([`crate::received`]),
+//! and the sender is told with a signed `FileResponse` event.
 
-use crate::api::messaging::TransferView;
+use crate::api::messaging::{NotificationContent, ReceivedDirInfo, ReceivedFileView, TransferView};
 use crate::app::AppCore;
 use crate::bus::CoreEvent;
 use crate::trust::{TrustStatus, TrustTable};
@@ -14,7 +17,9 @@ use anyhow::{anyhow, bail};
 use qtonz_files::safe::{is_executable_content, is_executable_name, mime_from_name, sniff_mime};
 use qtonz_files::{fetch, BlobStore, FetchRequest, FileAuthority, FilesError, Served};
 use qtonz_proto::cbor;
-use qtonz_proto::events::{AttachmentMeta, EventKind, MessageCreated};
+use qtonz_proto::events::{
+    AttachmentMeta, EventKind, FileResponse, FileResponseStatus, MessageCreated,
+};
 use qtonz_proto::file::FileRequest;
 use qtonz_proto::{ContentHash, ConversationId, DeviceId, EventId};
 use qtonz_store::repo::{attachments, conversations};
@@ -61,6 +66,19 @@ pub(crate) struct Transfer {
     /// Start of the current speed sample and the bytes done at that moment.
     pub mark_at: Instant,
     pub mark_bytes: u64,
+    /// How the user asked for it to stop, if they did.
+    pub intent: StopIntent,
+}
+
+/// Why a running transfer is being stopped. Pausing keeps what has arrived;
+/// cancelling discards it; with neither, the application itself is closing and the
+/// transfer counts as interrupted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum StopIntent {
+    #[default]
+    None,
+    Pause,
+    Cancel,
 }
 
 /// Answers the file server's question "may this device have this file?" from the
@@ -337,13 +355,145 @@ impl AppCore {
         self.bus.emit(CoreEvent::TransfersChanged(self.transfers()));
     }
 
-    /// Stop a download. What has arrived stays on disk and is used when it is resumed.
-    pub fn cancel_transfer(&self, attachment_id: &str) -> anyhow::Result<()> {
+    /// Pause a transfer that is running or waiting for a slot. What has arrived
+    /// stays on disk; accepting the file again continues from there.
+    pub fn pause_transfer(&self, attachment_id: &str) -> anyhow::Result<()> {
         let id = hex_id(attachment_id)?;
-        if let Some(t) = self.transfers.lock().unwrap().get(&id) {
-            t.cancel.cancel();
+        match self.transfers.lock().unwrap().get_mut(&id) {
+            Some(t) => {
+                t.intent = StopIntent::Pause;
+                t.cancel.cancel();
+                Ok(())
+            }
+            None => bail!("this file is not being transferred right now"),
         }
+    }
+
+    /// Cancel a transfer: stop it if it is running and discard what has arrived.
+    /// The file can be accepted again, from the beginning. `message_id` names the
+    /// message for a transfer that is not running (paused, interrupted, failed).
+    pub async fn cancel_transfer(
+        &self,
+        attachment_id: &str,
+        message_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let id = hex_id(attachment_id)?;
+        if let Some(t) = self.transfers.lock().unwrap().get_mut(&id) {
+            // The task that runs it discards the partial file and tells the sender.
+            t.intent = StopIntent::Cancel;
+            t.cancel.cancel();
+            return Ok(());
+        }
+        let Some(message_id) = message_id else {
+            return Ok(());
+        };
+        let message = EventId::parse(message_id).map_err(|_| anyhow!("invalid message id"))?;
+        let row = self
+            .store
+            .run(move |c| attachments::get(c, &id, &message))
+            .await?
+            .ok_or_else(|| anyhow!("this file is no longer part of the conversation"))?;
+        if !matches!(
+            row.state.as_str(),
+            attachments::PAUSED
+                | attachments::INTERRUPTED
+                | attachments::FAILED
+                | attachments::DOWNLOADING
+        ) {
+            return Ok(());
+        }
+        self.blobs.discard_part(&id);
+        self.store
+            .run(move |c| attachments::stop(c, &id, attachments::CANCELLED, None, 0))
+            .await?;
+        self.respond(&row, FileResponseStatus::Cancelled).await;
+        self.attachment_changed(row.conversation_id);
         Ok(())
+    }
+
+    /// Decline a file on this device: nothing is fetched, a partial file is
+    /// discarded and the sender is told. The sender still holds the file, so it can
+    /// be accepted later all the same.
+    pub async fn decline_attachment(
+        &self,
+        message_id: &str,
+        attachment_id: &str,
+    ) -> anyhow::Result<()> {
+        let message = EventId::parse(message_id).map_err(|_| anyhow!("invalid message id"))?;
+        let id = hex_id(attachment_id)?;
+        let row = self
+            .store
+            .run(move |c| attachments::get(c, &id, &message))
+            .await?
+            .ok_or_else(|| anyhow!("this file is no longer part of the conversation"))?;
+        if row.state == attachments::LOCAL {
+            bail!("this file is already on this computer");
+        }
+        if self.transfers.lock().unwrap().contains_key(&id) {
+            bail!("this file is being transferred; cancel the transfer instead");
+        }
+        self.blobs.discard_part(&id);
+        self.store
+            .run(move |c| attachments::stop(c, &id, attachments::DECLINED, None, 0))
+            .await?;
+        self.respond(&row, FileResponseStatus::Declined).await;
+        self.attachment_changed(row.conversation_id);
+        Ok(())
+    }
+
+    /// Tell the sender (and the other members) what this employee answered about a
+    /// file: a signed event in the conversation, so that a sender who is away learns
+    /// it later. Nothing is written where there is nobody to tell (one's own
+    /// message, Notes to Self) or where answers are not kept (a broadcast), nor the
+    /// same answer twice.
+    pub(crate) async fn respond(
+        &self,
+        row: &attachments::AttachmentRow,
+        status: FileResponseStatus,
+    ) {
+        let Some(me) = self.employee_id().map(|e| e.to_string()) else {
+            return;
+        };
+        let (conv, message, id) = (row.conversation_id, row.message_id, row.attachment_id);
+        let wanted = self
+            .store
+            .run(move |c| {
+                let kind = qtonz_store::repo::groups::kind(c, &conv)?.unwrap_or_default();
+                if kind == conversations::KIND_NOTES || qtonz_store::repo::broadcasts::is_kind(&kind)
+                {
+                    return Ok(false);
+                }
+                let sender: Option<String> = c
+                    .query_row(
+                        "SELECT sender_employee FROM messages WHERE message_id = ?1 AND deleted_ms IS NULL",
+                        [&message],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if sender.is_none() || sender.as_deref() == Some(me.as_str()) {
+                    return Ok(false);
+                }
+                Ok(attachments::response_of(c, &id, &message, &me)?.as_deref()
+                    != Some(status.as_str()))
+            })
+            .await
+            .unwrap_or(false);
+        if !wanted {
+            return;
+        }
+        let body = FileResponse {
+            message_id: message,
+            attachment_id: id,
+            status,
+        };
+        let sent = match cbor::encode(&body) {
+            Ok(b) => self.author(conv, EventKind::FileResponse, b).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = sent {
+            // No longer a member, or the message is gone: there is nobody to tell.
+            debug!(file = %id.short(), "the sender was not told ({}): {e}", status.as_str());
+        }
     }
 
     /// Devices to ask for the file: the one that sent the message first, then any
@@ -377,8 +527,10 @@ impl AppCore {
         out
     }
 
-    /// Fetch an attachment in the background. Returns once the download is queued;
-    /// progress and the result arrive as events.
+    /// Accept a file and fetch it in the background; also how a paused or
+    /// interrupted transfer is continued and a failed one tried again. Nothing of a
+    /// file's content is fetched before this is called for it (`docs/11` §6).
+    /// Returns once the transfer is queued; progress and the result arrive as events.
     pub async fn download_attachment(
         self: &Arc<Self>,
         message_id: &str,
@@ -406,14 +558,23 @@ impl AppCore {
         if row.state == attachments::LOCAL {
             return Ok(());
         }
+        if self.transfers.lock().unwrap().contains_key(&id) {
+            return Ok(()); // already on its way
+        }
         if self.holders(row.conversation_id, sender).await.is_empty() {
             bail!("nobody who has this file is reachable right now");
         }
+        // A transfer that was paused or interrupted was accepted before: the sender
+        // knows. Anything else is news to them.
+        let newly_accepted = !matches!(
+            row.state.as_str(),
+            attachments::PAUSED | attachments::INTERRUPTED | attachments::DOWNLOADING
+        );
         let cancel = CancellationToken::new();
         {
             let mut map = self.transfers.lock().unwrap();
             if map.contains_key(&id) {
-                return Ok(()); // already on its way
+                return Ok(());
             }
             map.insert(
                 id,
@@ -424,7 +585,7 @@ impl AppCore {
                         conversation_id: row.conversation_id.to_string(),
                         name: row.name.clone(),
                         total_bytes: row.size,
-                        done_bytes: self.blobs.part_len(&id),
+                        done_bytes: self.blobs.part_len(&id).min(row.size),
                         state: "queued".into(),
                         bytes_per_sec: 0,
                     },
@@ -432,22 +593,32 @@ impl AppCore {
                     last_emit: Instant::now(),
                     mark_at: Instant::now(),
                     mark_bytes: self.blobs.part_len(&id),
+                    intent: StopIntent::None,
                 },
             );
         }
         self.store
-            .run(move |c| attachments::set_state(c, &id, attachments::DOWNLOADING))
+            .run(move |c| attachments::stop(c, &id, attachments::DOWNLOADING, None, 0))
             .await?;
         self.attachment_changed(row.conversation_id);
         self.emit_transfers();
+        if newly_accepted {
+            self.respond(&row, FileResponseStatus::Accepted).await;
+        }
 
         let core = self.clone();
         tokio::spawn(async move {
             let conv = row.conversation_id;
             let outcome = core.run_download(&row, sender, cancel).await;
-            core.transfers.lock().unwrap().remove(&id);
+            let intent = core
+                .transfers
+                .lock()
+                .unwrap()
+                .remove(&id)
+                .map(|t| t.intent)
+                .unwrap_or_default();
             let now = qtonz_store::now_ms();
-            let result = match outcome {
+            match outcome {
                 Ok(path) => {
                     let sniff_path = path.clone();
                     let sniffed = tokio::task::spawn_blocking(move || sniff_mime(&sniff_path))
@@ -456,27 +627,86 @@ impl AppCore {
                         .flatten();
                     let stored = path.display().to_string();
                     info!(file = %id.short(), "file received and verified");
-                    core.store
+                    let recorded = core
+                        .store
                         .run(move |c| {
                             attachments::set_local(c, &id, &stored, sniffed.as_deref(), now)
                         })
-                        .await
+                        .await;
+                    if let Err(e) = recorded {
+                        warn!("could not record the download result: {e}");
+                    }
+                    // Only now, verified and recorded: the user's own copy. Its
+                    // failure is noted and does not undo the transfer.
+                    core.place_received(&row, &path).await;
+                    core.respond(&row, FileResponseStatus::Completed).await;
+                    core.file_notice(
+                        &row,
+                        format!("Received {}", row.name),
+                        format!("file-received:{}:{}", row.message_id, id.to_hex()),
+                    )
+                    .await;
                 }
                 Err(FilesError::Cancelled) => {
-                    core.store
-                        .run(move |c| attachments::set_state(c, &id, attachments::REMOTE))
-                        .await
+                    let (state, error, tell) = match intent {
+                        StopIntent::Pause => (attachments::PAUSED, None, None),
+                        StopIntent::Cancel => {
+                            core.blobs.discard_part(&id);
+                            (
+                                attachments::CANCELLED,
+                                None,
+                                Some(FileResponseStatus::Cancelled),
+                            )
+                        }
+                        // Nobody asked for it: the application is closing.
+                        StopIntent::None => (
+                            attachments::INTERRUPTED,
+                            Some("The application was closed during the transfer".to_string()),
+                            None,
+                        ),
+                    };
+                    let partial = core.blobs.part_len(&id);
+                    let recorded = core
+                        .store
+                        .run(move |c| attachments::stop(c, &id, state, error.as_deref(), partial))
+                        .await;
+                    if let Err(e) = recorded {
+                        warn!("could not record the stopped transfer: {e}");
+                    }
+                    if let Some(status) = tell {
+                        core.respond(&row, status).await;
+                    }
                 }
                 Err(e) => {
-                    warn!(file = %id.short(), "download failed: {e}");
-                    core.store
-                        .run(move |c| attachments::set_state(c, &id, attachments::FAILED))
-                        .await
+                    let partial = core.blobs.part_len(&id);
+                    let state = state_after(&e, partial);
+                    warn!(file = %id.short(), state, "download did not finish: {e}");
+                    let reason = e.to_string();
+                    let recorded = core
+                        .store
+                        .run(move |c| attachments::stop(c, &id, state, Some(&reason), partial))
+                        .await;
+                    if let Err(e) = recorded {
+                        warn!("could not record the download result: {e}");
+                    }
+                    // An interrupted transfer is still an accepted one: only a
+                    // failure is news for the sender.
+                    if state == attachments::FAILED {
+                        core.respond(&row, FileResponseStatus::Failed).await;
+                    }
+                    core.file_notice(
+                        &row,
+                        if state == attachments::FAILED {
+                            format!("Could not receive {}", row.name)
+                        } else {
+                            format!("Receiving {} was interrupted", row.name)
+                        },
+                        // A new attempt that fails is news again.
+                        format!("file-failed:{}:{}:{now}", row.message_id, id.to_hex()),
+                    )
+                    .await;
                 }
             };
-            if let Err(e) = result {
-                warn!("could not record the download result: {e}");
-            }
             core.attachment_changed(conv);
             core.emit_transfers();
             let status = core.network_status().await;
@@ -511,18 +741,28 @@ impl AppCore {
             };
             let core = self.clone();
             let result = fetch(&self.file_tls, &self.blobs, &req, |done, _total| {
+                #[cfg(test)]
+                {
+                    let ms = core
+                        .test_chunk_delay_ms
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if ms > 0 {
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                }
                 let emit = {
                     let mut map = core.transfers.lock().unwrap();
                     match map.get_mut(&id) {
                         Some(t) => {
                             t.view.done_bytes = done;
                             t.view.state = "active".into();
-                            // Measured rate over the last half second or more.
+                            // Measured over the last half second or more, then
+                            // smoothed: the time remaining is worked out from it.
                             let dt = t.mark_at.elapsed();
                             if dt >= Duration::from_millis(500) {
-                                t.view.bytes_per_sec = (done.saturating_sub(t.mark_bytes) as f64
-                                    / dt.as_secs_f64())
-                                    as u64;
+                                let sample =
+                                    done.saturating_sub(t.mark_bytes) as f64 / dt.as_secs_f64();
+                                t.view.bytes_per_sec = smoothed_speed(t.view.bytes_per_sec, sample);
                                 t.mark_at = Instant::now();
                                 t.mark_bytes = done;
                             }
@@ -559,9 +799,13 @@ impl AppCore {
         });
     }
 
-    /// Fetch what the policy allows without asking: images up to the configured size.
-    /// Never anything that could run.
+    /// Accept without asking what the user has allowed: pictures, when they
+    /// switched that on for this device, up to the size the organization's policy
+    /// sets. Never anything that could run. Off by default.
     pub(crate) async fn auto_download(self: &Arc<Self>, conv: ConversationId) {
+        if !self.config.read().await.ui.auto_accept_images {
+            return;
+        }
         let limit = u64::from(self.current_policy().await.auto_download_mb) * 1024 * 1024;
         if limit == 0 {
             return;
@@ -593,6 +837,8 @@ impl AppCore {
             .await
             .unwrap_or_default();
         for r in rows {
+            // Only a request nobody has answered yet: not one the user declined or
+            // cancelled, and not one that failed.
             if r.state == attachments::REMOTE
                 && r.mime.starts_with("image/")
                 && r.size <= limit
@@ -633,8 +879,383 @@ impl AppCore {
             .await?)
     }
 
+    /* ----------------------------------------------------- received files */
+
+    /// Where received files are placed now: the folder the user chose, or
+    /// `Received Files` in the operating system's Documents folder.
+    pub async fn received_dir(&self) -> ReceivedDirInfo {
+        let chosen = self.config.read().await.ui.download_dir.trim().to_string();
+        let default_path = self.paths.received_dir.clone();
+        let custom = !chosen.is_empty() && Path::new(&chosen).is_absolute();
+        ReceivedDirInfo {
+            path: if custom {
+                chosen
+            } else {
+                default_path.display().to_string()
+            },
+            default_path: default_path.display().to_string(),
+            custom,
+        }
+    }
+
+    /// The folder of a conversation inside Received Files: the other person of a
+    /// direct conversation, the name of a group or channel, "Notes to Self".
+    async fn received_folder(&self, conv: ConversationId) -> String {
+        let me = self
+            .employee_id()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        self.store
+            .run(move |c| {
+                let kind = qtonz_store::repo::groups::kind(c, &conv)?.unwrap_or_default();
+                if kind == conversations::KIND_NOTES {
+                    return Ok(conversations::NOTES_TITLE.to_string());
+                }
+                if qtonz_store::repo::broadcasts::is_kind(&kind) {
+                    return Ok("Broadcasts".to_string());
+                }
+                if kind == "dm" {
+                    let other = conversations::members(c, &conv)?
+                        .into_iter()
+                        .find(|m| *m != me);
+                    let name = other.and_then(|o| {
+                        qtonz_store::repo::directory::list_users(c)
+                            .ok()?
+                            .into_iter()
+                            .find(|u| u.employee_id == o)
+                            .map(|u| u.display_name)
+                    });
+                    return Ok(name.unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string()));
+                }
+                Ok(conversations::title(c, &conv)?.unwrap_or_default())
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Put the user's copy of a verified file into Received Files and record where
+    /// it is, or why it could not be made. Never fails the transfer: the file stays
+    /// in the application's store either way.
+    async fn place_received(&self, row: &attachments::AttachmentRow, stored: &Path) {
+        let root = PathBuf::from(self.received_dir().await.path);
+        let folder = self.received_folder(row.conversation_id).await;
+        let (name, src, id) = (row.name.clone(), stored.to_path_buf(), row.attachment_id);
+        let placed = tokio::task::spawn_blocking(move || {
+            crate::received::place(&root, &folder, &name, &src, &id)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        let (path, error) = match placed {
+            Ok(p) => (Some(p.display().to_string()), None),
+            Err(e) => {
+                warn!(file = %id.short(), "no copy in Received Files: {e}");
+                (None, Some(e))
+            }
+        };
+        let message = row.message_id;
+        let now = qtonz_store::now_ms();
+        if let Err(e) = self
+            .store
+            .run(move |c| {
+                attachments::set_received(c, &id, &message, path.as_deref(), error.as_deref(), now)
+            })
+            .await
+        {
+            warn!("could not record the copy in Received Files: {e}");
+        }
+    }
+
+    /// Every file received on this device, the most recently downloaded first.
+    pub async fn received_files(&self) -> Vec<ReceivedFileView> {
+        let loaded = self
+            .store
+            .run(|c| {
+                Ok((
+                    attachments::received(c, 2000)?,
+                    qtonz_store::repo::directory::list_users(c)?,
+                    conversations::list(c)?,
+                ))
+            })
+            .await;
+        let Ok((rows, users, convs)) = loaded else {
+            return vec![];
+        };
+        let me = self
+            .employee_id()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        let name_of = |emp: &str| {
+            users
+                .iter()
+                .find(|u| u.employee_id == emp)
+                .map(|u| u.display_name.clone())
+                .unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string())
+        };
+        let list: Vec<ReceivedFileView> = rows
+            .into_iter()
+            .map(|r| {
+                let source = crate::source::of_kind(&r.conversation_kind);
+                let conversation_title = match source {
+                    crate::source::DIRECT => convs
+                        .iter()
+                        .find(|c| c.conversation_id == r.attachment.conversation_id)
+                        .and_then(|c| c.members.iter().find(|m| **m != me))
+                        .map(|m| name_of(m))
+                        .unwrap_or_else(|| name_of(&r.sender_employee)),
+                    crate::source::NOTES => conversations::NOTES_TITLE.to_string(),
+                    crate::source::DEPARTMENT
+                    | crate::source::EVERYONE
+                    | crate::source::SELECTED => "Broadcast".to_string(),
+                    _ => r
+                        .conversation_title
+                        .clone()
+                        .unwrap_or_else(|| "Conversation".into()),
+                };
+                // A chat deleted on this computer is not in the list any more.
+                let listed = convs
+                    .iter()
+                    .any(|c| c.conversation_id == r.attachment.conversation_id);
+                ReceivedFileView {
+                    sender_name: name_of(&r.sender_employee),
+                    conversation_title,
+                    source: source.to_string(),
+                    is_program: Self::is_executable(&r.attachment),
+                    can_jump: r.message_visible
+                        && listed
+                        && !qtonz_store::repo::broadcasts::is_kind(&r.conversation_kind),
+                    missing: false,
+                    copy_missing: false,
+                    location: None,
+                    attachment: r.attachment,
+                }
+            })
+            .collect();
+        // What is really on disk, off the async threads.
+        tokio::task::spawn_blocking(move || {
+            list.into_iter()
+                .map(|mut v| {
+                    let copy = v
+                        .attachment
+                        .received_path
+                        .as_deref()
+                        .filter(|p| Path::new(p).is_file());
+                    let own = v.attachment.local_path.as_deref().filter(|p| {
+                        v.attachment.state == attachments::LOCAL && Path::new(p).is_file()
+                    });
+                    v.copy_missing =
+                        v.attachment.received_path.is_some() && copy.is_none() && own.is_some();
+                    v.missing = copy.is_none() && own.is_none();
+                    v.location = copy.or(own).map(str::to_string);
+                    v
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Open the folder of received files in the file manager (created if it is not
+    /// there yet).
+    pub async fn open_received_folder(&self) -> anyhow::Result<()> {
+        let root = PathBuf::from(self.received_dir().await.path);
+        std::fs::create_dir_all(&root)
+            .map_err(|e| anyhow!("cannot open {}: {e}", root.display()))?;
+        crate::platform::open_path(&root)?;
+        Ok(())
+    }
+
+    /// "Download again" on the Received Files screen: put the copy back from the
+    /// application's store when it still holds the file, otherwise fetch the file
+    /// again from someone who has it.
+    pub async fn restore_received(
+        self: &Arc<Self>,
+        message_id: &str,
+        attachment_id: &str,
+    ) -> anyhow::Result<()> {
+        let message = EventId::parse(message_id).map_err(|_| anyhow!("invalid message id"))?;
+        let id = hex_id(attachment_id)?;
+        let row = self
+            .store
+            .run(move |c| attachments::get(c, &id, &message))
+            .await?
+            .ok_or_else(|| anyhow!("this file is no longer part of the conversation"))?;
+        let own = row
+            .local_path
+            .clone()
+            .filter(|p| row.state == attachments::LOCAL && Path::new(p).is_file())
+            .map(PathBuf::from);
+        match own {
+            Some(path) => {
+                self.place_received(&row, &path).await;
+                self.attachment_changed(row.conversation_id);
+                let after = self
+                    .store
+                    .run(move |c| attachments::get(c, &id, &message))
+                    .await?;
+                match after.and_then(|r| r.copy_error) {
+                    Some(e) => bail!("Could not copy to Received Files: {e}"),
+                    None => Ok(()),
+                }
+            }
+            None => {
+                if row.state == attachments::LOCAL {
+                    self.store
+                        .run(move |c| attachments::forget_local(c, &id))
+                        .await?;
+                    self.attachment_changed(row.conversation_id);
+                }
+                self.download_attachment(message_id, attachment_id).await
+            }
+        }
+    }
+
+    /* ------------------------------------------------------ notifications */
+
+    /// What the popup shows for news about a file of a message, or `None` when
+    /// nothing should be shown: notifications or the "Files" kind switched off, Do
+    /// not disturb, a muted conversation.
+    async fn file_notice_content(
+        &self,
+        row: &attachments::AttachmentRow,
+        title: String,
+        key: String,
+    ) -> Option<NotificationContent> {
+        let ui = self.config.read().await.ui.clone();
+        if !ui.notifications_enabled || !ui.notify_files {
+            return None;
+        }
+        if self.presence.lock().unwrap().manual == qtonz_proto::hello::Presence::DoNotDisturb {
+            return None;
+        }
+        let (conv, message) = (row.conversation_id, row.message_id);
+        let (muted, kind, place, sender) = self
+            .store
+            .run(move |c| {
+                let kind = qtonz_store::repo::groups::kind(c, &conv)?.unwrap_or_default();
+                let place = if kind == "dm" {
+                    None
+                } else {
+                    conversations::title(c, &conv)?
+                };
+                let sender: Option<String> = c
+                    .query_row(
+                        "SELECT sender_employee FROM messages WHERE message_id = ?1",
+                        [&message],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let sender = sender.and_then(|s| {
+                    qtonz_store::repo::directory::list_users(c)
+                        .ok()?
+                        .into_iter()
+                        .find(|u| u.employee_id == s)
+                        .map(|u| u.display_name)
+                });
+                Ok((conversations::is_muted(c, &conv)?, kind, place, sender))
+            })
+            .await
+            .ok()?;
+        if muted {
+            return None;
+        }
+        let source = crate::source::of_kind(&kind);
+        let sender = sender.unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string());
+        Some(NotificationContent {
+            conversation_id: conv.to_string(),
+            source: source.to_string(),
+            title,
+            body: format!(
+                "From {sender} · {}",
+                crate::received::format_bytes(row.size)
+            ),
+            category: "file".into(),
+            category_label: crate::source::category_label("file", source).to_string(),
+            sender,
+            place: place.unwrap_or_default(),
+            message_id: Some(message.to_string()),
+            sound: ui.notification_sound,
+            key,
+        })
+    }
+
+    /// Announce that a transfer finished or failed on this device.
+    async fn file_notice(&self, row: &attachments::AttachmentRow, title: String, key: String) {
+        if let Some(n) = self.file_notice_content(row, title, key).await {
+            self.bus.emit(CoreEvent::FileNotice(n));
+        }
+    }
+
+    /// Answers about files have arrived. The sender's bubble shows every one of
+    /// them; a popup is raised only where it is one person's answer to this
+    /// employee and bad news: in a direct conversation, a file of ours that was
+    /// declined or could not be received. Never in a group.
+    pub(crate) async fn announce_file_responses(&self, events: Vec<EventId>) {
+        let Some(me) = self.employee_id().map(|e| e.to_string()) else {
+            return;
+        };
+        for event in events {
+            let found = self
+                .store
+                .run({
+                    let me = me.clone();
+                    move |c| {
+                        let Some(e) = qtonz_store::repo::events::get(c, &event)? else {
+                            return Ok(None);
+                        };
+                        let Ok(body) = cbor::decode::<FileResponse>(&e.body) else {
+                            return Ok(None);
+                        };
+                        if qtonz_store::repo::groups::kind(c, &e.conversation_id)?.as_deref()
+                            != Some("dm")
+                        {
+                            return Ok(None);
+                        }
+                        let mine: bool = c
+                            .query_row(
+                                "SELECT sender_employee = ?2 FROM messages WHERE message_id = ?1 AND deleted_ms IS NULL",
+                                (&body.message_id, &me),
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(false);
+                        if !mine {
+                            return Ok(None);
+                        }
+                        let who = qtonz_store::repo::directory::list_users(c)?
+                            .into_iter()
+                            .find(|u| u.employee_id == e.author_employee.as_str())
+                            .map(|u| u.display_name);
+                        Ok(attachments::get(c, &body.attachment_id, &body.message_id)?
+                            .map(|row| (row, body.status, who)))
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+            let Some((row, status, who)) = found else {
+                continue;
+            };
+            let who = who.unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string());
+            let title = match status {
+                FileResponseStatus::Declined => format!("{who} declined {}", row.name),
+                FileResponseStatus::Failed => format!("{who} could not receive {}", row.name),
+                _ => continue,
+            };
+            if let Some(mut n) = self
+                .file_notice_content(&row, title, format!("file-response:{event}"))
+                .await
+            {
+                // The file is this employee's own: the card names the other person.
+                n.body = crate::received::format_bytes(row.size);
+                n.sender = who;
+                self.bus.emit(CoreEvent::FileNotice(n));
+            }
+        }
+    }
+
     /* ----------------------------------------------------------- opening */
 
+    /// A file that is on this computer, and where to open it: the user's copy in
+    /// Received Files when there is one, otherwise the application's own.
     async fn local_attachment(
         &self,
         message_id: &str,
@@ -647,6 +1268,14 @@ impl AppCore {
             .run(move |c| attachments::get(c, &id, &message))
             .await?
             .ok_or_else(|| anyhow!("this file is no longer part of the conversation"))?;
+        if let Some(copy) = row
+            .received_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+        {
+            return Ok((row, copy));
+        }
         let path = row
             .local_path
             .clone()
@@ -682,7 +1311,9 @@ impl AppCore {
         attachment_id: &str,
     ) -> anyhow::Result<()> {
         let (row, path) = self.local_attachment(message_id, attachment_id).await?;
-        if Self::is_executable(&row) {
+        // By the name it was sent with, by what its content is, and by the name of
+        // the file that would actually be launched.
+        if Self::is_executable(&row) || is_executable_name(&path.to_string_lossy()) {
             bail!("\"{}\" is a program or script and is not opened from here. Use \"Show in folder\" if you trust its sender.", row.name);
         }
         crate::platform::open_path(&path)?;
@@ -701,7 +1332,86 @@ impl AppCore {
     }
 }
 
+/// The state a transfer is left in when it ended with `e` (not by the user's
+/// doing) and `partial` bytes of it are on disk.
+///
+/// *Failed*: what arrived was not the file (checksum), or the holder would not
+/// give it. *Interrupted*: the connection or the disk gave out part-way; what
+/// arrived is kept and a retry continues from it. With nothing on disk there is
+/// nothing to continue, so that is a failure too.
+pub(crate) fn state_after(e: &FilesError, partial: u64) -> &'static str {
+    match e {
+        FilesError::Mismatch
+        | FilesError::Refused(_)
+        | FilesError::WrongPeer
+        | FilesError::Proto(_)
+        | FilesError::Cancelled => attachments::FAILED,
+        FilesError::Io(_) | FilesError::Net(_) | FilesError::Invalid(_) => {
+            if partial > 0 {
+                attachments::INTERRUPTED
+            } else {
+                attachments::FAILED
+            }
+        }
+    }
+}
+
+/// The speed shown: each new half-second sample moves it by three tenths, so one
+/// slow or fast moment does not make the time remaining jump.
+pub(crate) fn smoothed_speed(previous: u64, sample: f64) -> u64 {
+    if previous == 0 {
+        sample.max(0.0) as u64
+    } else {
+        (previous as f64 * 0.7 + sample.max(0.0) * 0.3) as u64
+    }
+}
+
 /// Where attachments are kept for a data directory.
 pub(crate) fn blob_store(paths: &crate::paths::AppPaths) -> BlobStore {
     BlobStore::new(paths.attachments_dir.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_connection_is_interrupted_and_a_wrong_file_is_failed() {
+        let io = || FilesError::Io(std::io::Error::other("connection reset"));
+        assert_eq!(state_after(&io(), 4096), attachments::INTERRUPTED);
+        assert_eq!(
+            state_after(&FilesError::Invalid("the transfer ended early".into()), 1),
+            attachments::INTERRUPTED
+        );
+        // Nothing arrived: there is nothing to continue from.
+        assert_eq!(state_after(&io(), 0), attachments::FAILED);
+        // The bytes were not the file, or the holder refused: never "interrupted",
+        // however much is on disk.
+        assert_eq!(state_after(&FilesError::Mismatch, 0), attachments::FAILED);
+        assert_eq!(
+            state_after(&FilesError::Mismatch, 9999),
+            attachments::FAILED
+        );
+        assert_eq!(
+            state_after(&FilesError::Refused("not_found".into()), 9999),
+            attachments::FAILED
+        );
+        assert_eq!(
+            state_after(&FilesError::WrongPeer, 9999),
+            attachments::FAILED
+        );
+    }
+
+    #[test]
+    fn the_speed_shown_follows_the_samples_without_jumping() {
+        assert_eq!(
+            smoothed_speed(0, 1000.0),
+            1000,
+            "the first sample is the speed"
+        );
+        assert_eq!(smoothed_speed(1000, 1000.0), 1000);
+        assert_eq!(smoothed_speed(1000, 0.0), 700);
+        assert_eq!(smoothed_speed(1000, 2000.0), 1300);
+        assert_eq!(smoothed_speed(1000, -5.0), 700);
+    }
 }

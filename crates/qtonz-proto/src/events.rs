@@ -15,6 +15,9 @@ pub enum EventKind {
     ReadMarker = 6,
     Starred = 7,
     Unstarred = 8,
+    /// A recipient's answer to a file a message offers: accepted, declined,
+    /// received, failed or cancelled. Added with protocol version 5.
+    FileResponse = 9,
     GroupCreated = 10,
     GroupUpdated = 11,
     MemberAdded = 12,
@@ -42,6 +45,7 @@ impl EventKind {
             6 => ReadMarker,
             7 => Starred,
             8 => Unstarred,
+            9 => FileResponse,
             10 => GroupCreated,
             11 => GroupUpdated,
             12 => MemberAdded,
@@ -282,4 +286,42 @@ pub struct ChannelCreated {
     pub name: String,
     #[serde(default)]
     pub description: String,
+}
+
+/// What a recipient says about a file a message offers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
+#[repr(u8)]
+pub enum FileResponseStatus {
+    /// They pressed Accept: the transfer starts, or waits for a holder.
+    Accepted = 1,
+    /// They do not want it (they may still accept it later).
+    Declined = 2,
+    /// Their device holds the whole file and has checked it against its SHA-256.
+    Completed = 3,
+    /// Their device could not get a copy that matches.
+    Failed = 4,
+    /// They stopped the transfer and discarded what had arrived.
+    Cancelled = 5,
+}
+
+impl FileResponseStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Declined => "declined",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A recipient's answer about one file of one message (kind 9), written by the
+/// recipient in the conversation of that message. A later answer of the same
+/// employee about the same file replaces their earlier one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileResponse {
+    pub message_id: EventId,
+    pub attachment_id: ContentHash,
+    pub status: FileResponseStatus,
 }

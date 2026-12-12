@@ -182,9 +182,28 @@ export const api = {
     /** Send a file from this computer; resolves to the message id. */
     send: (conversationId: string, path: string, caption = "") =>
       call<string>("files_send", { conversationId, path, caption }),
-    /** Start or resume a download; progress arrives as `transfers_changed`. */
+    /**
+     * Accept a file: start fetching it. Also continues a paused or interrupted
+     * transfer and tries a failed one again. Progress arrives as `transfers_changed`.
+     */
     download: (messageId: string, attachmentId: string) => call<void>("files_download", { messageId, attachmentId }),
-    cancel: (attachmentId: string) => call<void>("files_cancel", { attachmentId }),
+    /** Decline on this computer; the sender is told. It can still be accepted later. */
+    decline: (messageId: string, attachmentId: string) => call<void>("files_decline", { messageId, attachmentId }),
+    /** Pause a running transfer; what has arrived is kept. */
+    pause: (attachmentId: string) => call<void>("files_pause", { attachmentId }),
+    /**
+     * Cancel and discard what has arrived. `messageId` names the message for a
+     * transfer that is not running (paused, interrupted, failed).
+     */
+    cancel: (attachmentId: string, messageId: string | null = null) =>
+      call<void>("files_cancel", { attachmentId, messageId }),
+    /** Every file received on this computer, the most recently downloaded first. */
+    received: () => call<T.ReceivedFileView[]>("files_received"),
+    receivedDir: () => call<T.ReceivedDirInfo>("files_received_dir"),
+    openReceivedFolder: () => call<void>("files_open_received_folder"),
+    /** "Download again": put the copy back into Received Files. */
+    restoreReceived: (messageId: string, attachmentId: string) =>
+      call<void>("files_restore_received", { messageId, attachmentId }),
     transfers: () => call<T.TransferView[]>("files_transfers"),
     /** Rejects for programs and scripts: those are only shown in their folder. */
     open: (messageId: string, attachmentId: string) => call<void>("files_open", { messageId, attachmentId }),

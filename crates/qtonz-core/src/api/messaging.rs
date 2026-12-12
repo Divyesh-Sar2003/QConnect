@@ -128,6 +128,48 @@ pub struct BroadcastStatus {
 }
 pub use qtonz_store::repo::groups::GroupMember;
 
+pub use qtonz_store::repo::attachments::FileResponseRow;
+
+/// A file this device received, as the Received Files screen lists it (`docs/11` §6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReceivedFileView {
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub attachment: AttachmentRow,
+    /// Display name of who sent it.
+    pub sender_name: String,
+    /// The person, group or channel it came in; "Notes to Self"; "Broadcast".
+    pub conversation_title: String,
+    /// `direct` | `group` | … (see [`crate::source`]).
+    pub source: String,
+    /// The file is on this computer no longer: neither the copy in Received Files
+    /// nor the application's own. It can be downloaded again.
+    pub missing: bool,
+    /// The copy in Received Files was made and has since been moved or deleted,
+    /// while the application still holds the file: it can be put back.
+    pub copy_missing: bool,
+    /// Where "Show in folder" leads: the copy in Received Files, or the
+    /// application's own copy when there is none. `None` when `missing`.
+    pub location: Option<String>,
+    /// The message is still shown in its conversation on this computer.
+    pub can_jump: bool,
+    /// A program or script: shown in its folder, never opened from here.
+    pub is_program: bool,
+}
+
+/// Where received files are placed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReceivedDirInfo {
+    /// The folder in use now.
+    pub path: String,
+    /// `Received Files` in the operating system's Documents folder.
+    pub default_path: String,
+    /// The user chose a folder of their own.
+    pub custom: bool,
+}
+
 /// A download in progress (or waiting for a free slot).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -143,8 +185,9 @@ pub struct TransferView {
     pub done_bytes: u64,
     /// `queued` | `active`
     pub state: String,
-    /// Measured rate of the last half second. Transfers are not throttled: this is
-    /// what the network and the two disks allow.
+    /// Measured rate, smoothed over the last samples so that the time remaining
+    /// does not jump; 0 until the first sample. Transfers are not throttled: this
+    /// is what the network and the two disks allow.
     #[ts(type = "number")]
     pub bytes_per_sec: u64,
 }

@@ -29,6 +29,7 @@ pub mod notifications;
 pub mod paths;
 pub mod platform;
 pub mod policy;
+pub mod received;
 pub mod signup;
 pub mod source;
 pub mod startup;

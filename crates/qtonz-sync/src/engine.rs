@@ -60,6 +60,9 @@ pub struct ReceiveOutcome {
     pub groups: Vec<ConversationId>,
     /// Notifications created for this employee by these events.
     pub notifications: usize,
+    /// Answers about files (`FileResponse`) that this batch brought and that were
+    /// applied: news for the sender of the file.
+    pub file_responses: Vec<EventId>,
 }
 
 /// What a new directory changed for the department channels held here.
@@ -554,6 +557,7 @@ impl SyncEngine {
                                 EventKind::ReadMarker
                                     | EventKind::ReactionAdded
                                     | EventKind::ReactionRemoved
+                                    | EventKind::FileResponse
                             ) {
                                 channel_news.push(e.conversation_id);
                             }
@@ -578,6 +582,13 @@ impl SyncEngine {
                     let stats = apply_pending(tx, conv, me.as_ref().map(|m| m.as_str()), now)?;
                     out.new_messages += stats.new_messages;
                     out.notifications += stats.new_notifications;
+                    // Not the ones a rebuild applied again: only what just arrived.
+                    out.file_responses.extend(
+                        stats
+                            .file_responses
+                            .into_iter()
+                            .filter(|id| inserted.contains(id)),
+                    );
                 }
                 // Forward to our own other devices (they are members of everything we are).
                 if let Some(me) = &me {
@@ -4264,5 +4275,319 @@ mod tests {
             .conversations
             .iter()
             .all(|c| c.conversation_id != conv));
+    }
+
+    /* ----------------------------------------------- file responses (H6) */
+
+    fn file_message(n: &Node, conv: ConversationId, file: &qtonz_proto::ContentHash) -> Authored {
+        n.engine
+            .author(
+                conv,
+                EventKind::MessageCreated,
+                cbor::encode(&MessageCreated {
+                    text: String::new(),
+                    mentions: vec![],
+                    reply_to: None,
+                    attachments: vec![AttachmentMeta {
+                        id: *file,
+                        name: "plan.pdf".into(),
+                        size: 10,
+                        mime: "application/pdf".into(),
+                        width: None,
+                        height: None,
+                        thumb: vec![],
+                    }],
+                    forwarded_from: None,
+                })
+                .unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn answer(
+        n: &Node,
+        conv: ConversationId,
+        message: EventId,
+        file: &qtonz_proto::ContentHash,
+        status: qtonz_proto::events::FileResponseStatus,
+    ) -> Result<Authored, SyncError> {
+        n.engine.author(
+            conv,
+            EventKind::FileResponse,
+            cbor::encode(&qtonz_proto::events::FileResponse {
+                message_id: message,
+                attachment_id: *file,
+                status,
+            })
+            .unwrap(),
+        )
+    }
+
+    fn answers(
+        n: &Node,
+        message: &EventId,
+        file: &qtonz_proto::ContentHash,
+    ) -> Vec<(String, String)> {
+        n.store
+            .with_conn(|c| qtonz_store::repo::attachments::responses(c, file, message))
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.employee_id, r.status))
+            .collect()
+    }
+
+    #[test]
+    fn a_file_response_reaches_the_sender_and_only_a_recipients_counts() {
+        use qtonz_proto::events::{FileResponse, FileResponseStatus as S};
+        let n = network(&["QT-A", "QT-B", "QT-C"]);
+        let (a, b, c) = (&n[0], &n[1], &n[2]);
+        let conv = a.engine.ensure_dm(&b.emp).unwrap();
+        let file = qtonz_proto::ContentHash::digest(b"the plan");
+        let sent = file_message(a, conv, &file);
+        let message = sent.event.id;
+        flush(a, b, true);
+        assert_eq!(unread_of(b, &conv), 1);
+        assert_eq!(unread_of(a, &conv), 0);
+
+        // The sender has the file: there is nothing for them to answer.
+        assert!(answer(a, conv, message, &file, S::Accepted).is_err());
+        // A file the message does not carry, and a message that does not exist.
+        let other = qtonz_proto::ContentHash::digest(b"something else");
+        assert!(answer(b, conv, message, &other, S::Accepted).is_err());
+        assert!(answer(b, conv, EventId::new(), &file, S::Accepted).is_err());
+        let before = log(b, &conv);
+
+        // B accepts: A learns it, as an answer and not as a message.
+        let accepted = answer(b, conv, message, &file, S::Accepted).unwrap();
+        assert_eq!(accepted.targets, vec![a.dev()]);
+        let out = a
+            .engine
+            .receive_batch(b.dev(), std::slice::from_ref(&accepted.event))
+            .unwrap();
+        a.engine.on_ack(b.dev(), &out.ack).unwrap();
+        assert_eq!(out.file_responses, vec![accepted.event.id]);
+        assert_eq!((out.new_messages, out.notifications), (0, 0));
+        assert_eq!(unread_of(a, &conv), 0, "an answer is never unread");
+        assert_eq!(
+            answers(a, &message, &file),
+            vec![("QT-B".into(), "accepted".into())]
+        );
+        assert_eq!(texts(a, &conv).len(), 1, "and never a message");
+        // Brought again, it is not news a second time.
+        let again = a
+            .engine
+            .receive_batch(b.dev(), std::slice::from_ref(&accepted.event))
+            .unwrap();
+        assert!(again.file_responses.is_empty());
+
+        // Declined, then accepted and received: the later answer stands, in
+        // whichever order the two arrive.
+        let declined = answer(b, conv, message, &file, S::Declined).unwrap();
+        let completed = answer(b, conv, message, &file, S::Completed).unwrap();
+        a.engine
+            .receive_batch(b.dev(), std::slice::from_ref(&completed.event))
+            .unwrap();
+        a.engine
+            .receive_batch(b.dev(), std::slice::from_ref(&declined.event))
+            .unwrap();
+        assert_eq!(
+            answers(a, &message, &file),
+            vec![("QT-B".into(), "completed".into())]
+        );
+        assert_eq!(
+            answers(b, &message, &file),
+            vec![("QT-B".into(), "completed".into())]
+        );
+        assert_eq!(log(a, &conv), log(b, &conv));
+        assert_eq!(log(b, &conv).len(), before.len() + 3);
+
+        // C is in the directory but not in this conversation. Its device writes the
+        // conversation into its own database and signs an answer properly: A takes
+        // nothing of it, whoever hands it over.
+        c.store
+            .with_tx(|tx| conversations::ensure_dm(tx, &conv, "QT-A", "QT-C", 1))
+            .unwrap();
+        c.engine
+            .receive_batch(a.dev(), std::slice::from_ref(&sent.event))
+            .unwrap();
+        let forged = answer(c, conv, message, &file, S::Declined).unwrap();
+        let held = log(a, &conv);
+        for from in [c.dev(), b.dev()] {
+            let out = a
+                .engine
+                .receive_batch(from, std::slice::from_ref(&forged.event))
+                .unwrap();
+            assert_eq!(
+                (out.inserted, out.rejected.len()),
+                (0, 1),
+                "{:?}",
+                out.rejected
+            );
+            assert!(out.file_responses.is_empty());
+        }
+        assert_eq!(log(a, &conv), held);
+        assert_eq!(
+            answers(a, &message, &file),
+            vec![("QT-B".into(), "completed".into())]
+        );
+
+        // B's own device skips its checks and signs an answer about a file the
+        // message does not carry: A stores the event and does not apply it.
+        let mut bad = completed.event.clone();
+        bad.id = EventId::new();
+        bad.seq += 1;
+        bad.lamport += 1;
+        bad.body = cbor::encode(&FileResponse {
+            message_id: message,
+            attachment_id: other,
+            status: S::Failed,
+        })
+        .unwrap();
+        bad.signature = b.engine.key.sign(&bad.signing_bytes().unwrap()).to_vec();
+        let out = a
+            .engine
+            .receive_batch(b.dev(), std::slice::from_ref(&bad))
+            .unwrap();
+        assert_eq!(out.inserted, 1);
+        assert!(out.file_responses.is_empty());
+        let state: i64 = a
+            .store
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT applied FROM events WHERE id = ?1",
+                    params![bad.id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(state, ev::REJECTED);
+        assert_eq!(
+            answers(a, &message, &file),
+            vec![("QT-B".into(), "completed".into())]
+        );
+
+        // The message deleted for everyone: its answers go, and a late one adds none.
+        let late = answer(b, conv, message, &file, S::Failed).unwrap();
+        a.engine
+            .author(
+                conv,
+                EventKind::MessageDeleted,
+                cbor::encode(&MessageDeleted {
+                    message_id: message,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(answers(a, &message, &file).is_empty());
+        a.engine
+            .receive_batch(b.dev(), std::slice::from_ref(&late.event))
+            .unwrap();
+        assert!(answers(a, &message, &file).is_empty());
+    }
+
+    #[test]
+    fn file_responses_in_a_group_follow_membership_and_a_rebuild() {
+        use qtonz_proto::events::FileResponseStatus as S;
+        let n = network(&["QT-A", "QT-B", "QT-C", "QT-D"]);
+        let (a, b, c, d) = (&n[0], &n[1], &n[2], &n[3]);
+        let conv = group(a, &[b, c], false);
+        flush(a, b, true);
+        flush(a, c, true);
+        let file = qtonz_proto::ContentHash::digest(b"minutes");
+        let sent = file_message(a, conv, &file);
+        let message = sent.event.id;
+        flush(a, b, true);
+        flush(a, c, true);
+
+        // Each member answers for themselves; everybody learns both answers.
+        let by_b = answer(b, conv, message, &file, S::Completed).unwrap();
+        let by_c = answer(c, conv, message, &file, S::Declined).unwrap();
+        assert!(by_b.targets.contains(&a.dev()) && by_b.targets.contains(&c.dev()));
+        for (from, x) in [(b, a), (b, c), (c, a), (c, b)] {
+            flush(from, x, true);
+        }
+        let want: Vec<(String, String)> = vec![
+            ("QT-B".into(), "completed".into()),
+            ("QT-C".into(), "declined".into()),
+        ];
+        for x in [a, b, c] {
+            let mut got = answers(x, &message, &file);
+            got.sort();
+            assert_eq!(got, want);
+            assert_eq!(texts(x, &conv).len(), 1);
+        }
+        assert_eq!(unread_of(a, &conv), 0);
+
+        // D is not in the group. An answer signed by D's device is stored (a group
+        // decides membership when it applies) and counts for nothing.
+        let mut forged = by_b.event.clone();
+        forged.id = EventId::new();
+        forged.author_device = d.dev();
+        forged.author_employee = d.emp.clone();
+        forged.seq = 1;
+        forged.lamport += 5;
+        forged.signature = d.engine.key.sign(&forged.signing_bytes().unwrap()).to_vec();
+        let out = a
+            .engine
+            .receive_batch(b.dev(), std::slice::from_ref(&forged))
+            .unwrap();
+        assert!(out.file_responses.is_empty());
+        let mut got = answers(a, &message, &file);
+        got.sort();
+        assert_eq!(got, want);
+
+        // The view rebuilt from the log gives the same answers.
+        a.store
+            .with_tx(|tx| {
+                let r: Result<(), SyncError> = (|| {
+                    let local = messages::wipe_view(tx, &conv)?;
+                    assert!(
+                        qtonz_store::repo::attachments::responses(tx, &file, &message)?.is_empty()
+                    );
+                    ev::reset_content(tx, &conv)?;
+                    let stats = apply_pending(tx, &conv, Some("QT-A"), 1)?;
+                    assert_eq!(stats.file_responses.len(), 2);
+                    messages::restore_local(tx, &local)?;
+                    Ok(())
+                })();
+                r.map_err(Into::into)
+            })
+            .unwrap();
+        let mut got = answers(a, &message, &file);
+        got.sort();
+        assert_eq!(got, want);
+
+        // C is removed. C's own device no longer writes an answer, and one signed
+        // by it all the same, after the removal, does not count.
+        a.engine
+            .author(
+                conv,
+                EventKind::MemberRemoved,
+                cbor::encode(&MemberChange {
+                    employee_id: c.emp.clone(),
+                    by: a.emp.clone(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        flush(a, c, true);
+        assert!(answer(c, conv, message, &file, S::Completed).is_err());
+        let mut late = by_c.event.clone();
+        late.id = EventId::new();
+        late.seq += 1;
+        late.lamport += 10;
+        late.body = cbor::encode(&qtonz_proto::events::FileResponse {
+            message_id: message,
+            attachment_id: file,
+            status: S::Completed,
+        })
+        .unwrap();
+        late.signature = c.engine.key.sign(&late.signing_bytes().unwrap()).to_vec();
+        a.engine
+            .receive_batch(c.dev(), std::slice::from_ref(&late))
+            .unwrap();
+        let mut got = answers(a, &message, &file);
+        got.sort();
+        assert_eq!(got, want);
     }
 }

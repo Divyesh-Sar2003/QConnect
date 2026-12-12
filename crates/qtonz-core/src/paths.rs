@@ -11,7 +11,13 @@ pub struct AppPaths {
     pub attachments_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub identity_dir: PathBuf,
+    /// Where received files are copied for the user unless they chose another
+    /// folder (`docs/11` §6). Created when the first file is placed in it.
+    pub received_dir: PathBuf,
 }
+
+/// Name of the folder for received files inside the user's Documents.
+pub const RECEIVED_FOLDER: &str = "Received Files";
 
 impl AppPaths {
     /// Default location for this OS:
@@ -28,10 +34,21 @@ impl AppPaths {
         } else {
             base.join("qtonz-connect")
         };
-        Ok(Self::from_data_dir(data_dir))
+        let mut paths = Self::from_data_dir(data_dir);
+        // The operating system's Documents folder; the home folder where there is
+        // none (a Linux account without XDG user directories). Without either, the
+        // folder beside the application's data that `from_data_dir` chose stays.
+        if let Some(documents) =
+            dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
+        {
+            paths.received_dir = documents.join(RECEIVED_FOLDER);
+        }
+        Ok(paths)
     }
 
     /// Use an explicit data directory (CLI `--data-dir`, tests, multiple instances on one PC).
+    /// Received files then go beside that data, not into the user's Documents, so
+    /// that a test or a second instance never writes there.
     pub fn from_data_dir(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir: PathBuf = data_dir.into();
         Self {
@@ -41,6 +58,7 @@ impl AppPaths {
             attachments_dir: data_dir.join("attachments"),
             logs_dir: data_dir.join("logs"),
             identity_dir: data_dir.join("identity"),
+            received_dir: data_dir.join(RECEIVED_FOLDER),
             data_dir,
         }
     }

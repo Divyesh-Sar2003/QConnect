@@ -44,6 +44,13 @@ pub struct UiConfig {
     pub notify_broadcasts: bool,
     /// Popups for files: one that arrives, a download that finished or failed.
     pub notify_files: bool,
+    /// Accept pictures without asking, up to the size the organization allows
+    /// (`auto_download_mb`) and never a program. Off unless the user switches it
+    /// on: nothing is transferred before Accept (`docs/11` §6).
+    pub auto_accept_images: bool,
+    /// Folder the user chose for received files. Empty: `Received Files` in the
+    /// operating system's Documents folder. Applies to files received from then on.
+    pub download_dir: String,
 }
 
 impl Default for UiConfig {
@@ -62,6 +69,8 @@ impl Default for UiConfig {
             notify_channels: true,
             notify_broadcasts: true,
             notify_files: true,
+            auto_accept_images: false,
+            download_dir: String::new(),
         }
     }
 }
@@ -240,6 +249,13 @@ impl AppConfig {
             issues.push(ConfigIssue {
                 field: "device_name".into(),
                 message: "device name is longer than 48 characters".into(),
+            });
+        }
+        let dir = self.ui.download_dir.trim();
+        if !dir.is_empty() && !Path::new(dir).is_absolute() {
+            issues.push(ConfigIssue {
+                field: "ui.download_dir".into(),
+                message: "the folder for received files must be a full path".into(),
             });
         }
         issues

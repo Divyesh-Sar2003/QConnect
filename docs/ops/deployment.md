@@ -135,6 +135,11 @@ same maintenance window. The new build also upgrades the database on first start
 after which the older build refuses to open that data folder, so there is no way back
 except a backup taken before the update.
 
+**The build with file acceptance (round H stage 6, `docs/11` §6) is protocol version 5**
+(version 4 came with the modules of `docs/09`). It does not talk to any earlier build,
+for the same reason and with the same consequences: update every computer in the same
+maintenance window. It also upgrades the database (schema 14).
+
 Uninstalling removes the
 program and the firewall rules, and leaves the user's data in place:
 

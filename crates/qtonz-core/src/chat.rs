@@ -263,7 +263,7 @@ impl AppCore {
         }
         let conv = ConversationId::parse(conversation_id).ok()?;
         let me = self.employee_id()?.to_string();
-        let (muted, last, users, group, kind, departments, replied_author, file_name) = self
+        let (muted, last, users, group, kind, departments, replied_author, file_name, file) = self
             .store
             .run(move |c| {
                 // For a department broadcast: the names of the departments addressed.
@@ -288,13 +288,20 @@ impl AppCore {
                 let last = messages::list(c, &conv, None, 1)?.pop();
                 // Whose message the newest one answers, and the file it carries.
                 let replied_author = last.as_ref().and_then(|m| m.reply_sender.clone());
-                let file_name = match last.as_ref() {
-                    Some(m) => qtonz_store::repo::attachments::for_message(c, &m.message_id)?
-                        .into_iter()
-                        .next()
-                        .map(|a| a.name),
+                // The first file, how many more there are, and whether this device
+                // still has to accept it.
+                let file = match last.as_ref() {
+                    Some(m) => {
+                        let files = qtonz_store::repo::attachments::for_message(c, &m.message_id)?;
+                        let more = files.len().saturating_sub(1);
+                        files.into_iter().next().map(|a| {
+                            let here = a.state == qtonz_store::repo::attachments::LOCAL;
+                            (a.name, a.size, here, more)
+                        })
+                    }
                     None => None,
                 };
+                let file_name = file.as_ref().map(|f| f.0.clone());
                 Ok((
                     conversations::is_muted(c, &conv)?,
                     last,
@@ -308,6 +315,7 @@ impl AppCore {
                     },
                     replied_author,
                     file_name,
+                    file,
                 ))
             })
             .await
@@ -350,17 +358,31 @@ impl AppCore {
         if !wanted {
             return None;
         }
-        // A message that is only a file is announced by the file's name.
-        let text = if file_only {
-            format!("\u{1F4CE} {}", file_name.as_deref().unwrap_or("File"))
-        } else {
-            text
-        };
         let sender = users
             .iter()
             .find(|u| u.employee_id == last.sender_employee)
             .map(|u| u.display_name.clone())
             .unwrap_or_else(|| crate::UNKNOWN_EMPLOYEE.to_string());
+        // A message that is only a file reads as what it is: a request that waits
+        // for Accept (nothing has been transferred), or, where this device already
+        // holds the same file, the file's name.
+        let request = match (&file, file_only) {
+            (Some((name, size, false, more)), true) => Some(format!(
+                "{sender} wants to send you {name} ({}){}",
+                crate::received::format_bytes(*size),
+                match more {
+                    0 => String::new(),
+                    1 => " and 1 more file".to_string(),
+                    n => format!(" and {n} more files"),
+                }
+            )),
+            _ => None,
+        };
+        let text = if file_only {
+            format!("\u{1F4CE} {}", file_name.as_deref().unwrap_or("File"))
+        } else {
+            text
+        };
         let title = crate::source::notification_title(
             source,
             &sender,
@@ -371,10 +393,11 @@ impl AppCore {
             mentioned,
         );
         // Where the title names the place and not the person, the body says who wrote.
-        let text = if title.contains(sender.as_str()) {
-            text
-        } else {
-            format!("{sender}: {text}")
+        let text = match request {
+            // The request names its sender itself.
+            Some(r) => r,
+            None if title.contains(sender.as_str()) => text,
+            None => format!("{sender}: {text}"),
         };
         let mut body: String = text.chars().take(NOTIFICATION_BODY_CHARS).collect();
         if text.chars().count() > NOTIFICATION_BODY_CHARS {
