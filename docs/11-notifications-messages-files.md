@@ -1475,3 +1475,18 @@ computer on the older build beside an updated one was not tried (its events were
 written by hand in the tests). A channel has no reaction test of its own (same
 read path as a group). The taskbar badge was not seen dropping; it counts the
 same list the test counts. macOS and Linux were not tried.
+
+### Stage 10 on screen — 13 December 2026
+
+Version 0.4.1, release programs on scratch data (one Admin, one employee).
+
+| Checked | Result |
+|---|---|
+| Three reactions in a row by one person on one message | after each, exactly one stands; the other computer shows only the last; one notification, not three |
+| The reacting person's own choice | marked in the quick row and on the chip |
+| Broadcast screen | "Clear after 12 hours" switch (off) and "Clear" in the header; "Remove from this computer" on each broadcast |
+| Clear with two unread broadcasts | the dialog says "Remove all 2" and that 2 are unread; after it the list is empty and the count on the rail is gone |
+| The sender's computer after that | still has both broadcasts |
+
+Not checked on screen: the automatic clearing after 12 hours (covered by tests
+with the time passed in), and the same on macOS and Linux.
