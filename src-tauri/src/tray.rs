@@ -58,3 +58,52 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     builder.build(app)?;
     Ok(())
 }
+
+/* ---------------------------------------------------------------- unread count */
+
+/// Show the unread count on the application's icon (`src/components/layout/AppBadge.tsx`).
+///
+/// `taskbar` is a small picture of the count for the task bar button on Windows,
+/// where the system draws it over the icon; macOS and Linux draw the number
+/// themselves from `count`. `tray` is the tray icon with the count on it. Without a
+/// picture, or with a count of zero, the plain icons come back. The main page draws
+/// the pictures, because it already has the logo and a canvas.
+#[tauri::command]
+pub fn app_badge(
+    app: AppHandle,
+    count: u32,
+    taskbar: Option<Vec<u8>>,
+    tray: Option<Vec<u8>>,
+    tooltip: Option<String>,
+) {
+    use tauri::image::Image;
+    let decode = |bytes: Option<Vec<u8>>| {
+        bytes
+            .filter(|b| !b.is_empty() && b.len() <= 256 * 1024)
+            .and_then(|b| Image::from_bytes(&b).ok().map(|i| i.to_owned()))
+    };
+    if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "windows")]
+        {
+            let overlay = if count > 0 { decode(taskbar) } else { None };
+            let _ = window.set_overlay_icon(overlay);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = taskbar;
+            let _ = window.set_badge_count(if count > 0 {
+                Some(i64::from(count))
+            } else {
+                None
+            });
+        }
+    }
+    if let Some(icon) = app.tray_by_id("main") {
+        let badged = if count > 0 { decode(tray) } else { None };
+        let picture = badged.or_else(|| app.default_window_icon().cloned());
+        let _ = icon.set_icon(picture);
+        if let Some(text) = tooltip.filter(|t| !t.is_empty() && t.len() <= 120) {
+            let _ = icon.set_tooltip(Some(text));
+        }
+    }
+}

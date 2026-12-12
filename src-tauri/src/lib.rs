@@ -33,6 +33,7 @@ macro_rules! command_list {
             commands::session::device_identity,
             commands::session::startup_status,
             commands::session::startup_quit,
+            tray::app_badge,
             toast::toast_ready,
             toast::toast_layout,
             toast::notification_open,

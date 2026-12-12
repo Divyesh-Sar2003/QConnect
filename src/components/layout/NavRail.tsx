@@ -52,9 +52,9 @@ const ICONS: Record<string, LucideIcon> = {
  */
 const ADMIN_NAV: NavEntry[] = IS_ADMIN_APP
   ? [
-      { id: "devices", to: "/network/devices", label: "Network Devices" },
-      { id: "network", to: "/network/settings", label: "Network Settings" },
-      { id: "admin", to: "/admin", label: "Administration" },
+      { id: "devices", to: "/network/devices", label: "Network Devices", short: "Devices" },
+      { id: "network", to: "/network/settings", label: "Network Settings", short: "Network" },
+      { id: "admin", to: "/admin", label: "Administration", short: "Admin" },
     ]
   : [];
 
@@ -72,20 +72,23 @@ function Item({ entry, active, count }: { entry: NavEntry; active: boolean; coun
   return (
     <Link
       to={entry.to}
-      // The label is hidden while the rail is collapsed: the tooltip says it then.
+      // The name under the icon may be a short one, and is left out in a low
+      // window: the tooltip says the full name.
       title={label}
       aria-label={label}
       aria-current={active ? "page" : undefined}
       data-nav={entry.id}
       className="nav-item"
     >
-      <Icon size={19} strokeWidth={STROKE} className="shrink-0" aria-hidden />
-      <span className="nav-label">{entry.label}</span>
-      {badge && (
-        <span className="nav-badge" data-tone={count?.tone} aria-hidden>
-          {badge}
-        </span>
-      )}
+      <span className="nav-icon">
+        <Icon size={20} strokeWidth={STROKE} aria-hidden />
+        {badge && (
+          <span className="nav-badge" data-tone={count?.tone} aria-hidden>
+            {badge}
+          </span>
+        )}
+      </span>
+      <span className="nav-label">{entry.short ?? entry.label}</span>
     </Link>
   );
 }
@@ -95,10 +98,11 @@ function Item({ entry, active, count }: { entry: NavEntry; active: boolean; coun
  * Employees, Saved Messages, Received Files, Notifications; in the Admin
  * application the administrator's three; Profile and Settings at the bottom.
  *
- * Icons with a label beside each. In a narrow or a low window the rail collapses
- * to icons with tooltips (`.nav-rail` in `index.css`); the middle part scrolls
- * when the window is too low for every entry, and Profile and Settings stay in
- * view.
+ * A narrow column, each place an icon in a tile with its name under it and its
+ * count on the corner of the tile (the owner's example, December 2026). In a low
+ * window the names are left out (`.nav-rail` in `index.css`); the middle part
+ * scrolls when the window is too low for every entry, and Profile and Settings
+ * stay in view.
  */
 export function NavRail() {
   const { pathname } = useLocation();
@@ -130,13 +134,7 @@ export function NavRail() {
     <nav className="nav-rail glass rounded-[var(--radius-tile)]" aria-label="Main">
       <div className="nav-brand" title={APP_TITLE}>
         <img src={logo} alt="" aria-hidden draggable={false} className="nav-logo" />
-        {/* Two lines in the Admin application: the whole name does not fit on one. */}
-        <span className="nav-label min-w-0 leading-tight">
-          <span className="block font-semibold text-[13px] tracking-tight text-[var(--text)] truncate">QTONZ CONNECT</span>
-          {IS_ADMIN_APP && (
-            <span className="block text-[10.5px] font-semibold uppercase tracking-[0.14em] text-brand-400">Admin</span>
-          )}
-        </span>
+        {IS_ADMIN_APP && <span className="nav-brand-tag">Admin</span>}
       </div>
       {/* Scrolls by itself when the window is too low for every entry. */}
       <div className="nav-scroll">

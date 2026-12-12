@@ -159,40 +159,47 @@ pre {
 }
 
 /* ---------------------------------------------------------------------------
-   The navigation rail (round H, stage 7; `components/layout/NavRail.tsx`).
+   The navigation rail (`components/layout/NavRail.tsx`).
 
-   Wide: an icon with its label beside it. In a narrow or a low window (the
-   smallest is 960 x 640) it collapses to icons, whose tooltips say the labels,
-   so that the conversation keeps its room. The middle part scrolls when the
-   window is too low for every entry; the brand and the two entries at the
-   bottom never scroll away.
+   A narrow column: each place is an icon in a tile with its name under it, and
+   a count on the corner of the tile. The current place has its tile filled. The
+   middle part scrolls when the window is too low for every entry; the logo and
+   the two entries at the bottom never scroll away. In a low window the names
+   are left out and the tooltips say them.
    --------------------------------------------------------------------------- */
 .nav-rail {
-  width: 212px;
+  width: 84px;
   flex-shrink: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 10px 0;
+  align-items: stretch;
+  padding: 12px 0 8px;
   overflow: hidden;
 }
 .nav-brand {
   flex-shrink: 0;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 10px;
-  padding: 0 14px;
-  margin-bottom: 8px;
-  min-width: 0;
+  gap: 4px;
+  margin-bottom: 10px;
 }
 /* The application's logo. Its corners are round in the picture itself. */
 .nav-logo {
   flex-shrink: 0;
-  height: 36px;
-  width: 36px;
+  height: 40px;
+  width: 40px;
   display: block;
   user-select: none;
   filter: drop-shadow(0 6px 14px rgba(51, 102, 255, 0.35));
+}
+.nav-brand-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--color-brand-400);
 }
 .nav-scroll {
   flex: 1 1 auto;
@@ -201,126 +208,130 @@ pre {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 4px;
   /* Room for the focus ring inside the part that clips. */
-  padding: 2px 8px;
+  padding: 2px 0;
+  /* A thin scrollbar shows when there are more entries than the window is high
+     (the Admin application in a window that is not maximized). */
+  scrollbar-width: thin;
 }
 .nav-foot {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 0 8px;
+  align-items: center;
+  gap: 4px;
 }
 .nav-rule {
   flex-shrink: 0;
+  align-self: stretch;
   height: 1px;
-  margin: 4px 6px;
+  margin: 4px 16px;
   background: var(--border);
 }
 .nav-item {
   position: relative;
   flex-shrink: 0;
+  width: 72px;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 10px;
-  height: 36px;
-  padding: 0 8px 0 12px;
-  border-radius: 10px;
+  gap: 3px;
+  padding: 2px 0 3px;
+  border-radius: 12px;
   color: var(--text-muted);
-  font-size: 13px;
-  font-weight: 500;
-  white-space: nowrap;
+  transition: color 150ms;
+}
+/* The tile the icon sits in. */
+.nav-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
   transition:
     background-color 150ms,
-    color 150ms;
+    color 150ms,
+    transform 150ms;
 }
 .nav-item:hover {
-  background: var(--surface-2);
   color: var(--text);
 }
+.nav-item:hover .nav-icon {
+  background: var(--surface-2);
+  transform: scale(1.05);
+}
 .nav-item:focus-visible {
-  outline-offset: 0;
-  border-radius: 10px;
+  outline-offset: 1px;
+  border-radius: 12px;
 }
 .nav-item[aria-current="page"] {
-  background: color-mix(in srgb, var(--color-brand-500) 14%, transparent);
-  color: var(--color-brand-500);
+  color: var(--text);
 }
-/* The mark of the current place, on the left edge of its entry. */
-.nav-item[aria-current="page"]::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 50%;
-  height: 18px;
-  width: 3px;
-  border-radius: 999px;
-  background: var(--color-brand-500);
-  transform: translateY(-50%);
+.nav-item[aria-current="page"] .nav-icon {
+  background: color-mix(in srgb, var(--color-brand-500) 26%, transparent);
+  color: var(--color-brand-400);
 }
 .nav-label {
-  flex: 1 1 auto;
-  min-width: 0;
+  max-width: 100%;
+  padding: 0 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.15;
+  text-align: center;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The count, on the corner of the tile. */
 .nav-badge {
-  flex-shrink: 0;
-  height: 18px;
-  min-width: 18px;
-  padding: 0 5px;
+  position: absolute;
+  top: -5px;
+  right: -7px;
+  height: 17px;
+  min-width: 17px;
+  padding: 0 4px;
   border-radius: 999px;
   display: grid;
   place-items: center;
-  background: var(--color-brand-500);
+  background: #e5484d;
   color: #fff;
-  font-size: 10.5px;
-  font-weight: 600;
+  font-size: 10px;
+  font-weight: 700;
   line-height: 1;
+  box-shadow: 0 0 0 2px var(--surface-solid, #0f1730);
 }
 .nav-badge[data-tone="warning"] {
   background: var(--color-warning);
   color: #000;
 }
 
-/* Collapsed: icons only. */
-@media (max-width: 1179px), (max-height: 719px) {
+/* A low window: icons only, so that every entry is in reach. */
+@media (max-height: 759px) {
   .nav-rail {
-    width: 64px;
+    width: 68px;
   }
-  .nav-brand {
-    justify-content: center;
-    padding: 0;
-  }
-  .nav-label {
+  .nav-label,
+  .nav-brand-tag {
     display: none;
   }
   .nav-item {
-    justify-content: center;
-    padding: 0;
+    width: 52px;
+    padding: 1px 0;
   }
-  .nav-badge {
-    position: absolute;
-    top: 1px;
-    right: 3px;
-    height: 16px;
-    min-width: 16px;
-    padding: 0 4px;
-    font-size: 10px;
+  .nav-icon {
+    width: 36px;
+    height: 36px;
   }
-}
-/* Low as well: every entry of the Admin application still fits at 640 high. */
-@media (max-height: 719px) {
-  .nav-item {
-    height: 34px;
+  .nav-scroll,
+  .nav-foot {
+    gap: 2px;
   }
   .nav-logo {
-    height: 32px;
-    width: 32px;
-    border-radius: 10px;
-    font-size: 15px;
+    height: 34px;
+    width: 34px;
   }
   .nav-brand {
     margin-bottom: 6px;

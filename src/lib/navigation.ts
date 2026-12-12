@@ -17,6 +17,8 @@ export interface NavEntry {
   /** Where its link leads. */
   to: string;
   label: string;
+  /** The name under the icon, where the full one is too long for the rail. */
+  short?: string;
   /**
    * Other paths that show this place as the current one. A path matches when it is
    * equal to one of these (or to `to`), or continues one of them after a `/`.
@@ -31,9 +33,9 @@ export const MAIN_NAV: NavEntry[] = [
   { id: "channels", to: "/messages/channels", label: "Channels" },
   { id: "broadcasts", to: "/broadcasts", label: "Broadcasts" },
   { id: "employees", to: "/employees", label: "Employees" },
-  { id: "saved", to: "/messages/saved", label: "Saved Messages" },
-  { id: "files", to: "/files", label: "Received Files" },
-  { id: "notifications", to: "/notifications", label: "Notifications" },
+  { id: "saved", to: "/messages/saved", label: "Saved Messages", short: "Saved" },
+  { id: "files", to: "/files", label: "Received Files", short: "Files" },
+  { id: "notifications", to: "/notifications", label: "Notifications", short: "Alerts" },
 ];
 
 /** The two at the bottom of the rail. */
