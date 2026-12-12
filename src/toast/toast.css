@@ -1,0 +1,186 @@
+/* The notification popup window. It has no page behind its cards. */
+html.toast-window,
+html.toast-window body,
+html.toast-window #root {
+  background: transparent !important;
+  overflow: hidden;
+  height: auto;
+  min-height: 0;
+  margin: 0;
+}
+
+.toast-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  /* Room for the cards' own shadow inside the window. */
+  padding: 0;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+.toast-card {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 34px 12px 12px;
+  border-radius: 14px;
+  background: #121a33;
+  color: #eef2ff;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  cursor: pointer;
+  animation: toast-in 260ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+html[data-theme="light"] .toast-card {
+  background: #ffffff;
+  color: #101828;
+  border-color: rgba(16, 24, 40, 0.14);
+}
+
+.toast-card:hover {
+  background: #182241;
+  border-color: rgba(120, 150, 255, 0.5);
+}
+
+html[data-theme="light"] .toast-card:hover {
+  background: #f5f7ff;
+}
+
+.toast-card.toast-leaving {
+  animation: toast-out 240ms ease-in both;
+  pointer-events: none;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes toast-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(60%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast-card,
+  .toast-card.toast-leaving {
+    animation-duration: 1ms;
+  }
+}
+
+.toast-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.toast-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.toast-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.toast-category {
+  flex: none;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.toast-place {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.7;
+}
+
+.toast-sender {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toast-body {
+  font-size: 12.5px;
+  line-height: 1.35;
+  opacity: 0.82;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.toast-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.55;
+  cursor: pointer;
+}
+
+.toast-close:hover {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+/* One colour per kind of news, readable on the dark and on the light card. */
+.toast-tone-direct { color: #6d93ff; }
+.toast-tone-group { color: #3fc58f; }
+.toast-tone-channel { color: #38bdf8; }
+.toast-tone-broadcast { color: #f5a742; }
+.toast-tone-mention { color: #f472b6; }
+.toast-tone-reaction { color: #facc15; }
+.toast-tone-file { color: #a78bfa; }
+
+html[data-theme="light"] .toast-tone-direct { color: #2f5be0; }
+html[data-theme="light"] .toast-tone-group { color: #12805a; }
+html[data-theme="light"] .toast-tone-channel { color: #0b76a8; }
+html[data-theme="light"] .toast-tone-broadcast { color: #b5670a; }
+html[data-theme="light"] .toast-tone-mention { color: #c02677; }
+html[data-theme="light"] .toast-tone-reaction { color: #946200; }
+html[data-theme="light"] .toast-tone-file { color: #6d43d6; }

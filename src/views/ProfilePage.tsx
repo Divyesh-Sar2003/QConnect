@@ -442,7 +442,7 @@ export function ProfilePage() {
             </div>
             <Toggle
               label="Show notifications for new messages"
-              description="Shown by the operating system when a message arrives while this window is not in front. Muted conversations and the Do not disturb presence never notify."
+              description="A card at the bottom-right corner of the screen when a message arrives while this window is not in front; a click on it opens the conversation. Muted conversations and the Do not disturb presence never notify. Which kinds are shown, and the sounds, are under Notifications."
               checked={config?.ui.notifications_enabled ?? true}
               disabled={!config || saving}
               onChange={(v) => {

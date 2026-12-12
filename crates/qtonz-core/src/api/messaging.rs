@@ -274,14 +274,31 @@ pub struct DeletionStatus {
     pub targets: Vec<DeletionTargetView>,
 }
 
-/// What the desktop shell shows as a native notification.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What the desktop shell shows as a notification popup (`docs/11` §2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct NotificationContent {
     pub conversation_id: String,
     /// `direct` | `group` | … (see [`crate::source`]); the title is worded from it.
     pub source: String,
     pub title: String,
     pub body: String,
+    /// What kind of news this is, as the popup labels it and as the sound is
+    /// chosen: `direct` | `group` | `channel` | `broadcast` | `mention` | `reply` |
+    /// `reaction` | `file`.
+    pub category: String,
+    /// The label for the category: "Direct message", "Group message", …
+    pub category_label: String,
+    /// Who it is from.
+    pub sender: String,
+    /// The group, channel or department it is in; empty for a direct message.
+    pub place: String,
+    /// The message to open and scroll to.
+    pub message_id: Option<String>,
+    /// A sound is due (sounds on, not Do not disturb).
+    pub sound: bool,
+    /// Names this news: one popup is shown per key, however often it is reported.
+    pub key: String,
 }
 
 /// Counters for the sync engine (diagnostics).

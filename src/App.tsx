@@ -26,6 +26,7 @@ import { AppContextMenu } from "./components/layout/AppContextMenu";
 import { SettingsLockGate } from "./components/layout/SettingsLockGate";
 import { APP_TITLE, IS_ADMIN_APP } from "./lib/flavor";
 import { SignUp } from "./components/onboarding/SignUp";
+import { NotificationBridge } from "./components/layout/NotificationBridge";
 
 /**
  * The startup screen first, the application once the core is running. Nothing of the
@@ -85,6 +86,7 @@ function MainApp() {
 
   return (
     <HashRouter>
+      <NotificationBridge />
       <div className="h-full w-full flex flex-col p-3 gap-3">
         <div className="flex-1 min-h-0 flex gap-3">
           <NavRail />

@@ -89,6 +89,12 @@ export interface UiConfig {
   notification_sound: boolean;
   /** Bell count and desktop notification when someone reacts to my message. */
   reaction_notifications: boolean;
+  /** Popups per kind of conversation, and for files. */
+  notify_direct: boolean;
+  notify_groups: boolean;
+  notify_channels: boolean;
+  notify_broadcasts: boolean;
+  notify_files: boolean;
 }
 
 export interface LoggingConfig {
@@ -1110,4 +1116,22 @@ export interface NameChangeView {
   device_name: string;
   /** When this device received it. */
   received_ms: number;
+}
+
+/* ---- Round H: notification popups ---- */
+
+/** One card of the notification popup, as the shell hands it over. */
+export interface NotificationContent {
+  conversation_id: string;
+  source: string;
+  title: string;
+  body: string;
+  /** `direct` | `group` | `channel` | `broadcast` | `mention` | `reply` | `reaction` | `file` */
+  category: string;
+  category_label: string;
+  sender: string;
+  place: string;
+  message_id: string | null;
+  sound: boolean;
+  key: string;
 }

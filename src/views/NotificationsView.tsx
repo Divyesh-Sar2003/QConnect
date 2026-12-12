@@ -1,3 +1,4 @@
+import { playSound } from "../lib/sounds";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 import { clsx } from "clsx";
@@ -58,7 +59,7 @@ export function NotificationsView() {
     }
   };
 
-  const setUi = (patch: { reaction_notifications?: boolean; notification_sound?: boolean }) => {
+  const setUi = (patch: Partial<NonNullable<typeof config>["ui"]>) => {
     if (!config) return;
     void saveConfig({ ...config, ui: { ...config.ui, ...patch } }).then(() => load());
   };
@@ -79,19 +80,56 @@ export function NotificationsView() {
         }
       />
       <div className="flex-1 overflow-y-auto px-6 py-4 flex flex-col gap-4">
-        <Section title="Preferences" description="These apply to this computer.">
+        <Section
+          title="Popups"
+          description="A small card at the bottom-right corner of the screen while this window is not in front. A click on it opens the conversation at that message. These apply to this computer. Do not disturb and muted conversations stay quiet; a mention, or an answer to one of your messages, is always shown."
+        >
+          <Toggle
+            label="Show notification popups"
+            checked={config?.ui.notifications_enabled ?? true}
+            disabled={!config || saving}
+            onChange={(v) => setUi({ notifications_enabled: v })}
+          />
+          {(
+            [
+              ["notify_direct", "Direct messages"],
+              ["notify_groups", "Group messages"],
+              ["notify_channels", "Department channels"],
+              ["notify_broadcasts", "Broadcasts"],
+              ["notify_files", "Files"],
+            ] as const
+          ).map(([key, label]) => (
+            <Toggle
+              key={key}
+              label={label}
+              checked={config?.ui[key] ?? true}
+              disabled={!config || saving || !(config?.ui.notifications_enabled ?? true)}
+              onChange={(v) => setUi({ [key]: v })}
+            />
+          ))}
+          <Toggle
+            label="Play a sound"
+            description="Each kind has its own short sound: direct message, group, channel, broadcast, mention, reaction, file."
+            checked={config?.ui.notification_sound ?? true}
+            disabled={!config || saving}
+            onChange={(v) => setUi({ notification_sound: v })}
+          />
+          <div className="flex flex-wrap gap-2 pt-1">
+            {(["direct", "group", "channel", "broadcast", "mention", "reaction", "file"] as const).map((c) => (
+              <Button key={c} size="sm" variant="ghost" onClick={() => playSound(c)}>
+                Hear: {c}
+              </Button>
+            ))}
+          </div>
+        </Section>
+
+        <Section title="Reactions" description="These apply to this computer.">
           <Toggle
             label="Tell me when someone reacts to my message"
             description="Shows the count on the bell and, while this window is not in front, a desktop notification. Do not disturb and muted conversations stay quiet whatever this is set to."
             checked={on}
             disabled={!config || saving}
             onChange={(v) => setUi({ reaction_notifications: v })}
-          />
-          <Toggle
-            label="Play a sound for a reaction"
-            checked={config?.ui.notification_sound ?? true}
-            disabled={!config || saving || !on}
-            onChange={(v) => setUi({ notification_sound: v })}
           />
         </Section>
 

@@ -273,7 +273,8 @@ impl AppCore {
     /// should be shown: notifications switched off, Do Not Disturb, a muted
     /// conversation, or the newest message being our own.
     pub async fn notification_for(&self, conversation_id: &str) -> Option<NotificationContent> {
-        if !self.config.read().await.ui.notifications_enabled {
+        let ui = self.config.read().await.ui.clone();
+        if !ui.notifications_enabled {
             return None;
         }
         if self.presence.lock().unwrap().manual == Presence::DoNotDisturb {
@@ -281,7 +282,7 @@ impl AppCore {
         }
         let conv = ConversationId::parse(conversation_id).ok()?;
         let me = self.employee_id()?.to_string();
-        let (muted, last, users, group, kind, departments) = self
+        let (muted, last, users, group, kind, departments, replied_author, file_name) = self
             .store
             .run(move |c| {
                 // For a department broadcast: the names of the departments addressed.
@@ -303,9 +304,19 @@ impl AppCore {
                     }
                     _ => None,
                 };
+                let last = messages::list(c, &conv, None, 1)?.pop();
+                // Whose message the newest one answers, and the file it carries.
+                let replied_author = last.as_ref().and_then(|m| m.reply_sender.clone());
+                let file_name = match last.as_ref() {
+                    Some(m) => qtonz_store::repo::attachments::for_message(c, &m.message_id)?
+                        .into_iter()
+                        .next()
+                        .map(|a| a.name),
+                    None => None,
+                };
                 Ok((
                     conversations::is_muted(c, &conv)?,
-                    messages::list(c, &conv, None, 1)?.pop(),
+                    last,
                     directory::list_users(c)?,
                     qtonz_store::repo::groups::meta(c, &conv)?,
                     qtonz_store::repo::groups::kind(c, &conv)?,
@@ -314,6 +325,8 @@ impl AppCore {
                         Some(_) => conversations::title(c, &conv)?,
                         None => departments,
                     },
+                    replied_author,
+                    file_name,
                 ))
             })
             .await
@@ -329,7 +342,35 @@ impl AppCore {
         if muted && !mentioned {
             return None;
         }
-        let text = last.text?;
+        let text = last.text.clone()?;
+        let reply_to_me = replied_author.as_deref() == Some(me.as_str());
+        let file_only = text.trim().is_empty() && file_name.is_some();
+        let category =
+            crate::source::notification_category(source, mentioned, reply_to_me, file_only);
+        // The switches are per kind of conversation. What is aimed at this employee
+        // (a mention, an answer to their message) is told whatever they say.
+        let wanted = match category {
+            "mention" | "reply" => true,
+            "file" => ui.notify_files,
+            _ => match source {
+                crate::source::DIRECT => ui.notify_direct,
+                crate::source::GROUP => ui.notify_groups,
+                crate::source::CHANNEL => ui.notify_channels,
+                crate::source::DEPARTMENT | crate::source::EVERYONE | crate::source::SELECTED => {
+                    ui.notify_broadcasts
+                }
+                _ => true,
+            },
+        };
+        if !wanted {
+            return None;
+        }
+        // A message that is only a file is announced by the file's name.
+        let text = if file_only {
+            format!("\u{1F4CE} {}", file_name.as_deref().unwrap_or("File"))
+        } else {
+            text
+        };
         let sender = users
             .iter()
             .find(|u| u.employee_id == last.sender_employee)
@@ -354,11 +395,23 @@ impl AppCore {
         if text.chars().count() > NOTIFICATION_BODY_CHARS {
             body.push('…');
         }
+        let place = group
+            .as_ref()
+            .map(|g| g.name.clone())
+            .or(departments)
+            .unwrap_or_default();
         Some(NotificationContent {
             conversation_id: conversation_id.to_string(),
             source: source.to_string(),
             title,
             body,
+            category: category.to_string(),
+            category_label: crate::source::category_label(category, source).to_string(),
+            sender,
+            place,
+            key: format!("message:{}", last.message_id),
+            message_id: Some(last.message_id.to_string()),
+            sound: ui.notification_sound,
         })
     }
 }

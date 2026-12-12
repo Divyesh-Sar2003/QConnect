@@ -171,6 +171,14 @@ impl AppCore {
             source: n.source.clone(),
             title: format!("{} reacted {emoji} to {what}", n.actor_name),
             body: n.excerpt.unwrap_or_default(),
+            category: "reaction".into(),
+            category_label: crate::source::category_label("reaction", &n.source).to_string(),
+            sender: n.actor_name.clone(),
+            place: n.place.clone(),
+            message_id: n.row.message_id.as_ref().map(|m| m.to_string()),
+            // The bell's own event carries the sound for a reaction.
+            sound: false,
+            key: format!("reaction:{}", n.row.id),
         })
     }
 }

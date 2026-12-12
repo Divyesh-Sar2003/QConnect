@@ -3731,6 +3731,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_notification_says_what_it_is_and_follows_the_switches() {
+        let (da, dn) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, n) = enrolled_pair(da.path(), dn.path()).await;
+        let conv = a.open_dm("QPL002").await.unwrap();
+        let m1 = a
+            .send_message(&conv, "budget meeting at 3", None)
+            .await
+            .unwrap();
+        wait_texts(&n, &conv, &["budget meeting at 3"], 10).await;
+
+        // Everything the popup needs to label the card and to open the message.
+        let note = n.notification_for(&conv).await.expect("a notification");
+        assert_eq!(note.category, "direct");
+        assert_eq!(note.category_label, "Direct message");
+        assert_eq!(note.sender, "Admin");
+        assert_eq!(note.place, "");
+        assert_eq!(note.message_id.as_deref(), Some(m1.as_str()));
+        assert_eq!(note.key, format!("message:{m1}"));
+        assert!(note.sound);
+        // Reported again, it is the same news: the shell shows one card per key.
+        assert_eq!(n.notification_for(&conv).await.unwrap().key, note.key);
+
+        // Sounds off: the card is still shown, silently.
+        let mut cfg = n.config().await;
+        cfg.ui.notification_sound = false;
+        n.update_config(cfg.clone()).await.unwrap();
+        assert!(!n.notification_for(&conv).await.unwrap().sound);
+
+        // Direct messages switched off: nothing for a direct message.
+        cfg.ui.notify_direct = false;
+        n.update_config(cfg.clone()).await.unwrap();
+        assert!(n.notification_for(&conv).await.is_none());
+
+        // An answer to one of this employee's own messages is told all the same.
+        let m2 = n.send_message(&conv, "which room?", None).await.unwrap();
+        wait_texts(&a, &conv, &["budget meeting at 3", "which room?"], 10).await;
+        let m3 = a.send_message(&conv, "room 4", Some(&m2)).await.unwrap();
+        wait_texts(
+            &n,
+            &conv,
+            &["budget meeting at 3", "which room?", "room 4"],
+            10,
+        )
+        .await;
+        let note = n.notification_for(&conv).await.expect("a reply is told");
+        assert_eq!(note.category, "reply");
+        assert_eq!(note.category_label, "Reply");
+        assert_eq!(note.message_id.as_deref(), Some(m3.as_str()));
+
+        // The switches of other kinds do not touch direct messages.
+        cfg.ui.notify_direct = true;
+        cfg.ui.notify_groups = false;
+        cfg.ui.notify_channels = false;
+        cfg.ui.notify_broadcasts = false;
+        n.update_config(cfg.clone()).await.unwrap();
+        a.send_message(&conv, "see you there", None).await.unwrap();
+        wait_texts(
+            &n,
+            &conv,
+            &[
+                "budget meeting at 3",
+                "which room?",
+                "room 4",
+                "see you there",
+            ],
+            10,
+        )
+        .await;
+        assert_eq!(n.notification_for(&conv).await.unwrap().category, "direct");
+
+        // Everything off at once.
+        cfg.ui.notifications_enabled = false;
+        n.update_config(cfg).await.unwrap();
+        assert!(n.notification_for(&conv).await.is_none());
+        a.shutdown().await;
+        n.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn typing_presence_search_stars_and_notifications() {
         let da = tempfile::tempdir().unwrap();
         let dn = tempfile::tempdir().unwrap();

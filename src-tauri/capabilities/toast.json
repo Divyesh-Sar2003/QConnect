@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "toast",
+  "description": "The notification popup window: it listens for cards and reports their size. It has no access to windows, dialogs or files.",
+  "windows": ["toast"],
+  "permissions": ["core:event:default"]
+}

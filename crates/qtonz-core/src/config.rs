@@ -34,6 +34,16 @@ pub struct UiConfig {
     /// Tell this employee when somebody reacts to one of their messages: the bell
     /// count and a desktop notification. Off: the history still lists the reactions.
     pub reaction_notifications: bool,
+    /// Popups for direct messages.
+    pub notify_direct: bool,
+    /// Popups for messages in groups.
+    pub notify_groups: bool,
+    /// Popups for messages in department channels.
+    pub notify_channels: bool,
+    /// Popups for broadcasts (company, department, chosen people).
+    pub notify_broadcasts: bool,
+    /// Popups for files: one that arrives, a download that finished or failed.
+    pub notify_files: bool,
 }
 
 impl Default for UiConfig {
@@ -47,6 +57,11 @@ impl Default for UiConfig {
             notifications_enabled: true,
             notification_sound: true,
             reaction_notifications: true,
+            notify_direct: true,
+            notify_groups: true,
+            notify_channels: true,
+            notify_broadcasts: true,
+            notify_files: true,
         }
     }
 }

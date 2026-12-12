@@ -47,6 +47,49 @@ pub fn label(source: &str) -> &'static str {
     }
 }
 
+/// What a notification about a message is filed under (`docs/11` §2): the kind of
+/// conversation, unless the message is aimed at this employee (they are mentioned,
+/// or it answers one of their messages) or is nothing but a file.
+pub fn notification_category(
+    source: &str,
+    mentioned: bool,
+    reply_to_me: bool,
+    file_only: bool,
+) -> &'static str {
+    if mentioned {
+        "mention"
+    } else if reply_to_me {
+        "reply"
+    } else if file_only {
+        "file"
+    } else {
+        match source {
+            DIRECT => "direct",
+            GROUP => "group",
+            CHANNEL => "channel",
+            DEPARTMENT | EVERYONE | SELECTED => "broadcast",
+            _ => "direct",
+        }
+    }
+}
+
+/// The words on the popup for a category and the conversation it came from.
+pub fn category_label(category: &str, source: &str) -> &'static str {
+    match (category, source) {
+        ("mention", _) => "Mention",
+        ("reply", _) => "Reply",
+        ("reaction", _) => "Reaction",
+        ("file", _) => "File",
+        (_, DIRECT) => "Direct message",
+        (_, GROUP) => "Group message",
+        (_, CHANNEL) => "Channel message",
+        (_, DEPARTMENT) => "Department broadcast",
+        (_, EVERYONE) => "Company broadcast",
+        (_, SELECTED) => "Broadcast",
+        _ => "Message",
+    }
+}
+
 /// Title of a desktop notification. `place` is the group name (or, later, the
 /// department names); `mentioned` is true when this employee is mentioned.
 pub fn notification_title(
@@ -89,6 +132,30 @@ mod tests {
             assert_eq!(of_kind(other), UNKNOWN, "{other:?}");
             assert_ne!(label(of_kind(other)), "Direct");
         }
+    }
+
+    #[test]
+    fn a_notification_is_filed_by_what_it_is_to_the_reader() {
+        assert_eq!(notification_category(DIRECT, false, false, false), "direct");
+        assert_eq!(notification_category(GROUP, false, false, false), "group");
+        assert_eq!(
+            notification_category(CHANNEL, false, false, false),
+            "channel"
+        );
+        for s in [DEPARTMENT, EVERYONE, SELECTED] {
+            assert_eq!(notification_category(s, false, false, false), "broadcast");
+        }
+        // Aimed at the reader: that is the news, wherever it was written.
+        assert_eq!(notification_category(GROUP, true, true, true), "mention");
+        assert_eq!(notification_category(GROUP, false, true, true), "reply");
+        assert_eq!(notification_category(DIRECT, false, false, true), "file");
+        assert_eq!(category_label("group", GROUP), "Group message");
+        assert_eq!(category_label("channel", CHANNEL), "Channel message");
+        assert_eq!(category_label("direct", DIRECT), "Direct message");
+        assert_eq!(category_label("broadcast", EVERYONE), "Company broadcast");
+        assert_eq!(category_label("reply", GROUP), "Reply");
+        // Never a direct message by accident.
+        assert_ne!(category_label("group", UNKNOWN), "Direct message");
     }
 
     #[test]

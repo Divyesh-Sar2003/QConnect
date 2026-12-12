@@ -10,6 +10,7 @@ mod commands;
 mod events;
 mod startup;
 mod state;
+mod toast;
 mod tray;
 
 use qtonz_core::{AppCore, AppPaths};
@@ -32,6 +33,9 @@ macro_rules! command_list {
             commands::session::device_identity,
             commands::session::startup_status,
             commands::session::startup_quit,
+            toast::toast_ready,
+            toast::toast_layout,
+            toast::notification_open,
             commands::update::update_check,
             commands::update::update_install,
             commands::network::network_status,
@@ -205,6 +209,7 @@ pub fn run() {
             // core that normally answers that does not exist yet.
             let state = std::sync::Arc::new(startup::StartupState::default());
             app.manage(state.clone());
+            app.manage(toast::ToastState::default());
             tray::setup(app.handle())?;
             // The other of the two applications may be running on the same data.
             match startup::lock_data_dir(&paths.data_dir) {
@@ -240,6 +245,7 @@ pub fn run() {
                             &state,
                             startup::dashboard(StepState::Running, ""),
                         );
+                        toast::create(&handle);
                         events::bridge(handle.clone(), core.clone());
                         events::idle_watch(core.clone());
                         let ui = core.config().await.ui;
