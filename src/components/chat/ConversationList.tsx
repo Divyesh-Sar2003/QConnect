@@ -9,7 +9,8 @@ import type { ConversationView, MessageSource, SearchHit } from "../../lib/types
 import { employeePresence, useChatStore } from "../../stores/chat";
 import { useIdentityStore } from "../../stores/identity";
 import { Button, Input } from "../ui";
-import { Avatar, PresenceMenu } from "./Avatar";
+import { Avatar, NotesAvatar, PresenceMenu } from "./Avatar";
+import { conversationsFor } from "../../lib/chatList";
 import { SourceBadge, sourceOfKind } from "./SourceBadge";
 import { NewChannelForm } from "./NewChannelForm";
 import { SavedList } from "./SavedList";
@@ -110,18 +111,8 @@ export function ConversationList({ filter }: { filter: string }) {
   const titleOf = (conversationId: string) =>
     conversations.find((c) => c.conversation_id === conversationId)?.display_title ?? "Conversation";
 
-  const shown = useMemo(() => {
-    switch (filter) {
-      case "unread":
-        return conversations.filter((c) => c.unread_count > 0);
-      case "dm":
-        return conversations.filter((c) => c.kind === "dm");
-      case "groups":
-        return conversations.filter((c) => c.kind === "group" || c.kind === "channel");
-      default:
-        return conversations;
-    }
-  }, [conversations, filter]);
+  // Notes to Self are the first entry of "All" and in no other filter.
+  const shown = useMemo(() => conversationsFor(filter, conversations), [conversations, filter]);
 
   const people = useMemo(() => {
     const f = personFilter.trim().toLowerCase();
@@ -403,7 +394,14 @@ function ConversationItem({
   presence: ReturnType<typeof employeePresence>;
   onClick: () => void;
 }) {
-  const preview = typing
+  const preview = c.is_notes
+    ? // One's own notes: no "You:", and a deleted note leaves nothing to say.
+      c.last_sender && c.last_text != null
+      ? c.last_text === ""
+        ? "📎 File"
+        : c.last_text
+      : "Only you can see this"
+    : typing
     ? "typing…"
     : c.last_sender
       ? `${c.last_sender === me ? "You: " : lastSenderName ? `${lastSenderName.split(" ")[0]}: ` : ""}${
@@ -419,25 +417,30 @@ function ConversationItem({
     <button
       type="button"
       onClick={onClick}
+      data-notes={c.is_notes || undefined}
       className={clsx(
         "w-full flex items-center gap-3 px-2.5 py-2.5 rounded-xl text-left transition-colors",
         active ? "bg-brand-500/12" : "hover:bg-[var(--surface-2)]",
       )}
     >
-      <Avatar
-        id={c.peer_employee ?? c.conversation_id}
-        name={c.display_title}
-        image={c.avatar}
-        presence={c.kind === "dm" ? presence : undefined}
-      />
+      {c.is_notes ? (
+        <NotesAvatar />
+      ) : (
+        <Avatar
+          id={c.peer_employee ?? c.conversation_id}
+          name={c.display_title}
+          image={c.avatar}
+          presence={c.kind === "dm" ? presence : undefined}
+        />
+      )}
       <span className="flex-1 min-w-0">
         <span className="flex items-center gap-1.5">
           <span className={clsx("flex-1 truncate text-[13.5px]", c.unread_count > 0 ? "font-semibold" : "font-medium")}>
             {c.display_title}
           </span>
           <SourceBadge source={c.source} />
-          {c.is_pinned && <Pin size={12} className="text-faint shrink-0" />}
-          {c.is_muted && <BellOff size={12} className="text-faint shrink-0" />}
+          {c.is_pinned && !c.is_notes && <Pin size={12} className="text-faint shrink-0" />}
+          {c.is_muted && !c.is_notes && <BellOff size={12} className="text-faint shrink-0" />}
           <span className="text-[11px] text-faint shrink-0">{formatListTime(c.last_message_ms)}</span>
         </span>
         <span className="flex items-center gap-2 mt-0.5">

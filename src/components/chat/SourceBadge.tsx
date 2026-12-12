@@ -1,10 +1,11 @@
 import { clsx } from "clsx";
-import { Building2, CircleHelp, Hash, Megaphone, User, UserCheck, Users } from "lucide-react";
+import { Building2, CircleHelp, Hash, Megaphone, NotebookPen, User, UserCheck, Users } from "lucide-react";
 import type { ConversationKind, MessageSource } from "../../lib/types";
 
 /**
  * The source for a stored conversation kind. Mirrors `qtonz_core::source::of_kind`:
- * only `dm` is direct, and a kind this build does not know is `unknown`.
+ * only `dm` is direct, `notes` are one's own Notes to Self, and a kind this build
+ * does not know is `unknown`.
  */
 export function sourceOfKind(kind: ConversationKind | undefined | null): MessageSource {
   switch (kind) {
@@ -14,6 +15,8 @@ export function sourceOfKind(kind: ConversationKind | undefined | null): Message
       return "group";
     case "channel":
       return "channel";
+    case "notes":
+      return "notes";
     case "broadcast_dept":
       return "department";
     case "broadcast_all":
@@ -43,6 +46,12 @@ const SOURCES: Record<MessageSource, { label: string; hint: string; icon: typeof
     hint: "Department channel: everyone the directory lists in the department",
     icon: Hash,
     tone: "bg-success/12 text-success border-success/25",
+  },
+  notes: {
+    label: "Notes",
+    hint: "Notes to Self: only you can see this",
+    icon: NotebookPen,
+    tone: "bg-warning/12 text-warning border-warning/25",
   },
   department: {
     label: "Department",

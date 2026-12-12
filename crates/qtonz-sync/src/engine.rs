@@ -123,6 +123,19 @@ impl SyncEngine {
         Ok(conv)
     }
 
+    /// Make sure this employee's Notes to Self conversation exists and return its
+    /// id: a conversation whose only member is this employee. Its id is derived
+    /// from the employee id, so every device of the employee names the same one,
+    /// and its events go to those devices and to nobody else (the targets of
+    /// [`Self::author`] are the devices of the members).
+    pub fn ensure_notes(&self) -> Result<ConversationId, SyncError> {
+        let me = self.require_me()?;
+        let conv = ConversationId::for_notes(&me);
+        self.store
+            .with_tx(|tx| conversations::ensure_notes(tx, &conv, me.as_str(), now_ms()))?;
+        Ok(conv)
+    }
+
     /// Create, sign, store and apply an event, and queue it for every other device of
     /// every member. Fails (and stores nothing) if the event would not apply, e.g. an
     /// edit of somebody else's message.
@@ -195,6 +208,15 @@ impl SyncEngine {
                     }
                 }
                 targets.retain(|d| *d != ours);
+                // Notes to Self go to this employee's own devices and nowhere else,
+                // whatever the member table says.
+                if conversations::is_notes(tx, &conv)? {
+                    if conv != ConversationId::for_notes(&me) {
+                        return Err(SyncError::NotMember);
+                    }
+                    let mine = devices_of(tx, me.as_str())?;
+                    targets.retain(|d| mine.contains(d));
+                }
                 for t in &targets {
                     sync_queue::enqueue(tx, &e.id, t, now)?;
                 }
@@ -958,7 +980,14 @@ fn shared_conversations(
     } else {
         // "Ever", not "currently": someone removed from a group must still learn
         // that they were removed. What they receive is limited by `Visibility`.
-        Ok(groups::with_member_ever(conn, peer_emp)?)
+        // Never somebody's Notes to Self: those are shared with nobody.
+        let mut shared = Vec::new();
+        for conv in groups::with_member_ever(conn, peer_emp)? {
+            if !conversations::is_notes(conn, &conv)? {
+                shared.push(conv);
+            }
+        }
+        Ok(shared)
     }
 }
 
@@ -979,6 +1008,8 @@ pub fn is_control(kind: EventKind) -> bool {
 /// Which events of a conversation an employee's devices may receive.
 ///
 /// * Direct conversation: everything.
+/// * Notes to Self: everything, to the owner; the owner is the only member, so no
+///   other employee ever gets as far as this check ([`shared_conversations`]).
 /// * Broadcast: everything (only members share it, and its member list never changes).
 /// * Department channel: everything while the directory lists them in the department,
 ///   nothing otherwise.
@@ -1218,6 +1249,29 @@ fn validate(
         .as_deref()
         .is_some_and(|k| k == "group" || broadcasts::is_kind(k))
     {
+        return Ok(());
+    }
+    // Notes to Self: written by one employee, on their own devices, for their own
+    // devices. Nothing in such a conversation is taken from, or on behalf of,
+    // anybody else, whatever the member list of this device says; and a device
+    // holds no notes but those of its own employee.
+    let own_notes = me.map(ConversationId::for_notes);
+    if kind.as_deref() == Some(conversations::KIND_NOTES) || own_notes == Some(e.conversation_id) {
+        let Some(me) = me else {
+            return Err("not enrolled".into());
+        };
+        if own_notes != Some(e.conversation_id) {
+            return Err("these are the notes of another employee".into());
+        }
+        if author != me.as_str() {
+            return Err("only its owner writes in a notes conversation".into());
+        }
+        if from_emp != me.as_str() {
+            return Err("notes are accepted only from the owner's own devices".into());
+        }
+        // The first note written on another device of this employee.
+        conversations::ensure_notes(conn, &e.conversation_id, me.as_str(), now_ms())
+            .map_err(|x| x.to_string())?;
         return Ok(());
     }
     if !conversations::exists(conn, &e.conversation_id).map_err(|x| x.to_string())? {
@@ -3997,5 +4051,218 @@ mod tests {
             "only the message that came after reading"
         );
         assert!(!b.store.with_conn(conversations::list).unwrap()[0].marked_unread);
+    }
+
+    /// Notes to Self (`docs/11` §5): a conversation of one employee. Its events go
+    /// to that employee's other devices and to nobody else, by queue or by offer,
+    /// and nothing is taken into it from, or through, another employee's device.
+    #[test]
+    fn notes_go_to_the_owners_devices_and_are_taken_from_nobody_else() {
+        let n = network(&["QT-A", "QT-A", "QT-B"]);
+        let (a1, a2, b) = (&n[0], &n[1], &n[2]);
+        let conv = a1.engine.ensure_notes().unwrap();
+        assert_eq!(conv, ConversationId::for_notes(&a1.emp));
+        assert_eq!(a1.engine.ensure_notes().unwrap(), conv, "made once");
+        assert_ne!(conv, ConversationId::for_notes(&b.emp));
+        let au = a1
+            .engine
+            .author(conv, EventKind::MessageCreated, msg("buy milk"))
+            .unwrap();
+        // Queued for the owner's other device only.
+        assert_eq!(au.targets, vec![a2.dev()]);
+        assert!(a1.engine.take_queue(b.dev()).unwrap().is_empty());
+        // Not offered to B, and not given to B when B asks for it by its id,
+        // in a partial offer or in a full one.
+        let offer = a1.engine.offer(b.dev()).unwrap().unwrap();
+        assert!(offer
+            .conversations
+            .iter()
+            .all(|c| c.conversation_id != conv));
+        for partial in [true, false] {
+            let ask = SyncOffer {
+                conversations: vec![ConversationFrontier {
+                    conversation_id: conv,
+                    frontier: vec![],
+                    missing: vec![],
+                }],
+                partial,
+                reply: false,
+            };
+            assert!(a1.engine.on_offer(b.dev(), &ask).unwrap().is_empty());
+        }
+
+        // The genuine event, handed on by B's device, is not taken by A's other
+        // device: notes come from the owner's own devices only.
+        let out = a2
+            .engine
+            .receive_batch(b.dev(), std::slice::from_ref(&au.event))
+            .unwrap();
+        assert!(out.ack.is_empty());
+        assert!(out.rejected[0].1.contains("own devices"), "{out:?}");
+        assert!(!a2
+            .store
+            .with_conn(|c| conversations::exists(c, &conv))
+            .unwrap());
+
+        // From A's first device it arrives, and makes the conversation there: of
+        // the notes kind, with the owner as its only member.
+        flush(a1, a2, true);
+        assert_eq!(view(a2, &conv).len(), 1);
+        assert_eq!(
+            a2.store
+                .with_conn(|c| groups::kind(c, &conv))
+                .unwrap()
+                .as_deref(),
+            Some(conversations::KIND_NOTES)
+        );
+        assert_eq!(
+            a2.store
+                .with_conn(|c| conversations::members(c, &conv))
+                .unwrap(),
+            vec!["QT-A".to_string()]
+        );
+        let row = &a1
+            .store
+            .with_conn(|c| messages::list(c, &conv, None, 10))
+            .unwrap()[0];
+        assert_eq!(row.send_state, "delivered_all");
+        // Never unread, on the device that wrote it or on the other.
+        for node in [a1, a2] {
+            let rows = node.store.with_conn(conversations::list).unwrap();
+            assert_eq!(rows[0].unread_count, 0);
+        }
+        // The second device passes it on to nobody.
+        assert_eq!(a2.engine.pending_count(), 0);
+        assert!(a2.engine.take_queue(b.dev()).unwrap().is_empty());
+        let offer = a2.engine.offer(b.dev()).unwrap().unwrap();
+        assert!(offer
+            .conversations
+            .iter()
+            .all(|c| c.conversation_id != conv));
+
+        // B signs a message into A's notes with its own key.
+        let forge = |conv: ConversationId, text: &str| {
+            let mut e = Event {
+                id: EventId::new(),
+                conversation_id: conv,
+                author_device: b.dev(),
+                author_employee: b.emp.clone(),
+                seq: 1,
+                lamport: 5,
+                created_ms: 1,
+                kind: EventKind::MessageCreated,
+                body: msg(text),
+                signature: vec![],
+            };
+            e.signature = b.engine.key.sign(&e.signing_bytes().unwrap()).to_vec();
+            e
+        };
+        let before = log(a1, &conv);
+        let out = a1
+            .engine
+            .receive_batch(b.dev(), &[forge(conv, "I was here")])
+            .unwrap();
+        assert!(out.ack.is_empty() && out.inserted == 0);
+        assert!(out.rejected[0].1.contains("only its owner"), "{out:?}");
+        assert_eq!(log(a1, &conv), before);
+        assert_eq!(view(a1, &conv).len(), 1);
+        // B's own notes are no conversation of A's.
+        let theirs = ConversationId::for_notes(&b.emp);
+        let out = a1
+            .engine
+            .receive_batch(b.dev(), &[forge(theirs, "mine")])
+            .unwrap();
+        assert!(out.ack.is_empty());
+        assert!(!a1
+            .store
+            .with_conn(|c| conversations::exists(c, &theirs))
+            .unwrap());
+
+        // An edit and a deletion made on the second device reach the first. A
+        // deleted note leaves no line behind on either.
+        a2.engine
+            .author(
+                conv,
+                EventKind::MessageEdited,
+                cbor::encode(&MessageEdited {
+                    message_id: au.event.id,
+                    text: "buy oat milk".into(),
+                    mentions: vec![],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        flush(a2, a1, true);
+        assert_eq!(view(a1, &conv)[0].1.as_deref(), Some("buy oat milk"));
+        a2.engine
+            .author(
+                conv,
+                EventKind::MessageDeleted,
+                cbor::encode(&MessageDeleted {
+                    message_id: au.event.id,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        flush(a2, a1, true);
+        assert!(view(a1, &conv).is_empty() && view(a2, &conv).is_empty());
+        assert_eq!(log(a1, &conv), log(a2, &conv));
+        assert_eq!(a1.engine.pending_count() + a2.engine.pending_count(), 0);
+        // Nothing of any of it is on B.
+        assert!(!b
+            .store
+            .with_conn(|c| conversations::exists(c, &conv))
+            .unwrap());
+    }
+
+    /// A device that has not opened its notes yet still takes nothing into them
+    /// from another employee, and does not get a notes conversation that way.
+    #[test]
+    fn a_forged_first_note_does_not_create_the_conversation() {
+        let n = network(&["QT-A", "QT-B"]);
+        let (a, b) = (&n[0], &n[1]);
+        let conv = ConversationId::for_notes(&a.emp);
+        let mut e = Event {
+            id: EventId::new(),
+            conversation_id: conv,
+            author_device: b.dev(),
+            author_employee: b.emp.clone(),
+            seq: 1,
+            lamport: 1,
+            created_ms: 1,
+            kind: EventKind::MessageCreated,
+            body: msg("first"),
+            signature: vec![],
+        };
+        e.signature = b.engine.key.sign(&e.signing_bytes().unwrap()).to_vec();
+        let out = a.engine.receive_batch(b.dev(), &[e]).unwrap();
+        assert!(out.ack.is_empty());
+        assert!(out.rejected[0].1.contains("only its owner"), "{out:?}");
+        assert!(!a
+            .store
+            .with_conn(|c| conversations::exists(c, &conv))
+            .unwrap());
+        // A device with a tampered member table still sends notes nowhere else.
+        let conv = a.engine.ensure_notes().unwrap();
+        a.store
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO conversation_members (conversation_id, employee_id, role, joined_lamport, joined_ms) VALUES (?1, 'QT-B', 'member', 0, 1)",
+                    params![conv],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let au = a
+            .engine
+            .author(conv, EventKind::MessageCreated, msg("private"))
+            .unwrap();
+        assert!(au.targets.is_empty());
+        assert_eq!(a.engine.pending_count(), 0);
+        let offer = a.engine.offer(b.dev()).unwrap().unwrap();
+        assert!(offer
+            .conversations
+            .iter()
+            .all(|c| c.conversation_id != conv));
     }
 }

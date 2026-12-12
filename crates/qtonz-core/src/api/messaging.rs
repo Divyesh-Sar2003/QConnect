@@ -15,8 +15,9 @@ pub struct ConversationView {
     #[serde(flatten)]
     #[ts(flatten)]
     pub row: ConversationRow,
-    /// Where its messages come from, for the badge: `direct` | `group` |
-    /// `department` | `everyone` | `selected` | `unknown` (see [`crate::source`]).
+    /// Where its messages come from, for the badge: `direct` | `group` | `channel` |
+    /// `notes` | `department` | `everyone` | `selected` | `unknown` (see
+    /// [`crate::source`]).
     pub source: String,
     /// For a DM: the other employee.
     pub peer_employee: Option<String>,
@@ -37,6 +38,11 @@ pub struct ConversationView {
     /// administrators post. What the interface offers follows it; the rule itself is
     /// applied to every message by every device.
     pub can_post: bool,
+    /// This employee's Notes to Self: a conversation with nobody else in it. It is
+    /// the first entry of the list, cannot be deleted, muted, pinned or marked as
+    /// unread, has no unread count and never notifies.
+    #[serde(default)]
+    pub is_notes: bool,
 }
 
 /// A department channel to create.

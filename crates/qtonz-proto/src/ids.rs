@@ -236,6 +236,16 @@ impl ConversationId {
             name.as_bytes(),
         ))
     }
+
+    /// Deterministic id of an employee's Notes to Self conversation: the same on
+    /// every device of that employee, and never the id of a direct conversation
+    /// (another namespace).
+    pub fn for_notes(owner: &EmployeeId) -> Self {
+        Self(uuid::Uuid::new_v5(
+            &crate::consts::NOTES_NAMESPACE,
+            owner.0.as_bytes(),
+        ))
+    }
 }
 
 /// SQLite bindings: 32-byte ids and UUIDs are stored as BLOBs, employee ids as TEXT.
@@ -343,6 +353,23 @@ mod tests {
         assert_ne!(
             ConversationId::for_dm(&a, &b),
             ConversationId::for_dm(&a, &EmployeeId::new("QT-0003"))
+        );
+    }
+
+    #[test]
+    fn notes_conversation_id_is_per_employee_and_never_a_dm_id() {
+        let a = EmployeeId::new("QT-0001");
+        let b = EmployeeId::new("QT-0002");
+        assert_eq!(ConversationId::for_notes(&a), ConversationId::for_notes(&a));
+        assert_ne!(ConversationId::for_notes(&a), ConversationId::for_notes(&b));
+        // Not the direct conversation of the employee with themself, nor with anyone.
+        assert_ne!(
+            ConversationId::for_notes(&a),
+            ConversationId::for_dm(&a, &a)
+        );
+        assert_ne!(
+            ConversationId::for_notes(&a),
+            ConversationId::for_dm(&a, &b)
         );
     }
 }

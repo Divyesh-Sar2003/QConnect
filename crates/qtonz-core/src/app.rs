@@ -5645,6 +5645,327 @@ mod tests {
         }
     }
 
+    /// Notes to Self (`docs/11` §5): a conversation with nobody else in it. Text and
+    /// a file are kept, found by the search, edited, deleted and saved as in any
+    /// chat; nothing of it is queued for, sent to or taken from another employee;
+    /// it is the first entry of the list whatever is pinned or newer, is never
+    /// unread and cannot be deleted, muted, pinned or marked; and it is all there
+    /// after a restart.
+    #[tokio::test]
+    async fn notes_to_self_stay_with_their_owner_and_come_first() {
+        use qtonz_files::FileAuthority;
+        let (da, db, work) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, b) = enrolled_pair(da.path(), db.path()).await;
+        let a_emp = a.employee_id().unwrap();
+        let (a_dev, b_dev) = (a.key.device_id(), b.key.device_id());
+
+        /* ---- created once, and a kind of its own ---- */
+        assert!(a.conversations().await.iter().all(|v| !v.is_notes));
+        let notes = a.notes_open().await.unwrap();
+        let notes_id = qtonz_proto::ConversationId::for_notes(&a_emp);
+        assert_eq!(notes, notes_id.to_string());
+        assert_eq!(
+            a.notes_open().await.unwrap(),
+            notes,
+            "opened again, not made again"
+        );
+        assert!(
+            a.open_dm(a_emp.as_str()).await.is_err(),
+            "notes are not a direct conversation with oneself"
+        );
+        let list = a.conversations().await;
+        assert_eq!(list.iter().filter(|v| v.is_notes).count(), 1);
+        let v = &list[0];
+        assert!(v.is_notes && v.can_post && v.i_am_member && !v.peer_connected);
+        assert_eq!(v.display_title, "Notes to Self");
+        assert_eq!((v.row.kind.as_str(), v.source.as_str()), ("notes", "notes"));
+        assert_ne!(crate::source::label(&v.source), "Direct");
+        assert_eq!(
+            v.row.members,
+            vec![a_emp.to_string()],
+            "nobody else is in it"
+        );
+        assert_eq!(v.peer_employee, None);
+
+        /* ---- text, a file, search, reply, edit, saved ---- */
+        let n1 = a
+            .send_message(&notes, "the door code is 4411", None)
+            .await
+            .unwrap();
+        let list_file = work.path().join("shopping list.txt");
+        std::fs::write(&list_file, pattern(20_000, 5)).unwrap();
+        let n2 = a
+            .send_file(&notes, &list_file.display().to_string(), "for saturday")
+            .await
+            .unwrap();
+        let rows = a.messages(&notes, None, 10).await.unwrap();
+        assert_eq!(
+            texts(&a, &notes).await,
+            vec!["the door code is 4411", "for saturday"]
+        );
+        // With one device there is nobody to wait for: stored, never "pending".
+        assert!(rows.iter().all(|m| m.send_state == "stored"), "{rows:?}");
+        let file = rows[1].attachments[0].clone();
+        assert_eq!(file.state, "local");
+        let on_disk = std::path::PathBuf::from(file.local_path.clone().unwrap());
+        assert!(on_disk.is_file());
+        let hits = a.search_messages("door", None, 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].conversation_kind, "notes");
+        assert_eq!(hits[0].conversation_title.as_deref(), Some("Notes to Self"));
+        assert_eq!(
+            a.search_messages("saturday", Some(&notes), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        a.send_message(&notes, "changed on Monday", Some(&n1))
+            .await
+            .unwrap();
+        a.edit_message(&notes, &n1, "the door code is 7788")
+            .await
+            .unwrap();
+        assert_eq!(
+            texts(&a, &notes).await,
+            vec!["the door code is 7788", "for saturday", "changed on Monday"]
+        );
+        assert_eq!(a.search_messages("7788", None, 10).await.unwrap().len(), 1);
+        assert!(a
+            .search_messages("4411", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(a.message_history(&n1).await.unwrap().len(), 2);
+        let last = a.messages(&notes, None, 10).await.unwrap().pop().unwrap();
+        assert_eq!(last.reply_text.as_deref(), Some("the door code is 7788"));
+        a.save_message(&n1).await.unwrap();
+        let saved = a.saved_messages().await;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].conversation_title, "Notes to Self");
+        assert_eq!(saved[0].conversation_kind, "notes");
+
+        /* ---- nothing leaves for another employee ---- */
+        let queued = |core: Arc<AppCore>| async move {
+            core.store
+                .run(move |c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM sync_queue q JOIN events e ON e.id = q.event_id
+                         WHERE e.conversation_id = ?1",
+                        (notes_id,),
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        };
+        let holds = |core: Arc<AppCore>| async move {
+            core.store
+                .run(move |c| {
+                    Ok((
+                        qtonz_store::repo::conversations::exists(c, &notes_id)?,
+                        c.query_row(
+                            "SELECT COUNT(*) FROM events WHERE conversation_id = ?1",
+                            (notes_id,),
+                            |r| r.get::<_, i64>(0),
+                        )?,
+                    ))
+                })
+                .await
+                .unwrap()
+        };
+        assert_eq!(queued(a.clone()).await, 0, "queued for nobody");
+        assert_eq!(a.network_status().await.pending_messages, 0);
+        let written = holds(a.clone()).await.1;
+        assert!(written >= 4);
+        // A tells B everything it holds for B, and B asks for this conversation by
+        // its id: neither brings B a single event of it.
+        a.send_offer(b_dev).await;
+        let ask = b
+            .sync_run(move |s| s.offer_for(a_dev, Some(&[notes_id]), false))
+            .await
+            .unwrap()
+            .expect("an offer naming the conversation");
+        assert!(
+            b.peers
+                .send(&a_dev, Frame::new(FrameType::SyncOffer, &ask).unwrap())
+                .await
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(holds(b.clone()).await, (false, 0));
+        assert!(b.messages(&notes, None, 10).await.unwrap().is_empty());
+        assert!(b
+            .search_messages("door", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(b.conversations().await.iter().all(|v| !v.is_notes));
+        // Nor the file: the file server gives it to members only.
+        let authority = crate::files::CoreAuthority {
+            store: a.store.clone(),
+            trust: a.trust.clone(),
+        };
+        let refused = authority.locate(
+            b_dev,
+            &qtonz_proto::file::FileRequest {
+                attachment_id: file.attachment_id,
+                conversation_id: notes_id,
+                offset: 0,
+                max_chunk: 65536,
+            },
+        );
+        assert_eq!(refused.err().as_deref(), Some("forbidden"));
+
+        // B's own notes are another conversation, and A hears nothing of them.
+        let b_notes = b.notes_open().await.unwrap();
+        assert_ne!(b_notes, notes);
+        b.send_message(&b_notes, "mine alone", None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(a.messages(&b_notes, None, 10).await.unwrap().is_empty());
+        assert_eq!(b.network_status().await.pending_messages, 0);
+        assert_eq!(
+            a.conversations()
+                .await
+                .iter()
+                .filter(|v| v.is_notes)
+                .count(),
+            1
+        );
+
+        /* ---- a forged event from another employee is refused ---- */
+        // B's device pretends that A's notes are a conversation between the two:
+        // it writes that into its own database and sends a properly signed message
+        // there over the authenticated connection.
+        let before = texts(&a, &notes).await;
+        b.store
+            .run(move |c| {
+                c.execute(
+                    "INSERT INTO conversations (conversation_id, kind, created_ms, updated_ms) VALUES (?1, 'dm', 1, 1)",
+                    (notes_id,),
+                )?;
+                for e in ["QPL001", "QPL002"] {
+                    c.execute(
+                        "INSERT INTO conversation_members (conversation_id, employee_id, role, joined_lamport, joined_ms) VALUES (?1, ?2, 'member', 0, 1)",
+                        (notes_id, e),
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        b.send_message(&notes, "I was here", None).await.unwrap();
+        until("A refuses the forged note", 15, || async {
+            a.store
+                .run(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM audit_log WHERE action = 'events_rejected'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+                > 0
+        })
+        .await;
+        assert_eq!(texts(&a, &notes).await, before);
+        assert_eq!(
+            holds(a.clone()).await.1,
+            written,
+            "not even kept in the log"
+        );
+        assert_eq!(
+            a.conversations().await[0].row.members,
+            vec![a_emp.to_string()]
+        );
+
+        /* ---- first in the list, never unread ---- */
+        let dm = a.open_dm("QPL002").await.unwrap();
+        a.send_message(&dm, "newer than any note", None)
+            .await
+            .unwrap();
+        a.set_conversation_pinned(&dm, true).await.unwrap();
+        wait_texts(&b, &dm, &["newer than any note"], 15).await;
+        let hello = b.send_message(&dm, "hello", None).await.unwrap();
+        wait_texts(&a, &dm, &["newer than any note", "hello"], 15).await;
+        let list = a.conversations().await;
+        assert!(list[0].is_notes, "above a pinned, newer conversation");
+        assert_eq!(list[1].row.conversation_id.to_string(), dm);
+        assert!(list[1].row.is_pinned && !list[0].row.is_pinned);
+        assert_eq!(list[0].row.unread_count, 0);
+        assert_eq!(
+            list.iter().map(|v| v.row.unread_count).sum::<u32>(),
+            1,
+            "the unread total is B's message alone"
+        );
+        assert!(a.notification_for(&notes).await.is_none());
+        // It cannot be deleted, muted, pinned or marked as unread.
+        assert!(a.delete_chat(&notes).await.is_err());
+        assert!(a.set_conversation_muted(&notes, true).await.is_err());
+        assert!(a.set_conversation_pinned(&notes, true).await.is_err());
+        assert!(a.mark_conversation_unread(&notes, true).await.is_err());
+        assert!(a.mark_message_unread(&n1).await.is_err());
+        a.mark_read(&notes).await.unwrap();
+        let list = a.conversations().await;
+        let v = &list[0];
+        assert!(v.is_notes && !v.row.is_muted && !v.row.marked_unread);
+        assert_eq!(v.row.unread_count, 0);
+        assert_eq!(texts(&a, &notes).await, before);
+        assert_eq!(holds(a.clone()).await.1, written, "reading wrote no event");
+
+        /* ---- a forward into the notes, and deleting a note ---- */
+        let out = a
+            .forward_message(&hello, std::slice::from_ref(&notes))
+            .await
+            .unwrap();
+        assert_eq!((out.sent.len(), out.failed.len()), (1, 0));
+        let kept = a.messages(&notes, None, 10).await.unwrap().pop().unwrap();
+        assert_eq!(kept.text.as_deref(), Some("hello"));
+        assert_eq!(kept.forwarded_from_name.as_deref(), Some("Newbie"));
+        assert_eq!(queued(a.clone()).await, 0);
+        // One kind of deletion: the note and its file are gone, with no line left
+        // saying that something was deleted.
+        a.delete_message(&notes, &n2).await.unwrap();
+        assert_eq!(
+            texts(&a, &notes).await,
+            vec!["the door code is 7788", "changed on Monday", "hello"]
+        );
+        assert!(!on_disk.exists(), "the file went with the note");
+        assert!(a
+            .search_messages("saturday", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(queued(a.clone()).await, 0);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(holds(b.clone()).await.1, 1, "B holds its own forgery only");
+
+        /* ---- all of it after a restart ---- */
+        let paths = a.paths.clone();
+        a.shutdown().await;
+        drop(a);
+        let a = AppCore::start(paths).await.unwrap();
+        assert_eq!(a.notes_open().await.unwrap(), notes);
+        let list = a.conversations().await;
+        assert!(list[0].is_notes);
+        assert_eq!(list.iter().filter(|v| v.is_notes).count(), 1);
+        assert_eq!(
+            texts(&a, &notes).await,
+            vec!["the door code is 7788", "changed on Monday", "hello"]
+        );
+        assert_eq!(a.search_messages("7788", None, 10).await.unwrap().len(), 1);
+        assert_eq!(a.saved_messages().await.len(), 1);
+        assert_eq!(list[0].row.last_text.as_deref(), Some("hello"));
+
+        for core in [a, b] {
+            core.shutdown().await;
+        }
+    }
+
     /// Deleting a group chat is not leaving the group: the member list is as it
     /// was on every device, the change notices of before are gone from this view,
     /// and the next message arrives.

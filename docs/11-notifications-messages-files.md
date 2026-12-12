@@ -334,6 +334,147 @@ brings it back empty.
 | Menu rules, copy formats | `src/lib/messageMenu.ts` (+ test) |
 | Menu, dialogs, screen | `src/components/chat/MessageMenu.tsx`, `ForwardDialog.tsx`, `SavedList.tsx`, `ChatPane.tsx`, `MessageBubble.tsx`; `AppContextMenu.tsx` stands back for a message |
 
+## 5. Swipe to reply and Notes to Self (stage 5)
+
+### Swipe to reply
+
+**What the reader sees.** A message can be pulled sideways with the mouse: press
+on it and drag towards the free side of the conversation — somebody else's message
+(on the left) to the right, one's own (on the right) to the left. The bubble
+follows the pointer, a reply arrow appears where it was and grows; at 64 pixels
+the arrow turns solid. Letting go there puts the composer into reply mode for that
+message with the keyboard in the text box; letting go earlier lets the bubble go
+back and does nothing. A sideways scroll with two fingers on a touchpad over a
+message does the same, decided when the scroll has stopped. The Reply button over
+a message and Reply in its menu work as before.
+
+The reply preview above the text box names the sender and shows the text (the
+file names for a message that is only files), has an X, and Escape ends reply
+mode from the text box and from anywhere else in the conversation without
+closing the conversation.
+
+**Rules** (`src/lib/swipeReply.ts`, pure; fed by `useSwipeReply.ts`):
+
+| Situation | Outcome |
+|---|---|
+| Within 10 px of the press (`SWIPE_DEAD_ZONE_PX`) | nothing decided, nothing moves |
+| Held still for more than 600 ms | a press, not a swipe; stays so until released |
+| Leaving the dead zone less than 1.6 times further sideways than up or down | scrolling: never a swipe, however the pointer moves afterwards |
+| Sideways, but the other way | not a swipe |
+| The browser has begun to select text in the message since the press | cancelled, also in the middle of a swipe: selecting wins |
+| Decided as a swipe | only the sideways distance counts from then on; the bubble follows to the threshold, then at a third of the speed up to 92 px |
+| Released at 64 px or more (`SWIPE_REPLY_THRESHOLD_PX`) | reply; less: nothing |
+| Escape, the window losing focus, a context menu, the pointer being cancelled | the bubble goes back, no reply |
+| Touchpad: a scroll step larger than 48 px, with Shift or Ctrl, or mostly vertical | left alone (a mouse wheel, zoom, ordinary scrolling) |
+
+A press on a button, a link, a file, a reaction, the row of buttons over the
+message, the emoji picker or a text field never starts a swipe; nor does any
+button but the primary one, so the context menu is untouched. No swipe on a
+deleted message, on one being edited, or where this employee may not write. The
+pointer is captured only once the gesture is decided to be a swipe, so an
+ordinary click stays an ordinary click; the click a finished drag would produce is
+swallowed. The ease back uses a CSS transition, which the existing
+`prefers-reduced-motion` rule of `index.css` switches off.
+
+Text in a message is the only part of it that can be selected, so a drag that
+begins on the text itself selects, and a swipe begins beside it: on the bubble's
+edge, its files, the time, or the empty part of the row.
+
+### Notes to Self
+
+**What the reader sees.** The first entry of All Messages, with a notebook
+picture, the title "Notes to Self" and the badge "Notes" (never "Direct"). The
+header says "Only you can see this". Text, links and files (attached or dropped)
+are written there as in any chat; a note can be replied to, edited (with its
+history), reacted to, saved, forwarded, copied and found by the search. The
+Forward dialog offers Notes to Self first. There is no pin, mute, "Mark as
+unread" or "Delete chat" there, no unread count, no typing or presence line, no
+"read" ticks, and never a notification.
+
+A tick on a note says where it is kept, never "pending": "Saved on this computer";
+with another computer of the same employee, "…your other computer gets it when it
+is reachable", then "Saved here and on your other computer".
+
+**Deleting a note** is one action, "Delete": the note and its files are removed,
+and no "This message was deleted" line is left. It is the signed deletion every
+chat uses, so the employee's other computers remove it too when they receive it.
+
+**What it is.** A conversation of its own stored kind, `notes`, whose only member
+is its owner. Its id is a UUIDv5 of the owner's employee id in a namespace of its
+own (`ConversationId::for_notes`, `NOTES_NAMESPACE`), so every device of the
+employee names the same conversation and the id can never be that of a direct
+conversation. `open_dm` still refuses one's own id. No migration: `kind` is free
+text, and nothing new is stored. No new event kind; the protocol version stays 4.
+
+It is created by `notes_open` (the interface calls it when the chat list is
+loaded) or by the first note arriving from another device of the same employee.
+
+**Who gets its events — what was verified in the code and by test.**
+
+- *Queue.* `SyncEngine::author` queues an event for the active devices of the
+  conversation's members, minus this device (`conversations::member_devices`).
+  The only member is the owner, so the targets are the owner's other devices; with
+  one device there are none and the message is `stored` at once. For a notes
+  conversation the targets are additionally cut down to the author's own devices,
+  whatever the member table says.
+- *Offers.* A device offers another employee's device only the conversations that
+  employee was ever a member of (`shared_conversations`), now also never one of
+  kind `notes`; a device of the same employee is offered everything, as before.
+  That existing path is what carries notes between an employee's own devices.
+- *Receipt.* `engine::validate` refuses, before anything is stored, an event in a
+  notes conversation (or with this employee's notes id) unless the conversation
+  is this employee's own, the author is this employee and the device that handed
+  it over belongs to this employee. A refused event is not stored, not
+  acknowledged, and logged in the audit log as `events_rejected`.
+- *View.* `apply::try_apply` rejects an event in a notes conversation whose author
+  is not its member, should one have reached the log another way.
+- *Files.* The file server gives a file only to a device whose employee is a
+  member of the conversation (`CoreAuthority::locate`, unchanged).
+
+**Other rules**
+
+| Rule | Where |
+|---|---|
+| First in the list, above pinned and newer conversations | `repo/conversations.rs` (`list`), `messaging.rs` (`conversations`), `src/lib/chatList.ts` |
+| In "All" only; not in Unread, Direct Messages, Groups | `src/lib/chatList.ts` |
+| Unread count always 0; out of the total on the rail | no message there is somebody else's (`recompute_unread`); `conversations()` reports 0; `chatList.ts` (`unreadTotal`) |
+| Cannot be deleted as a chat, muted, pinned, marked as unread | `actions.rs`, `chat.rs`, and again in `repo/conversations.rs` |
+| Never notifies | `chat.rs` (`notification_for`) |
+| No typing signal, no read marker | `chat.rs` (`set_typing`), `messaging.rs` (`mark_read`), `Composer.tsx` |
+| A deleted note is hidden on every device that applies the deletion | `apply.rs` |
+| Called "Notes to Self" in the list, the search and Saved Messages | the stored title, `conversations::NOTES_TITLE` |
+
+### Stated, not hidden
+
+- An employee's other computer on a build older than this one refuses notes
+  ("unknown conversation") and does not acknowledge them: they wait in the queue
+  of the computer that wrote them until that computer is updated.
+- A note that waits for another computer of the same employee counts in
+  "messages waiting" on the Network page like any queued event.
+- `network_status` aside, nothing says how many computers an employee has; the
+  tick's tooltip speaks of "your other computer" whenever there is at least one.
+- The message menu still has its eight entries in Notes to Self; "Mark as
+  Unread" is grey there with its reason.
+- Deleting a note with a second computer switched off: it is removed there when
+  that computer is next on the network, as any deletion for everyone.
+- The swipe uses its own side for each message (towards the middle), not one
+  direction for all: a bubble pulled outwards would leave the window.
+
+### Where it is
+
+| Part | File |
+|---|---|
+| Swipe rules, and their test | `src/lib/swipeReply.ts`, `swipeReply.test.ts` |
+| Pointer and wheel handling | `src/components/chat/useSwipeReply.ts`, `MessageBubble.tsx` |
+| Reply preview, Escape | `Composer.tsx`, `ChatPane.tsx` |
+| The id and its namespace | `crates/qtonz-proto/src/ids.rs`, `consts.rs` |
+| The kind, creation, order, guards | `crates/qtonz-store/src/repo/conversations.rs` |
+| Targets, offers, receipt, view | `crates/qtonz-sync/src/engine.rs` (`ensure_notes`, `author`, `shared_conversations`, `validate`), `apply.rs` |
+| Operations, the list | `crates/qtonz-core/src/messaging.rs` (`notes_open`, `conversations`), `actions.rs`, `chat.rs`, `source.rs` (`NOTES`), `api/messaging.rs` (`ConversationView.is_notes`) |
+| Command (common list) | `notes_open` |
+| List order and filters, and their test | `src/lib/chatList.ts`, `chatList.test.ts` |
+| Interface | `ConversationList.tsx`, `ChatPane.tsx`, `Composer.tsx`, `ForwardDialog.tsx`, `Avatar.tsx` (`NotesAvatar`), `SourceBadge.tsx`, `MessageBubble.tsx` (`NoteReceipt`), `stores/chat.ts` |
+
 ## Progress
 
 ### Stage 2 — 12 December 2026
@@ -416,3 +557,37 @@ call is already used by the firewall help; a fallback is in place). A forward
 between an updated computer and one on an older build was not tried. A channel as
 a forward target is covered by the same rule as a group but has no test of its own.
 macOS and Linux were not tried.
+
+### Stage 5 — 12 December 2026
+
+**Automated.** `cargo fmt`, `cargo clippy -D warnings` (workspace, and the shell
+with `--features admin`) clean; 332 Rust tests pass, 1 ignored; 46 frontend tests
+pass; `tsc` clean; both frontends build. New tests:
+
+| Test | What it proves |
+|---|---|
+| `notes_to_self_stay_with_their_owner_and_come_first` (core, two employees, one restart) | created once, the same id again, and `open_dm` with one's own id still refused; kind and source `notes`, the owner the only member; a text and a file are kept, `stored` and never `pending`, found by the search (in all and in that conversation), replied to, edited with history, saved under "Notes to Self"; nothing is queued for it; after A's full offer and after B asks for the conversation by its id, B holds no such conversation and no event of it, and B's search finds nothing; A's file server refuses B the file; B's own notes are another conversation and A gets nothing of them; B writes A's notes into its own database as a conversation of the two and sends a properly signed message there: A records `events_rejected`, shows nothing new and keeps nothing in its log; with a pinned, newer direct conversation the notes are still first; the unread total is the one message B wrote; no notification; delete chat, mute, pin and both ways of marking unread are refused, and reading writes no event; a forward into the notes names its author and queues nothing; deleting a note removes it, its file on disk and its search hit, with no line left; after a restart the same id, first place, texts, search and saved entry |
+| `notes_go_to_the_owners_devices_and_are_taken_from_nobody_else` (sync, two devices of one employee and a third of another) | the target is the owner's other device only; another employee is not offered the conversation and gets nothing by asking for it, in a partial or a full offer; the genuine event handed on by the other employee's device is refused and creates nothing; from the owner's first device it arrives and creates the conversation with kind `notes` and one member; delivered, never unread on either device; the second device passes it on to nobody; a message signed by the other employee into these notes, and one into their own notes, are refused and leave the log as it was; an edit and a deletion made on the second device reach the first, the deleted note leaving nothing in either view; both logs equal, nothing pending |
+| `a_forged_first_note_does_not_create_the_conversation` (sync) | on a device that has not opened its notes, a forged first note is refused and no conversation appears; with a member table tampered to include another employee, a note is still queued for nobody and the conversation is not offered to them |
+| `notes_conversation_id_is_per_employee_and_never_a_dm_id` (proto) | the same id for the same employee, another for another, and neither the direct conversation with oneself nor with anyone |
+| `only_dm_is_direct` (core, extended) | the `notes` source and its label; never "Direct" in a label or a title |
+| `swipeReply.test.ts` (13 tests) | the dead zone; a held press; following from the edge of the dead zone; one pixel short of the threshold and at it; resistance and the limit; taking a reply back and pulling past the start; vertical, diagonal and unclear movement never swipe and stay cancelled; drifting after the decision; the other way, and each side's own way; a text selection before and during; a cancelled gesture and a plain click never reply; the touchpad: pulling, taking back, the other side, and vertical steps and wheel notches left alone |
+| `chatList.test.ts` (4 tests) | Notes to Self first in All whatever order the list arrives in, the rest in their order; in no other filter, even with a count; out of the unread total |
+| `messageMenu.test.ts` (1 more) | "Mark as Unread" unusable in Notes to Self with its reason, the other seven as anywhere |
+
+**Not checked.** Nothing of this stage was looked at on screen: the application
+was not started. So the swipe itself was never performed: that the bubble
+follows the pointer, the arrow, the ease back, that a click, a text selection,
+vertical scrolling, the context menu and the buttons over a message are
+undisturbed in the WebView, and that the text box takes the keyboard, are covered
+by the tests of the rules, the type check and the builds only. The two-finger
+touchpad scroll was written from how such scrolls are reported (small sideways
+wheel steps) and never tried on a touchpad; whether the WebView delivers them, in
+which direction on each system, and how momentum feels, is unknown. A touch
+screen was not tried. Notes to Self on screen — the first row, its picture, the
+header, the one-button delete dialog, the placeholder, the Forward dialog — were
+not seen. Two computers of one employee are covered by the sync test only, not
+by two running applications; the file of a note fetched by the employee's other
+computer goes through the unchanged download path and has no test of its own.
+A computer on an older build beside an updated one was not tried. macOS and
+Linux were not tried.

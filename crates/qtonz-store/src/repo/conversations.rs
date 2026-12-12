@@ -41,6 +41,47 @@ pub fn ensure_dm(
     Ok(())
 }
 
+/// Stored kind of an employee's Notes to Self conversation.
+pub const KIND_NOTES: &str = "notes";
+/// What that conversation is called everywhere (list, search, Saved Messages).
+pub const NOTES_TITLE: &str = "Notes to Self";
+
+/// Create the Notes to Self conversation of `owner` (idempotent): a conversation
+/// of its own kind whose only member is that employee. Returns whether it was
+/// created now.
+pub fn ensure_notes(
+    conn: &Connection,
+    conv: &ConversationId,
+    owner: &str,
+    now_ms: i64,
+) -> Result<bool, StoreError> {
+    if exists(conn, conv)? {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO conversations (conversation_id, kind, title, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?4)",
+        params![conv, KIND_NOTES, NOTES_TITLE, now_ms],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO conversation_members (conversation_id, employee_id, role, joined_lamport, joined_ms) VALUES (?1, ?2, 'member', 0, ?3)",
+        params![conv, owner, now_ms],
+    )?;
+    Ok(true)
+}
+
+/// Whether the conversation is somebody's Notes to Self.
+pub fn is_notes(conn: &Connection, conv: &ConversationId) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT kind FROM conversations WHERE conversation_id = ?1",
+            params![conv],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .as_deref()
+        == Some(KIND_NOTES))
+}
+
 /// The stored title: a group's or a channel's name.
 pub fn title(conn: &Connection, conv: &ConversationId) -> Result<Option<String>, StoreError> {
     Ok(conn
@@ -129,9 +170,10 @@ pub fn bump_lamport(
 pub struct ConversationRow {
     #[ts(type = "string")]
     pub conversation_id: ConversationId,
-    /// `dm` | `group` today; `broadcast_all` | `broadcast_dept` | `broadcast_custom`
-    /// are reserved for the broadcast modules. Anything else was written by a newer
-    /// build and is shown as "Other", never as a direct conversation.
+    /// `dm` | `group` | `channel` | `notes` (the employee's own Notes to Self);
+    /// `broadcast_all` | `broadcast_dept` | `broadcast_custom` for broadcasts.
+    /// Anything else was written by a newer build and is shown as "Other", never as
+    /// a direct conversation.
     pub kind: String,
     pub title: Option<String>,
     pub members: Vec<String>,
@@ -162,7 +204,8 @@ pub fn list(conn: &Connection) -> Result<Vec<ConversationRow>, StoreError> {
     let mut st = conn.prepare(
         "SELECT c.conversation_id, c.kind, c.title, c.last_message_ms, m.text, m.sender_employee, c.unread_count, c.is_muted, c.is_pinned, c.avatar, c.marked_unread_from
          FROM conversations c LEFT JOIN messages m ON m.message_id = c.last_message_id
-         WHERE c.is_archived = 0 ORDER BY c.is_pinned DESC, c.last_message_ms DESC NULLS LAST",
+         WHERE c.is_archived = 0 OR c.kind = 'notes'
+         ORDER BY (c.kind = 'notes') DESC, c.is_pinned DESC, c.last_message_ms DESC NULLS LAST",
     )?;
     let rows: Vec<ConversationRow> = st
         .query_map([], |r| {
@@ -200,7 +243,8 @@ pub fn set_muted(
     muted: bool,
 ) -> Result<bool, StoreError> {
     Ok(conn.execute(
-        "UPDATE conversations SET is_muted = ?2 WHERE conversation_id = ?1",
+        // Notes to Self never notify, so there is nothing to mute there.
+        "UPDATE conversations SET is_muted = ?2 WHERE conversation_id = ?1 AND (kind != 'notes' OR ?2 = 0)",
         params![conv, muted as i64],
     )? > 0)
 }
@@ -212,7 +256,8 @@ pub fn set_pinned(
     pinned: bool,
 ) -> Result<bool, StoreError> {
     Ok(conn.execute(
-        "UPDATE conversations SET is_pinned = ?2 WHERE conversation_id = ?1",
+        // Notes to Self are always first: a pin would say nothing.
+        "UPDATE conversations SET is_pinned = ?2 WHERE conversation_id = ?1 AND (kind != 'notes' OR ?2 = 0)",
         params![conv, pinned as i64],
     )? > 0)
 }
@@ -256,7 +301,9 @@ pub fn set_marked_unread(
     from: Option<u64>,
 ) -> Result<bool, StoreError> {
     Ok(conn.execute(
-        "UPDATE conversations SET marked_unread_from = ?2 WHERE conversation_id = ?1 AND marked_unread_from IS NOT ?2",
+        // Notes to Self are never unread: one's own notes are not news.
+        "UPDATE conversations SET marked_unread_from = ?2 WHERE conversation_id = ?1 AND marked_unread_from IS NOT ?2
+           AND (kind != 'notes' OR ?2 IS NULL)",
         params![conv, from.map(|v| v as i64)],
     )? > 0)
 }
@@ -292,7 +339,9 @@ pub fn delete_chat(
     conv: &ConversationId,
     now_ms: i64,
 ) -> Result<Option<usize>, StoreError> {
-    if !exists(conn, conv)? {
+    // Notes to Self cannot be deleted as a chat: for the caller they are "not a
+    // conversation to delete", like one that is not there.
+    if !exists(conn, conv)? || is_notes(conn, conv)? {
         return Ok(None);
     }
     let hidden = conn.execute(

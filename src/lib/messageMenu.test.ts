@@ -5,6 +5,7 @@ import {
   REASON_CANNOT_POST,
   REASON_DELETED,
   REASON_NOT_MEMBER,
+  REASON_NOTES_UNREAD,
   REASON_NOT_MINE,
   REASON_NO_TEXT,
   editWindowClosed,
@@ -146,4 +147,12 @@ test("a forward is labelled with a name, never an employee id", () => {
   assert.equal(forwardedLabel(null, "  ", false), "Forwarded");
   assert.equal(forwardedLabel(null, null, false), "Forwarded");
   assert.equal(forwardedLabel("Carol Dsouza", "Carol", true), "Forwarded from you");
+});
+
+test("in Notes to Self a message cannot be marked as unread; the rest is as anywhere", () => {
+  const unread = entry({ notes: true }, "unread");
+  assert.equal(unread.enabled, false);
+  assert.equal(unread.reason, REASON_NOTES_UNREAD);
+  assert.deepEqual(usable({ notes: true }), ["reply", "forward", "edit", "save", "copy_message", "copy_text", "delete"]);
+  assert.equal(entry({ notes: false }, "unread").enabled, true);
 });

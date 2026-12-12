@@ -72,6 +72,7 @@ macro_rules! command_list {
             commands::messaging::saved_add,
             commands::messaging::saved_remove,
             commands::messaging::saved_list,
+            commands::messaging::notes_open,
             commands::messaging::messages_search,
             commands::messaging::conversations_set_muted,
             commands::messaging::conversations_set_pinned,

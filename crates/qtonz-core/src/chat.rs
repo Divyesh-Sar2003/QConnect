@@ -7,7 +7,7 @@
 use crate::api::messaging::{NotificationContent, OwnPresence, SearchHit};
 use crate::app::AppCore;
 use crate::bus::CoreEvent;
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use qtonz_proto::ephemeral::Ephemeral;
 use qtonz_proto::hello::Presence;
 use qtonz_proto::{ConversationId, DeviceId, Frame, FrameType};
@@ -61,6 +61,9 @@ impl AppCore {
     ) -> anyhow::Result<()> {
         let conv = ConversationId::parse(conversation_id)
             .map_err(|_| anyhow!("invalid conversation id"))?;
+        if muted && self.is_notes(conv).await {
+            bail!("Notes to Self never notify, so there is nothing to mute");
+        }
         self.store
             .run(move |c| conversations::set_muted(c, &conv, muted))
             .await?;
@@ -78,6 +81,9 @@ impl AppCore {
     ) -> anyhow::Result<()> {
         let conv = ConversationId::parse(conversation_id)
             .map_err(|_| anyhow!("invalid conversation id"))?;
+        if pinned && self.is_notes(conv).await {
+            bail!("Notes to Self are always at the top of the list");
+        }
         self.store
             .run(move |c| conversations::set_pinned(c, &conv, pinned))
             .await?;
@@ -119,7 +125,8 @@ impl AppCore {
             .store
             .run(move |c| conversations::members(c, &conv))
             .await?;
-        if !members.iter().any(|m| m == me.as_str()) {
+        // Nobody but the writer is in their own notes: there is nobody to tell.
+        if !members.iter().any(|m| m == me.as_str()) || self.is_notes(conv).await {
             return Ok(());
         }
         let msg = if typing {
@@ -307,6 +314,10 @@ impl AppCore {
             .ok()?;
         // The stored kind decides the wording, not whether a group name is known.
         let source = crate::source::of_kind(kind.as_deref().unwrap_or(""));
+        // One's own notes are never news, on whichever device they were written.
+        if source == crate::source::NOTES {
+            return None;
+        }
         let last = last?;
         if last.sender_employee == me {
             return None;

@@ -9,7 +9,7 @@ import { PRESENCE_LABEL, employeePresence, useChatStore } from "../../stores/cha
 import { useIdentityStore } from "../../stores/identity";
 import { Button } from "../ui";
 import { SourceBadge } from "./SourceBadge";
-import { Avatar } from "./Avatar";
+import { Avatar, NotesAvatar } from "./Avatar";
 import { Composer } from "./Composer";
 import { GroupPanel } from "./GroupPanel";
 import { MessageBubble, type BubbleActions } from "./MessageBubble";
@@ -99,6 +99,8 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
   // A department channel: several people like a group, but no member management.
   const isChannel = conversation.kind === "channel";
   const isMulti = isGroup || isChannel;
+  // This employee's own Notes to Self: nobody else is in it.
+  const isNotes = conversation.is_notes;
   const me = useIdentityStore((s) => s.status?.employee_id ?? "");
   const peers = useIdentityStore((s) => s.peers);
   const employees = useIdentityStore((s) => s.directory?.employees);
@@ -114,6 +116,8 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
   const setError = useChatStore((s) => s.setError);
 
   const [replyTo, setReplyTo] = useState<MessageRow | null>(null);
+  /** Counts the times Reply was asked for: the text box takes the keyboard each time. */
+  const [replyAsked, setReplyAsked] = useState(0);
   const [editing, setEditing] = useState<MessageRow | null>(null);
   const [historyOf, setHistoryOf] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<MessageRow | null>(null);
@@ -255,9 +259,11 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
 
   const actions: BubbleActions = useMemo(
     () => ({
+      // From the row of buttons, the menu, or a swipe of the message.
       onReply: (m) => {
         setEditing(null);
         setReplyTo(m);
+        setReplyAsked((n) => n + 1);
       },
       onEdit: (m) => {
         setReplyTo(null);
@@ -300,13 +306,32 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
     [id, jump, setError],
   );
 
+  // Escape ends reply mode wherever the keyboard is. The text box does it itself;
+  // elsewhere it must not also close the conversation (`MessagesView`), and an open
+  // menu or dialog takes its own Escape first.
+  const overlay =
+    menu != null || forwarding != null || chatMenu || confirmDeleteChat || confirmDelete != null || historyOf != null;
+  useEffect(() => {
+    if (!replyTo || overlay || editing) return;
+    const key = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (e.key !== "Escape" || tag === "TEXTAREA" || tag === "INPUT") return;
+      e.stopPropagation();
+      setReplyTo(null);
+    };
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, [replyTo, overlay, editing]);
+
   const presence = employeePresence(peers, conversation.peer_employee);
   const iAmAdmin = group?.my_role === "admin";
   // From the live connection list, so it changes the moment someone connects.
   const othersReachable = conversation.members.some(
     (m) => m !== me && peers.some((p) => p.info.employee_id === m),
   );
-  const subtitle = isChannel
+  const subtitle = isNotes
+    ? "Only you can see this"
+    : isChannel
     ? !member
       ? "You are no longer in this department"
       : `${conversation.department_name ?? "Department"} · ${plural(conversation.members.length, "member")} from the directory${
@@ -355,6 +380,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
         ? messageMenu({
             deleted: menu.m.deleted_ms != null,
             mine: menu.m.sender_employee === me,
+            notes: isNotes,
             hasText: !!menu.m.text,
             saved: menu.m.is_saved,
             member,
@@ -364,7 +390,7 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
             now: menu.now,
           })
         : [],
-    [menu, me, member, closed, editWindowMin],
+    [menu, me, member, closed, editWindowMin, isNotes],
   );
 
   const pick = (item: MessageMenuItem) => {
@@ -440,12 +466,16 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
             title={isGroup ? "Group details" : isChannel ? "Channel details" : undefined}
             className="flex-1 min-w-0 flex items-center gap-3 text-left rounded-xl disabled:cursor-default"
           >
-            <Avatar
-              id={conversation.peer_employee ?? id}
-              name={conversation.display_title}
-              image={conversation.avatar}
-              presence={isMulti ? undefined : presence}
-            />
+            {isNotes ? (
+              <NotesAvatar />
+            ) : (
+              <Avatar
+                id={conversation.peer_employee ?? id}
+                name={conversation.display_title}
+                image={conversation.avatar}
+                presence={isMulti ? undefined : presence}
+              />
+            )}
             <span className="flex-1 min-w-0">
               <span className="flex items-center gap-2">
                 <span className="min-w-0 text-[15px] font-semibold truncate">{conversation.display_title}</span>
@@ -466,6 +496,10 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
               <Users size={18} />
             </HeaderButton>
           )}
+          {/* Notes to Self are always first, never notify, are never unread and cannot
+              be deleted as a chat: none of these controls has anything to do there. */}
+          {!isNotes && (
+          <>
           <HeaderButton
             title={conversation.is_pinned ? "Unpin" : "Pin to the top (this device)"}
             onClick={() =>
@@ -536,16 +570,22 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
               </>
             )}
           </span>
+          </>
+          )}
         </header>
 
-        <div ref={scroller} onScroll={onScroll} className="flex-1 min-h-0 overflow-y-auto pb-3">
+        <div ref={scroller} onScroll={onScroll} className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden pb-3">
           {hasMore ? (
             <div className="py-3 text-center text-[12px] text-faint">Loading earlier messages…</div>
           ) : (
             <div className="py-4 text-center text-[12px] text-faint">
-              {items.length
-                ? "Beginning of the conversation"
-                : `No messages yet. Say hello to ${conversation.display_title}.`}
+              {isNotes
+                ? items.length
+                  ? "Beginning of your notes"
+                  : "No notes yet. Write text, paste a link or drop a file here to keep it for yourself."
+                : items.length
+                  ? "Beginning of the conversation"
+                  : `No messages yet. Say hello to ${conversation.display_title}.`}
             </div>
           )}
           {items.map((item) => {
@@ -587,7 +627,9 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
                   me={me}
                   compact={compact}
                   highlight={highlight === m.message_id}
-                  readByOthers={conversation.read_by_others}
+                  readByOthers={isNotes ? 0 : conversation.read_by_others}
+                  notes={isNotes}
+                  canReply={closed == null}
                   nameOf={nameOf}
                   realNameOf={realNameOf}
                   senderName={isMulti && !mine && !compact ? realNameOf(m.sender_employee) : undefined}
@@ -650,6 +692,8 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
             editing={null}
             nameOf={nameOf}
             mentionable={mentionable}
+            notes={isNotes}
+            focusKey={replyAsked}
             onClearReply={() => setReplyTo(null)}
             onClearEdit={() => setEditing(null)}
             onSent={() => {
@@ -741,12 +785,38 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
               className="w-[440px] rounded-2xl bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] p-5"
               onClick={(e) => e.stopPropagation()}
             >
-              <h3 className="text-[15px] font-semibold">Delete this message</h3>
+              <h3 className="text-[15px] font-semibold">{isNotes ? "Delete this note" : "Delete this message"}</h3>
               <p className="mt-3 text-[13px] rounded-lg glass-2 px-3 py-2 truncate">
                 {confirmDelete.deleted_ms != null
                   ? "This message was deleted"
                   : confirmDelete.text || (confirmDelete.attachments.length ? "📎 File" : "")}
               </p>
+              {isNotes ? (
+                // Nobody else has a note, so there is one kind of deletion: it is gone,
+                // here and on this employee's other computers.
+                <div className="mt-4" data-testid="delete-note-dialog">
+                  <p className="text-[12.5px] text-muted">
+                    The note and its files are removed from this computer, and from your other computers when they are
+                    next on the network. It cannot be brought back.
+                  </p>
+                  <div className="mt-4 flex justify-end gap-2">
+                    <Button variant="ghost" autoFocus onClick={() => setConfirmDelete(null)}>
+                      Cancel
+                    </Button>
+                    <Button
+                      variant="danger"
+                      onClick={() => {
+                        const m = confirmDelete;
+                        setConfirmDelete(null);
+                        void api.messages.delete(id, m.message_id).catch((e) => setError(errorMessage(e)));
+                      }}
+                    >
+                      <Trash2 size={15} /> Delete
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+              <>
               <div className="mt-4 flex flex-col gap-2.5" data-testid="delete-dialog">
                 <div className="rounded-xl border border-[var(--border)] p-3">
                   <div className="flex items-center justify-between gap-3">
@@ -801,6 +871,8 @@ export function ChatPane({ conversation }: { conversation: ConversationView }) {
                   Cancel
                 </Button>
               </div>
+              </>
+              )}
             </div>
           </div>
         )}

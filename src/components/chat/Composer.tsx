@@ -31,7 +31,13 @@ export function Composer({
   onClearReply,
   onClearEdit,
   onSent,
+  notes = false,
+  focusKey = 0,
 }: {
+  /** The conversation is this employee's Notes to Self: nobody is told of typing. */
+  notes?: boolean;
+  /** Changes each time Reply is asked for, so the text box takes the keyboard again. */
+  focusKey?: number;
   /** Group members that can be mentioned with "@" (empty in a direct conversation). */
   mentionable?: GroupMemberView[];
   conversationId: string;
@@ -108,7 +114,7 @@ export function Composer({
 
   useEffect(() => {
     if (replyTo) area.current?.focus();
-  }, [replyTo]);
+  }, [replyTo, focusKey]);
 
   // Grow with the content up to a limit.
   useLayoutEffect(() => {
@@ -119,7 +125,7 @@ export function Composer({
   }, [text]);
 
   const noteTyping = (value: string) => {
-    if (editing) return;
+    if (editing || notes) return;
     if (!value.trim()) {
       stopTyping();
       return;
@@ -225,24 +231,37 @@ export function Composer({
               <Paperclip size={34} className="mx-auto text-brand-500" />
               <div className="mt-2 text-[15px] font-semibold">Drop files to attach them</div>
               <div className="mt-1 text-[12.5px] text-muted">
-                Any size. They are sent when you press Enter; you can add a caption first.
+                {notes
+                  ? "Any size. They are kept in your notes when you press Enter; you can add a caption first."
+                  : "Any size. They are sent when you press Enter; you can add a caption first."}
               </div>
             </div>
           </div>
         </div>
       )}
       {(replyTo || editing) && (
-        <div className="mb-2 flex items-center gap-2 rounded-xl glass-2 px-3 py-2 text-[12.5px]">
+        <div
+          data-testid={editing ? "editing-preview" : "reply-preview"}
+          className="mb-2 flex items-center gap-2 rounded-xl glass-2 px-3 py-2 text-[12.5px]"
+        >
           {editing ? <Pencil size={14} className="text-brand-500" /> : <CornerUpLeft size={14} className="text-brand-500" />}
           <div className="flex-1 min-w-0">
             <div className="font-medium">
               {editing ? "Editing message" : `Replying to ${nameOf(replyTo?.sender_employee ?? "")}`}
             </div>
-            <div className="truncate text-muted">{(editing ?? replyTo)?.text ?? ""}</div>
+            <div className="truncate text-muted">
+              {editing
+                ? (editing.text ?? "")
+                : replyTo?.deleted_ms != null
+                  ? "This message was deleted"
+                  : replyTo?.text ||
+                    (replyTo?.attachments.length ? `📎 ${replyTo.attachments.map((a) => a.name).join(", ")}` : "")}
+            </div>
           </div>
           <button
             type="button"
-            title="Cancel"
+            title={editing ? "Cancel" : "Cancel reply (Esc)"}
+            aria-label={editing ? "Cancel" : "Cancel reply"}
             onClick={() => {
               if (editing) {
                 onClearEdit();
@@ -291,7 +310,9 @@ export function Composer({
           ref={area}
           rows={1}
           value={text}
-          placeholder={files.length ? "Add a caption (optional)" : "Write a message"}
+          placeholder={
+            files.length ? "Add a caption (optional)" : notes ? "Write a note to yourself" : "Write a message"
+          }
           onChange={(e) => {
             setText(e.target.value);
             setCaret(e.target.selectionStart ?? e.target.value.length);
@@ -381,7 +402,8 @@ export function Composer({
       </div>
       <div className="mt-1 px-2 flex justify-between text-[11px] text-faint">
         <span>
-          Enter to send · Shift+Enter for a new line{mentionable.length > 0 && " · @ to mention someone"}
+          {notes ? "Enter to save" : "Enter to send"} · Shift+Enter for a new line
+          {mentionable.length > 0 && " · @ to mention someone"}
         </span>
         {text.length > MAX_CHARS - 500 && (
           <span className={over ? "text-danger" : undefined}>

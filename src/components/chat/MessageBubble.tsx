@@ -7,6 +7,7 @@ import { EmojiPicker, QUICK_REACTIONS } from "./EmojiPicker";
 import { DeletionProgress } from "./DeletionProgress";
 import { AttachmentView } from "./AttachmentView";
 import { InlineEditor } from "./EditHistory";
+import { useSwipeReply } from "./useSwipeReply";
 
 export interface BubbleActions {
   onReply: (m: MessageRow) => void;
@@ -26,6 +27,40 @@ export interface BubbleActions {
    */
   onMenu: (m: MessageRow, at: { x: number; y: number }, selection: string | null) => void;
   onJump: (messageId: string) => void;
+}
+
+/**
+ * Where a note of one's own is kept. Nobody receives or reads it: the only other
+ * places it can be are this employee's other computers.
+ */
+function NoteReceipt({ m }: { m: MessageRow }) {
+  const n = m.delivered_devices;
+  switch (m.send_state) {
+    case "delivered_all":
+      return (
+        <span title={`Saved here and on your other computer${n === 1 ? "" : "s"}`}>
+          <CheckCheck size={14} />
+        </span>
+      );
+    case "delivered_some":
+      return (
+        <span title={`Saved here and on ${n} of your other computers; the rest get it when they are reachable`}>
+          <Check size={14} />
+        </span>
+      );
+    case "pending":
+      return (
+        <span title="Saved on this computer. Your other computer gets it when it is reachable">
+          <Check size={14} />
+        </span>
+      );
+    default:
+      return (
+        <span title="Saved on this computer">
+          <Check size={14} />
+        </span>
+      );
+  }
 }
 
 /** Delivery state of one of our own messages. */
@@ -97,7 +132,13 @@ export const MessageBubble = memo(function MessageBubble({
   realNameOf,
   editing = false,
   forwarded,
+  canReply = true,
+  notes = false,
 }: {
+  /** Replying is possible here: the message can be swiped to reply. */
+  canReply?: boolean;
+  /** The conversation is this employee's Notes to Self. */
+  notes?: boolean;
   /** For a forwarded message: the line above it ("Forwarded from …"). */
   forwarded?: string;
   /** This message is being edited in place (module F4). */
@@ -122,17 +163,48 @@ export const MessageBubble = memo(function MessageBubble({
   const [pickerUp, setPickerUp] = useState(false);
   const deleted = m.deleted_ms != null;
   const reactions = groupReactions(m);
+  // Swipe to reply: a message is pulled towards the free side of the conversation.
+  const toward = mine ? -1 : 1;
+  const swipe = useSwipeReply(canReply && !deleted && !editing, toward, () => actions.onReply(m));
+  const { offset, progress, willReply } = swipe.view;
 
   return (
     <div
       data-mid={m.message_id}
-      className={clsx("group flex px-5", mine ? "justify-end" : "justify-start", compact ? "mt-0.5" : "mt-3")}
+      className={clsx("group relative flex px-5", mine ? "justify-end" : "justify-start", compact ? "mt-0.5" : "mt-3")}
+      // Sideways is ours on a touch screen; up and down stays scrolling.
+      style={{ touchAction: "pan-y" }}
+      {...swipe.handlers}
     >
+      {progress > 0 && (
+        <span
+          aria-hidden
+          data-testid="swipe-reply-icon"
+          className={clsx(
+            "pointer-events-none absolute top-1/2 h-7 w-7 -mt-3.5 rounded-full grid place-items-center border",
+            mine ? "right-6" : "left-6",
+            willReply
+              ? "bg-brand-500 border-brand-500 text-white"
+              : "bg-[var(--surface-2)] border-[var(--border-strong)] text-muted",
+          )}
+          style={{ opacity: Math.min(1, progress * 1.4), transform: `scale(${0.6 + 0.4 * progress})` }}
+        >
+          <CornerUpLeft size={15} strokeWidth={willReply ? 2.4 : 1.9} />
+        </span>
+      )}
       <div
-        className={clsx("relative max-w-[72%] min-w-0 flex flex-col", mine ? "items-end" : "items-start")}
+        className={clsx(
+          "relative max-w-[72%] min-w-0 flex flex-col",
+          mine ? "items-end" : "items-start",
+          // Let go: back with a short ease. None while the pointer holds it, and
+          // none at all for people who asked for less motion (see index.css).
+          !swipe.view.active && "transition-transform duration-200 ease-out",
+        )}
+        style={offset > 0 ? { transform: `translateX(${toward * offset}px)` } : undefined}
         // The message's own menu, in place of the application's Back / Refresh. Not
         // while it is being edited: the text box there keeps the ordinary one.
         onContextMenu={(e) => {
+          swipe.cancel();
           if (editing) return;
           e.preventDefault();
           e.stopPropagation();
@@ -149,6 +221,8 @@ export const MessageBubble = memo(function MessageBubble({
         {/* Hover actions */}
         {!deleted && !editing && (
           <div
+            // A press on the row of buttons, or in the emoji picker, is not a swipe.
+            data-no-swipe
             className={clsx(
               "absolute -top-7 z-10 hidden group-hover:flex items-center gap-0.5 rounded-lg bg-surface border border-[var(--border-strong)] shadow-[var(--shadow)] px-1 py-0.5",
               mine ? "right-2" : "left-2",
@@ -199,7 +273,9 @@ export const MessageBubble = memo(function MessageBubble({
             )}
             <IconButton
               title={
-                mine
+                notes
+                  ? "Delete this note"
+                  : mine
                   ? "Delete: for me or for everyone"
                   : canModerate
                     ? "Delete: for me, or for everyone as group administrator"
@@ -321,7 +397,7 @@ export const MessageBubble = memo(function MessageBubble({
               </button>
             )}
             <span title={new Date(m.created_ms).toLocaleString()}>{formatTime(m.created_ms)}</span>
-            {mine && !deleted && <Receipt m={m} readByOthers={readByOthers} />}
+            {mine && !deleted && (notes ? <NoteReceipt m={m} /> : <Receipt m={m} readByOthers={readByOthers} />)}
           </span>
         </div>
 

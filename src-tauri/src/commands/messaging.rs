@@ -27,6 +27,12 @@ pub async fn conversations_open_dm(
     state.0.open_dm(&employee_id).await.map_err(err)
 }
 
+/// Open (or create) this employee's Notes to Self; returns the conversation id.
+#[tauri::command]
+pub async fn notes_open(state: State<'_, CoreState>) -> Result<String, String> {
+    state.0.notes_open().await.map_err(err)
+}
+
 #[tauri::command]
 pub async fn messages_list(
     state: State<'_, CoreState>,

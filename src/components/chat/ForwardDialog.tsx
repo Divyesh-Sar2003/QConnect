@@ -6,16 +6,16 @@ import { plural } from "../../lib/format";
 import type { ForwardOutcome, MessageRow } from "../../lib/types";
 import { useChatStore } from "../../stores/chat";
 import { Button, Input } from "../ui";
-import { Avatar } from "./Avatar";
+import { Avatar, NotesAvatar } from "./Avatar";
 import { SourceBadge } from "./SourceBadge";
 
 /** Conversations one forward may go to (the core's limit). */
 const MAX_TARGETS = 30;
 
 /**
- * Forward a message: pick one or several conversations, by name. Offered are the
- * direct conversations, groups and channels this employee may write in; never a
- * broadcast. Each chosen conversation receives a new message with the same text and
+ * Forward a message: pick one or several conversations, by name. Offered are Notes
+ * to Self (first), and the direct conversations, groups and channels this employee
+ * may write in; never a broadcast. Each chosen conversation receives a new message with the same text and
  * files, marked as forwarded and naming who wrote the original.
  *
  * A file travels only if it is on this computer, because the recipients fetch it
@@ -33,7 +33,7 @@ export function ForwardDialog({ message, onClose }: { message: MessageRow; onClo
   const targets = useMemo(() => {
     const q = query.trim().toLowerCase();
     return conversations
-      .filter((c) => (c.kind === "dm" || c.kind === "group" || c.kind === "channel") && c.can_post)
+      .filter((c) => (c.is_notes || c.kind === "dm" || c.kind === "group" || c.kind === "channel") && c.can_post)
       .filter((c) => !q || c.display_title.toLowerCase().includes(q) || (c.department_name ?? "").toLowerCase().includes(q));
   }, [conversations, query]);
 
@@ -144,7 +144,11 @@ export function ForwardDialog({ message, onClose }: { message: MessageRow; onClo
                       on ? "bg-brand-500/10" : "hover:bg-[var(--surface-2)]",
                     )}
                   >
-                    <Avatar id={c.peer_employee ?? c.conversation_id} name={c.display_title} image={c.avatar} size={34} />
+                    {c.is_notes ? (
+                      <NotesAvatar size={34} />
+                    ) : (
+                      <Avatar id={c.peer_employee ?? c.conversation_id} name={c.display_title} image={c.avatar} size={34} />
+                    )}
                     <span className="flex-1 min-w-0 flex items-center gap-1.5">
                       <span className="min-w-0 truncate text-[13.5px] font-medium">{c.display_title}</span>
                       <SourceBadge source={c.source} />

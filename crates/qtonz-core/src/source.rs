@@ -9,6 +9,8 @@ pub const DIRECT: &str = "direct";
 pub const GROUP: &str = "group";
 /// A department channel: everyone the directory lists in one department.
 pub const CHANNEL: &str = "channel";
+/// The employee's own Notes to Self: nobody else is in it.
+pub const NOTES: &str = "notes";
 /// A broadcast to one or more departments.
 pub const DEPARTMENT: &str = "department";
 /// A broadcast to the whole organization.
@@ -27,6 +29,7 @@ pub fn of_kind(kind: &str) -> &'static str {
         "dm" => DIRECT,
         "group" => GROUP,
         "channel" => CHANNEL,
+        "notes" => NOTES,
         "broadcast_dept" => DEPARTMENT,
         "broadcast_all" => EVERYONE,
         "broadcast_custom" => SELECTED,
@@ -40,6 +43,7 @@ pub fn label(source: &str) -> &'static str {
         DIRECT => "Direct",
         GROUP => "Group",
         CHANNEL => "Channel",
+        NOTES => "Notes",
         DEPARTMENT => "Department",
         EVERYONE => "Everyone",
         SELECTED => "Selected people",
@@ -125,6 +129,11 @@ mod tests {
         assert_eq!(of_kind("group"), GROUP);
         assert_eq!(of_kind("channel"), CHANNEL);
         assert_eq!(label(CHANNEL), "Channel");
+        // One's own notes are a source of their own, never a direct conversation.
+        assert_eq!(of_kind("notes"), NOTES);
+        assert_eq!(label(NOTES), "Notes");
+        assert_ne!(category_label("direct", NOTES), "Direct message");
+        assert!(!notification_title(NOTES, "Asha", None, false).starts_with("Direct"));
         assert_eq!(of_kind("broadcast_all"), EVERYONE);
         assert_eq!(of_kind("broadcast_dept"), DEPARTMENT);
         assert_eq!(of_kind("broadcast_custom"), SELECTED);

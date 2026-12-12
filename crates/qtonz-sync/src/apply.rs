@@ -58,6 +58,8 @@ struct Ctx {
     /// department. `channel_ready` is false until its creating event is applied.
     channel: bool,
     channel_ready: bool,
+    /// Notes to Self: one member, who alone writes there.
+    notes: bool,
     permissions: PermissionHistory,
     /// The employee of this device, if enrolled.
     me: Option<String>,
@@ -132,6 +134,7 @@ pub fn apply_pending(
         broadcast: is_broadcast,
         channel: is_channel,
         channel_ready: is_channel && channels::exists(conn, conv)?,
+        notes: kind.as_deref() == Some(conversations::KIND_NOTES),
         me: me.map(str::to_string),
         permissions: if is_group {
             PermissionHistory::parse(&groups::permissions_json(conn, conv)?)
@@ -250,6 +253,14 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
     if ctx.broadcast && !conversations::is_member(conn, &e.conversation_id, author)? {
         return Ok(Step::Rejected(
             "author is neither the sender nor a recipient of this broadcast",
+        ));
+    }
+    // Notes to Self hold what their owner wrote and nothing else. Such an event is
+    // already refused on receipt (`engine::validate`); this is the same rule where
+    // the view is made, so nothing that reached the log another way can show.
+    if ctx.notes && !conversations::is_member(conn, &e.conversation_id, author)? {
+        return Ok(Step::Rejected(
+            "only its owner writes in a notes conversation",
         ));
     }
     // A channel's name, description and picture: its creator or an administrator
@@ -410,6 +421,12 @@ fn try_apply(conn: &Connection, ctx: &Ctx, e: &Event, now_ms: i64) -> Result<Ste
                 },
                 e.created_ms,
             )?;
+            // A deleted note is gone, on every device of its owner: there is nobody
+            // to tell that something was deleted, so no "this message was deleted"
+            // line is left behind.
+            if ctx.notes {
+                deletions::hide(conn, &body.message_id, now_ms)?;
+            }
             Ok(Step::Applied)
         }
         EventKind::ReactionAdded | EventKind::ReactionRemoved => {

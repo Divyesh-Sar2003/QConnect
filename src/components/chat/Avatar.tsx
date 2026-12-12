@@ -1,6 +1,6 @@
 import { clsx } from "clsx";
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown } from "lucide-react";
+import { Check, ChevronDown, NotebookPen } from "lucide-react";
 import { initials } from "../../lib/format";
 import type { PresenceName, PresenceShown } from "../../lib/types";
 import { PRESENCE_LABEL, useChatStore } from "../../stores/chat";
@@ -87,6 +87,23 @@ export function Avatar({
         {initials(name)}
       </span>
       {presence && <PresenceDot presence={presence} corner />}
+    </span>
+  );
+}
+
+/** The picture of Notes to Self: a notebook, the same wherever they are shown. */
+export function NotesAvatar({ size = 40 }: { size?: number }) {
+  return (
+    <span
+      data-testid="notes-avatar"
+      className="shrink-0 rounded-full grid place-items-center text-white select-none"
+      style={{
+        width: size,
+        height: size,
+        background: "linear-gradient(135deg, hsl(38 92% 55%), hsl(24 88% 48%))",
+      }}
+    >
+      <NotebookPen size={Math.round(size * 0.5)} strokeWidth={2} aria-hidden />
     </span>
   );
 }

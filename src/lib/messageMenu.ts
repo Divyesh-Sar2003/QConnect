@@ -31,6 +31,8 @@ export interface MessageMenuContext {
   member: boolean;
   /** This employee may write in the conversation now. */
   canPost: boolean;
+  /** The conversation is this employee's Notes to Self (absent: it is not). */
+  notes?: boolean;
   createdMs: number;
   /** Minutes a message stays editable by the organization policy; 0: no limit. */
   editWindowMin: number;
@@ -50,6 +52,7 @@ export const REASON_NOT_MEMBER = "You are no longer in this conversation";
 export const REASON_CANNOT_POST = "You cannot write in this conversation";
 export const REASON_NOT_MINE = "Only the sender can edit a message";
 export const REASON_NO_TEXT = "This message has no text";
+export const REASON_NOTES_UNREAD = "Notes to Self are never unread";
 
 /** Whether the policy's edit window has closed for a message sent at `createdMs`. */
 export function editWindowClosed(createdMs: number, editWindowMin: number, now: number): boolean {
@@ -93,6 +96,8 @@ function reasonFor(id: MessageMenuItem, c: MessageMenuContext): string | null {
         return `This message can no longer be edited (the limit is ${c.editWindowMin} minute${c.editWindowMin === 1 ? "" : "s"})`;
       }
       return null;
+    case "unread":
+      return c.notes ? REASON_NOTES_UNREAD : null;
     case "copy_text":
       return c.hasText ? null : REASON_NO_TEXT;
     // A message that is saved can always be taken out again; the rest only need

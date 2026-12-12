@@ -261,6 +261,12 @@ export const api = {
       call<T.SearchHit[]>("messages_search", { query, conversationId, limit }),
   },
 
+  /** Notes to Self: a conversation with nobody else in it. */
+  notes: {
+    /** Open (or create) it; resolves to its conversation id. */
+    open: () => call<string>("notes_open"),
+  },
+
   /** Saved Messages: kept on this computer, never sent to anyone. */
   saved: {
     list: () => call<T.SavedRow[]>("saved_list"),

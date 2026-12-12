@@ -800,12 +800,24 @@ export type ConversationKind =
   | "dm"
   | "group"
   | "channel"
+  | "notes"
   | "broadcast_all"
   | "broadcast_dept"
   | "broadcast_custom"
   | (string & {});
-/** Where a message comes from, as the badges show it. Only a `dm` is `direct`. */
-export type MessageSource = "direct" | "group" | "channel" | "department" | "everyone" | "selected" | "unknown";
+/**
+ * Where a message comes from, as the badges show it. Only a `dm` is `direct`;
+ * `notes` are the employee's own Notes to Self.
+ */
+export type MessageSource =
+  | "direct"
+  | "group"
+  | "channel"
+  | "notes"
+  | "department"
+  | "everyone"
+  | "selected"
+  | "unknown";
 
 /** A department channel to create (needs the channel permission). */
 export interface CreateChannelRequest {
@@ -852,6 +864,11 @@ export interface ConversationView {
   marked_unread: boolean;
   /** You may write here now: a member, and not in a group where only administrators post. */
   can_post: boolean;
+  /**
+   * Your own Notes to Self: nobody else is in it. First in the list; cannot be
+   * deleted, muted, pinned or marked as unread; never unread; never notifies.
+   */
+  is_notes: boolean;
 }
 
 /* ---- Phase 8: groups ---- */

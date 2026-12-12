@@ -21,6 +21,8 @@ use tracing::info;
 
 /// Conversations one forward may go to.
 pub const MAX_FORWARD_TARGETS: usize = 30;
+/// Why Notes to Self refuse "Mark as unread".
+const NOTES_NEVER_UNREAD: &str = "Notes to Self are never unread";
 /// Entries the Saved Messages screen lists.
 const SAVED_LISTED: u32 = 1000;
 
@@ -261,12 +263,16 @@ impl AppCore {
                 if deletions::is_hidden(c, &id)? {
                     return Ok(None);
                 }
+                if conversations::is_notes(c, &m.conversation_id)? {
+                    return Ok(Some(Err(NOTES_NEVER_UNREAD)));
+                }
                 conversations::set_marked_unread(c, &m.conversation_id, Some(m.lamport.max(1)))?;
                 messages::recompute_unread(c, &m.conversation_id, me.as_str())?;
-                Ok(Some(m.conversation_id))
+                Ok(Some(Ok(m.conversation_id)))
             })
             .await?
-            .ok_or_else(|| anyhow!("this message is not on this device"))?;
+            .ok_or_else(|| anyhow!("this message is not on this device"))?
+            .map_err(|why| anyhow!(why))?;
         self.changed(conv);
         Ok(())
     }
@@ -291,6 +297,9 @@ impl AppCore {
                     None => return Ok(Err("that conversation is not on this device")),
                     Some(k) if broadcasts::is_kind(&k) => {
                         return Ok(Err("a broadcast is marked on the Broadcast screen"))
+                    }
+                    Some(k) if k == conversations::KIND_NOTES && unread => {
+                        return Ok(Err(NOTES_NEVER_UNREAD))
                     }
                     Some(_) => {}
                 }
@@ -330,6 +339,11 @@ impl AppCore {
             .run_tx(move |c| {
                 if groups::kind(c, &conv)?.is_some_and(|k| broadcasts::is_kind(&k)) {
                     return Ok(Err("a broadcast is deleted on the Broadcast screen"));
+                }
+                if conversations::is_notes(c, &conv)? {
+                    return Ok(Err(
+                        "Notes to Self cannot be deleted as a chat; delete the notes you no longer want",
+                    ));
                 }
                 let Some(hidden) = conversations::delete_chat(c, &conv, now)? else {
                     return Ok(Err("that conversation is not on this device"));

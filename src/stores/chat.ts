@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api, errorMessage } from "../lib/ipc";
+import { unreadTotal } from "../lib/chatList";
 import type {
   ConnectedPeer,
   ConversationView,
@@ -105,6 +106,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   load: async () => {
     try {
+      // Notes to Self exist from the first time the list is shown. Refused while
+      // this computer is not registered: then there is no list either.
+      await api.notes.open().catch(() => undefined);
       const [conversations, presence, transfers, editWindowMin] = await Promise.all([
         api.conversations.list(),
         api.presence.get(),
@@ -230,9 +234,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   onPresence: (presence) => set({ presence }),
 }));
 
-/** Sum of unread messages in conversations that are not muted. */
+/** Sum of unread messages in conversations that are not muted (never one's own notes). */
 export function totalUnread(conversations: ConversationView[]): number {
-  return conversations.reduce((n, c) => n + (c.is_muted ? 0 : c.unread_count), 0);
+  return unreadTotal(conversations);
 }
 
 /**

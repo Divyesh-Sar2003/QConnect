@@ -285,7 +285,8 @@ impl AppCore {
             .run(|c| {
                 Ok(c.query_row(
                     // Groups and broadcasts: everything that more than two people share.
-                    "SELECT EXISTS (SELECT 1 FROM conversations WHERE kind != 'dm')",
+                    // Notes to Self are shared with nobody: they are not a reason either.
+                    "SELECT EXISTS (SELECT 1 FROM conversations WHERE kind NOT IN ('dm', 'notes'))",
                     [],
                     |r| r.get::<_, bool>(0),
                 )?)
@@ -413,6 +414,42 @@ impl AppCore {
             });
         }
         Ok(conv.to_string())
+    }
+
+    /// Open (or create) this employee's Notes to Self: a conversation of its own
+    /// kind whose only member is this employee (`docs/11` §5). Returns its id, the
+    /// same on every device of the employee. Nothing is sent by opening it.
+    pub async fn notes_open(&self) -> anyhow::Result<String> {
+        if self.employee_id().is_none() {
+            bail!("this device is not enrolled");
+        }
+        let existed = self.notes_id().await.is_some();
+        let conv = self.sync_run(|s| s.ensure_notes()).await?;
+        if !existed {
+            self.bus.emit(CoreEvent::MessagesChanged {
+                conversation_id: conv.to_string(),
+                new_messages: 0,
+            });
+        }
+        Ok(conv.to_string())
+    }
+
+    /// The id of this employee's Notes to Self, if they exist on this device.
+    pub(crate) async fn notes_id(&self) -> Option<ConversationId> {
+        let conv = ConversationId::for_notes(&self.employee_id()?);
+        self.store
+            .run(move |c| conversations::is_notes(c, &conv))
+            .await
+            .unwrap_or(false)
+            .then_some(conv)
+    }
+
+    /// Whether `conv` is a Notes to Self conversation on this device.
+    pub(crate) async fn is_notes(&self, conv: ConversationId) -> bool {
+        self.store
+            .run(move |c| conversations::is_notes(c, &conv))
+            .await
+            .unwrap_or(false)
     }
 
     pub async fn send_dm(&self, employee_id: &str, text: &str) -> anyhow::Result<String> {
@@ -611,6 +648,10 @@ impl AppCore {
         let me = self
             .employee_id()
             .ok_or_else(|| anyhow!("this device is not enrolled"))?;
+        // One's own notes are never unread, and there is nobody to tell.
+        if self.is_notes(conv).await {
+            return Ok(());
+        }
         let (lamport, marker, was_marked, news) = self
             .store
             .run_tx(move |c| {
@@ -722,8 +763,19 @@ impl AppCore {
             .iter()
             .map(|c| c.info.employee_id.to_string())
             .collect();
-        rows.into_iter()
-            .map(|row| {
+        let mut views: Vec<ConversationView> = rows
+            .into_iter()
+            .map(|mut row| {
+                let is_notes = row.kind == conversations::KIND_NOTES;
+                if is_notes {
+                    // One's own notes: never unread, never muted, and always first
+                    // rather than pinned.
+                    row.unread_count = 0;
+                    row.marked_unread = false;
+                    row.is_muted = false;
+                    row.is_pinned = false;
+                    row.title = Some(conversations::NOTES_TITLE.to_string());
+                }
                 let peer = if row.kind == "dm" {
                     row.members
                         .iter()
@@ -743,6 +795,8 @@ impl AppCore {
                     (None, None) => "Conversation".into(),
                 };
                 let peer_connected = match &peer {
+                    // Nobody is on the other side of one's own notes.
+                    _ if is_notes => false,
                     Some(p) => connected.contains(p),
                     // Group: at least one other member is connected.
                     None => row
@@ -750,7 +804,11 @@ impl AppCore {
                         .iter()
                         .any(|m| Some(m.as_str()) != me.as_deref() && connected.contains(m)),
                 };
-                let read_by_others = read.get(&row.conversation_id).copied().unwrap_or(0);
+                let read_by_others = if is_notes {
+                    0
+                } else {
+                    read.get(&row.conversation_id).copied().unwrap_or(0)
+                };
                 let i_am_member = me
                     .as_deref()
                     .map(|m| row.members.iter().any(|x| x == m))
@@ -765,9 +823,15 @@ impl AppCore {
                     peer_connected,
                     read_by_others,
                     i_am_member,
+                    is_notes,
                 }
             })
-            .collect()
+            .collect();
+        // Notes to Self are the first entry, above every pinned and every newer
+        // conversation. The store already lists them first; this holds whatever
+        // order the rows came in.
+        views.sort_by_key(|v| !v.is_notes);
+        views
     }
 
     /// Messages in display order; `before_lamport` pages backwards.

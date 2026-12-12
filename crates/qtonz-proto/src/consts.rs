@@ -61,3 +61,8 @@ pub const DIAL_BACKOFF_SECS: [u64; 5] = [2, 5, 15, 30, 60];
 /// UUIDv5 namespace used to derive deterministic DM conversation ids.
 /// Fixed, randomly generated once; never change.
 pub const DM_NAMESPACE: uuid::Uuid = uuid::uuid!("7f2b1c9e-4d3a-4b8e-9f1a-2c6d8e0a5b31");
+
+/// UUIDv5 namespace used to derive an employee's Notes to Self conversation id.
+/// A namespace of its own, so that such an id can never be the id of a direct
+/// conversation. Fixed, randomly generated once; never change.
+pub const NOTES_NAMESPACE: uuid::Uuid = uuid::uuid!("c41e7a52-9b0d-4f63-8a27-5de1b3f9c806");
